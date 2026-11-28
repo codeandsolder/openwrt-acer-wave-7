@@ -138,6 +138,13 @@ def main():
         cmd(fwtool, '-i', t / 'metadata.json', a.parent)
         meta = json.loads((t / 'metadata.json').read_text())
         check(meta['version']['revision'] == profile_spec['parent_rev'] and 'acer,wave7' in meta['supported_devices'], 'parent metadata')
+        inherited_band = meta.get('wave7_trial_lab_band_profile')
+        if inherited_band is not None:
+            check(not (policy_trial or band_trial or kernel_trial), 'profiled parent requires an isolated module trial')
+            check(set(inherited_band) == {'name', 'before', 'after'} and
+                  inherited_band['name'] in bands['PROFILES'] and
+                  all(re.fullmatch(r'[a-f0-9]{64}', inherited_band[k]) for k in ('before', 'after')),
+                  'inherited band profile pins')
         verify_special_nodes(unsq, t / 'root')
         old_modes = modes(cmd(unsq, '-ll', t / 'root'))
         (t / 'exclude').write_text('dev/console\n')
@@ -193,6 +200,12 @@ def main():
         profile = root / IDENTITIES[4]
         fields = dict(line.split('=', 1) for line in profile.read_text().splitlines())
         check(fields['revision'] == profile_spec['parent_rev'] and fields['builder_commit'] == profile_spec['parent_builder'], 'parent profile')
+        if inherited_band is not None:
+            check(fields.get('trial_lab_band_profile') == inherited_band['name'] and
+                  fields.get('trial_lab_wireless_sha256') == inherited_band['after'] ==
+                  sha(root / 'etc/config/wireless'), 'inherited band policy identity')
+        else:
+            check('trial_lab_band_profile' not in fields, 'unattested parent band profile')
         for name, (before, _) in modules.items():
             if module_key(name) in fields:
                 check(fields[module_key(name)] == before, f'parent profile module: {name}')
@@ -234,8 +247,9 @@ def main():
                 digest, path = line.split('  ', 1)
                 check(path not in pinned_radio, 'duplicate radio pin')
                 pinned_radio[path] = digest
-        if band_trial:
-            pinned_radio = bands['radio_pins'](pinned_radio, band['name'])
+        effective_band = band if band_trial else inherited_band
+        if effective_band is not None:
+            pinned_radio = bands['radio_pins'](pinned_radio, effective_band['name'])
         check(radio_manifest == pinned_radio and len(radio_manifest) == 46, 'radio closure differs from pin')
         check(not any(p.is_symlink() for p in (root / RADIO).rglob('*')), 'radio symlink')
         check(fields['trial_radio_release'] == (repo / 'scripts/wave7/radio-release.txt').read_text().strip(), 'radio release pin')
@@ -272,8 +286,8 @@ def main():
                       delta=delta, roundtrip_identical=True)
         if policy_trial:
             report['lab_primary_channel'] = profile_spec['lab_primary_channel']
-        if band_trial:
-            report['lab_band_profile'] = band
+        if effective_band is not None:
+            report['lab_band_profile'] = effective_band
         if kernel_trial:
             report.update({key: profile_spec[key] for key in sorted(kernel_keys)})
         a.out.mkdir(mode=0o700)
