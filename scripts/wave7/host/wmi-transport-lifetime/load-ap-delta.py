@@ -42,6 +42,8 @@ SCALAR = re.compile(r"^\s*([^:]+):\s*(\d+)(?:\s+us)?$")
 MATRIX = re.compile(r"^(\w+):\s+((?:\d+:\d+\s*)+)$")
 TX_MATRIX = {"tx_wbm_rel_source", "tqm_rel_reason", "fw_tx_status", "tx_enqueued", "tx_completed"}
 SG_MATRIX = {"tx_sg_enqueued", "tx_sg_fragments", "tx_sg_completed"}
+DOORBELL_MATRIX = {"tx_doorbells"}
+OPTIONAL_TX_MATRICES = (SG_MATRIX, DOORBELL_MATRIX)
 
 
 def require(ok, message):
@@ -229,7 +231,7 @@ def parse_tx_matrices(radio):
         require(device not in tx, "duplicate radio identity")
         tx[device] = {}
         for line in lines:
-            if (m := MATRIX.fullmatch(line)) and m[1] in TX_MATRIX | SG_MATRIX:
+            if (m := MATRIX.fullmatch(line)) and m[1] in TX_MATRIX.union(*OPTIONAL_TX_MATRICES):
                 for pair in m[2].split():
                     index, value = pair.split(":")
                     field = f"{m[1]}/{index}"
@@ -239,13 +241,16 @@ def parse_tx_matrices(radio):
                 require(m[1] not in tx[device], "duplicate TX scalar")
                 tx[device][m[1]] = int(m[2])
         matrices = {k.split("/")[0] for k in tx[device] if "/" in k}
-        require(matrices in (TX_MATRIX, TX_MATRIX | SG_MATRIX), "incomplete TX matrices")
-        if SG_MATRIX <= matrices:
-            rings = {k.split("/")[1] for k in tx[device] if k.startswith("tx_enqueued/")}
-            require(all({k.split("/")[1] for k in tx[device] if k.startswith(f"{name}/")} == rings
-                        for name in SG_MATRIX), "incomplete SG ring matrix")
-    require(len({bool(SG_MATRIX & {k.split("/")[0] for k in counters}) for counters in tx.values()}) == 1,
-            "incomplete per-radio SG statistics")
+        require(TX_MATRIX <= matrices, "incomplete TX matrices")
+        rings = {k.split("/")[1] for k in tx[device] if k.startswith("tx_enqueued/")}
+        for group in OPTIONAL_TX_MATRICES:
+            if matrices & group:
+                require(group <= matrices, "incomplete optional TX matrices")
+                require(all({k.split("/")[1] for k in tx[device] if k.startswith(f"{name}/")} == rings
+                            for name in group), "incomplete optional TX ring matrix")
+    for group in OPTIONAL_TX_MATRICES:
+        require(len({bool(group & {k.split("/")[0] for k in counters}) for counters in tx.values()}) == 1,
+                "incomplete per-radio optional TX statistics")
     return tx
 
 

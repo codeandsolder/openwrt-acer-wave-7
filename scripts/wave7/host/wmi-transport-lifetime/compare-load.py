@@ -174,6 +174,8 @@ def read_run(path, band):
                             tx_failed_per_1000=1000 * station['tx failed'] / station['tx packets'] if station['tx packets'] else None,
                             tx_airtime_us=station['tx duration'], cpu=d['cpu'], cpu_cost=d['cpu_cost'],
                             rates=d['station_rates'])
+        if doorbells := doorbell_summary(d['tx_delta']):
+            phases[mode]['tx_doorbells'] = doorbells
         if 'tx_attempt' in extra:
             phases[mode]['tx_attempt'] = extra['tx_attempt']
         if 'reo_command' in extra:
@@ -204,6 +206,23 @@ def read_run(path, band):
                     'measured affinity does not match applied IRQ profile')
     return dict(path=str(path), boot=boot, revision=state['rev'], image_sha256=manifest['image_sha256'],
                 identity=identity, phases=phases, irq_profile=applied)
+
+
+def doorbell_summary(tx_delta):
+    """Report actual TCL publications, including full-ring retry writes."""
+    result = {}
+    for dev, counters in tx_delta.items():
+        rings = {k.split("/")[1]: v for k, v in counters.items()
+                 if k.startswith("tx_doorbells/")}
+        if not rings:
+            continue
+        def summary(queued, writes):
+            return dict(enqueued=queued, doorbells=writes,
+                        doorbells_per_descriptor=writes / queued if queued else None)
+        result[dev] = dict(
+            total=summary(sum(counters[f"tx_enqueued/{r}"] for r in rings), sum(rings.values())),
+            rings={r: summary(counters[f"tx_enqueued/{r}"], v) for r, v in rings.items()})
+    return result
 
 
 def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=False):

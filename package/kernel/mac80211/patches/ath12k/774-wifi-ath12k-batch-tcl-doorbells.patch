@@ -1,0 +1,343 @@
+Subject: [PATCH] wifi: ath12k: batch TCL doorbells across a synchronous TXQ drain
+
+The default mac80211 wake handler hands frames to the driver one by one,
+which leads to one MMIO head-pointer publication per accepted descriptor.
+Use the same public TXQ scheduler with a bounded stack-owned batch. Keep
+all DMA mapping, descriptor ownership, station accounting and AQL handling
+unchanged. Track all device/ring pairs, flush after at most 16 accepted
+or processed frames and at each TXQ boundary, and publish before special
+frames. Ring-full and direct TX paths retain immediate publication. All
+publications use the ring lock and existing HAL DMA barriers. A concurrent
+publisher may flush descriptors from another batch, so avoid redundant
+writes with a shared pending bit. No timer or asynchronous owner survives
+the TXQ callback. Count actual doorbells for hardware A/B validation.
+
+---
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -824,6 +824,8 @@
+ 	 * between hardware start<=>reconfigure<=>stop transitions.
+ 	 */
+ 	struct mutex hw_mutex;
++	/* Serialize mac80211 TXQ scheduling rounds across ACs. */
++	spinlock_t txq_lock;
+ 	enum ath12k_hw_state state;
+ 	bool regd_updated;
+ 	bool use_6ghz_regd;
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -15567,6 +15567,7 @@
+ 	ah->num_radio = num_pdev_map;
+ 
+ 	mutex_init(&ah->hw_mutex);
++	spin_lock_init(&ah->txq_lock);
+ 	init_completion(&ah->peer_ml_id_done);
+ 
+ 	spin_lock_init(&ah->dp_hw.peer_lock);
+--- a/drivers/net/wireless/ath/ath12k/dp.h
++++ b/drivers/net/wireless/ath/ath12k/dp.h
+@@ -56,6 +56,8 @@
+ 
+ struct dp_tx_ring {
+ 	u8 tcl_data_ring_id;
++	/* Protected by the TCL source ring lock. */
++	bool hp_pending;
+ 	struct dp_srng tcl_data_ring;
+ 	struct dp_srng tcl_comp_ring;
+ 	struct hal_wbm_completion_ring_tx *tx_status;
+@@ -448,6 +450,7 @@
+ 	u32 tx_wbm_rel_source[HAL_WBM_REL_SRC_MODULE_MAX];
+ 	u32 tx_enqueued[DP_TCL_NUM_RING_MAX];
+ 	u32 tx_completed[DP_TCL_NUM_RING_MAX];
++	u32 tx_doorbells[DP_TCL_NUM_RING_MAX];
+ 	u32 reo_excep_msdu_buf_type;
+ };
+ 
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -523,6 +523,7 @@
+ 	for (i = 0; i < ab->hw_params->max_tx_ring; i++) {
+ 		map = ab->hal.tcl_to_wbm_rbm_map;
+ 		tx_comp_ring_num = map[i].wbm_ring_num;
++		dp->tx_ring[i].hp_pending = false;
+ 
+ 		ret = ath12k_dp_srng_setup(ab, &dp->tx_ring[i].tcl_data_ring,
+ 					   HAL_TCL_DATA, i, 0,
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -1220,6 +1220,14 @@
+ 
+ 	len += scnprintf(buf + len, size - len, "\n");
+ 
++	len += scnprintf(buf + len, size - len, "\ntx_doorbells:");
++
++	for (i = 0; i < DP_TCL_NUM_RING_MAX; i++)
++		len += scnprintf(buf + len, size - len, " %d:%u", i,
++				 READ_ONCE(device_stats->tx_doorbells[i]));
++
++	len += scnprintf(buf + len, size - len, "\n");
++
+ 	len += scnprintf(buf + len, size - len, "\ntx_completed:");
+ 
+ 	for (i = 0; i < DP_TCL_NUM_RING_MAX; i++)
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.h
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.h
+@@ -7,9 +7,23 @@
+ #ifndef ATH12K_DP_TX_WIFI7_H
+ #define ATH12K_DP_TX_WIFI7_H
+ 
++/* Bound both the descriptor and dequeue work between publications. */
++#define ATH12K_TX_BATCH_LIMIT 16
++
++struct ath12k_wifi7_tx_batch {
++	struct {
++		struct ath12k_dp *dp;
++		u8 ring_id;
++	} rings[ATH12K_TX_BATCH_LIMIT];
++	u8 nr_rings;
++	u8 queued;
++};
++
++void ath12k_wifi7_tx_batch_flush(struct ath12k_wifi7_tx_batch *batch);
+ int ath12k_wifi7_dp_tx(struct ath12k_pdev_dp *dp_pdev, struct ath12k_link_vif *arvif,
+ 		       struct ath12k_link_sta *arsta, struct sk_buff *skb,
+-		       bool gsn_valid, int mcbc_gsn, bool is_mcast);
++		       bool gsn_valid, int mcbc_gsn, bool is_mcast,
++		       struct ath12k_wifi7_tx_batch *batch);
+ void ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id);
+ u32 ath12k_wifi7_dp_tx_get_vdev_bank_config(struct ath12k_base *ab,
+ 					    struct ath12k_link_vif *arvif);
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+@@ -72,10 +72,68 @@
+ 
+ #define ATH12K_AST_HASH_MASK	0xF
+ 
+-/* TODO: Remove the export once this file is built with wifi7 ko */
++static void ath12k_wifi7_tx_publish(struct ath12k_dp *dp, u8 ring_id,
++				  struct hal_srng *ring)
++{
++	lockdep_assert_held(&ring->lock);
++	ath12k_hal_srng_access_end(dp->ab, ring);
++	dp->tx_ring[ring_id].hp_pending = false;
++	dp->device_stats.tx_doorbells[ring_id]++;
++}
++
++/* The caller owns the batch for one synchronous RCU-protected TXQ drain.
++ * Other TX contexts may publish the same ring in the meantime. The shared
++ * pending bit, protected by the ring lock, avoids a duplicate doorbell.
++ * Never hold more than one TCL ring lock at a time.
++ */
++void ath12k_wifi7_tx_batch_flush(struct ath12k_wifi7_tx_batch *batch)
++{
++	int i;
++
++	for (i = 0; i < batch->nr_rings; i++) {
++		struct ath12k_dp *dp = batch->rings[i].dp;
++		u8 id = batch->rings[i].ring_id;
++		struct dp_tx_ring *tx = &dp->tx_ring[id];
++		struct hal_srng *ring = &dp->hal->srng_list[tx->tcl_data_ring.ring_id];
++
++		spin_lock_bh(&ring->lock);
++		if (tx->hp_pending) {
++			ath12k_hal_srng_access_begin(dp->ab, ring);
++			ath12k_wifi7_tx_publish(dp, id, ring);
++		}
++		spin_unlock_bh(&ring->lock);
++	}
++
++	batch->nr_rings = 0;
++	batch->queued = 0;
++}
++
++static void ath12k_wifi7_tx_batch_record(struct ath12k_wifi7_tx_batch *batch,
++				       struct ath12k_dp *dp, u8 ring_id)
++{
++	int i;
++
++	/* At most one new ring per accepted descriptor; queued is strictly
++	 * below ATH12K_TX_BATCH_LIMIT until the final increment below.
++	 */
++	for (i = 0; i < batch->nr_rings; i++)
++		if (batch->rings[i].dp == dp && batch->rings[i].ring_id == ring_id)
++			break;
++
++	if (i == batch->nr_rings) {
++		batch->rings[i].dp = dp;
++		batch->rings[i].ring_id = ring_id;
++		batch->nr_rings++;
++	}
++
++	if (++batch->queued == ATH12K_TX_BATCH_LIMIT)
++		ath12k_wifi7_tx_batch_flush(batch);
++}
++
+ int ath12k_wifi7_dp_tx(struct ath12k_pdev_dp *dp_pdev, struct ath12k_link_vif *arvif,
+ 		       struct ath12k_link_sta *arsta, struct sk_buff *skb,
+-		       bool gsn_valid, int mcbc_gsn, bool is_mcast)
++		       bool gsn_valid, int mcbc_gsn, bool is_mcast,
++		       struct ath12k_wifi7_tx_batch *batch)
+ {
+ 	struct ath12k_dp *dp = dp_pdev->dp;
+ 	struct ath12k_hal *hal = dp->hal;
+@@ -356,7 +414,7 @@
+ 		/* NOTE: It is highly unlikely we'll be running out of tcl_ring
+ 		 * desc because the desc is directly enqueued onto hw queue.
+ 		 */
+-		ath12k_hal_srng_access_end(ab, tcl_ring);
++		ath12k_wifi7_tx_publish(dp, ti.ring_id, tcl_ring);
+ 		dp->device_stats.tx_err.desc_na[ti.ring_id]++;
+ 		spin_unlock_bh(&tcl_ring->lock);
+ 		ret = -ENOMEM;
+@@ -392,9 +450,14 @@
+ 
+ 	/* Completions can run on another CPU as soon as the ring is published. */
+ 	atomic_inc(&dp_pdev->num_tx_pending);
+-	ath12k_hal_srng_access_end(ab, tcl_ring);
++	tx_ring->hp_pending = true;
++	if (!batch)
++		ath12k_wifi7_tx_publish(dp, ti.ring_id, tcl_ring);
+ 
+ 	spin_unlock_bh(&tcl_ring->lock);
++
++	if (batch)
++		ath12k_wifi7_tx_batch_record(batch, dp, ti.ring_id);
+ 
+ 	return 0;
+ 
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hw.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hw.c
+@@ -996,9 +996,10 @@
+ };
+ 
+ /* Note: called under rcu_read_lock() */
+-static void ath12k_wifi7_mac_op_tx(struct ieee80211_hw *hw,
+-				   struct ieee80211_tx_control *control,
+-				   struct sk_buff *skb)
++static void ath12k_wifi7_mac_tx(struct ieee80211_hw *hw,
++			       struct ieee80211_tx_control *control,
++			       struct sk_buff *skb,
++			       struct ath12k_wifi7_tx_batch *batch)
+ {
+ 	struct ath12k_skb_cb *skb_cb = ATH12K_SKB_CB(skb);
+ 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+@@ -1118,7 +1119,7 @@
+ 	if (!vif->valid_links || !is_mcast || is_dvlan ||
+ 	    (skb_cb->flags & ATH12K_SKB_HW_80211_ENCAP) ||
+ 	    test_bit(ATH12K_FLAG_RAW_MODE, &ar->ab->dev_flags)) {
+-		ret = ath12k_wifi7_dp_tx(dp_pdev, arvif, arsta, skb, false, 0, is_mcast);
++		ret = ath12k_wifi7_dp_tx(dp_pdev, arvif, arsta, skb, false, 0, is_mcast, batch);
+ 		if (unlikely(ret)) {
+ 			ath12k_warn(ar->ab, "failed to transmit frame %d\n", ret);
+ 			ieee80211_free_txskb(ar->ah->hw, skb);
+@@ -1193,7 +1194,7 @@
+ 
+ skip_peer_find:
+ 			ret = ath12k_wifi7_dp_tx(tmp_dp_pdev, tmp_arvif, arsta,
+-						 msdu_copied, true, mcbc_gsn, is_mcast);
++						 msdu_copied, true, mcbc_gsn, is_mcast, batch);
+ 			if (unlikely(ret)) {
+ 				if (ret == -ENOMEM) {
+ 					/* Drops are expected during heavy multicast
+@@ -1216,9 +1217,100 @@
+ 	}
+ }
+ 
++static void ath12k_wifi7_mac_op_tx(struct ieee80211_hw *hw,
++				  struct ieee80211_tx_control *control,
++				  struct sk_buff *skb)
++{
++	/* The direct .tx callback has no guaranteed end-of-batch callback. */
++	ath12k_wifi7_mac_tx(hw, control, skb, NULL);
++}
++
++static bool ath12k_wifi7_tx_can_batch(struct sk_buff *skb)
++{
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	struct ieee80211_hdr *hdr = (void *)skb->data;
++
++	/* Publish earlier data before control, PS, explicitly ordered or
++	 * off-channel frames. Management and null-data frames stay immediate.
++	 */
++	if (info->flags & (IEEE80211_TX_CTL_REQ_TX_STATUS |
++			   IEEE80211_TX_CTL_CLEAR_PS_FILT |
++			   IEEE80211_TX_CTL_SEND_AFTER_DTIM |
++			   IEEE80211_TX_CTL_INJECTED |
++			   IEEE80211_TX_CTL_RATE_CTRL_PROBE |
++			   IEEE80211_TX_INTFL_OFFCHAN_TX_OK |
++			   IEEE80211_TX_INTFL_RETRIED |
++			   IEEE80211_TX_CTL_NO_PS_BUFFER |
++			   IEEE80211_TX_INTFL_RETRANSMISSION |
++			   IEEE80211_TX_INTFL_MLME_CONN_TX |
++			   IEEE80211_TX_INTFL_NL80211_FRAME_TX |
++			   IEEE80211_TX_CTL_TX_OFFCHAN |
++			   IEEE80211_TX_STATUS_EOSP))
++		return false;
++
++	if (info->control.flags & (IEEE80211_TX_CTRL_PORT_CTRL_PROTO |
++				   IEEE80211_TX_CTRL_PS_RESPONSE |
++				   IEEE80211_TX_CTRL_RATE_INJECT |
++				   IEEE80211_TX_CTRL_DONT_REORDER |
++				   IEEE80211_TX_CTRL_DONT_USE_RATE_MASK))
++		return false;
++
++	return info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP ||
++	       ieee80211_is_data_present(hdr->frame_control);
++}
++
++static void ath12k_wifi7_tx_push_queue(struct ieee80211_hw *hw,
++				      struct ieee80211_txq *queue)
++{
++	struct ieee80211_tx_control control = { .sta = queue->sta };
++	struct ath12k_wifi7_tx_batch batch = {};
++	unsigned int processed = 0;
++	struct sk_buff *skb;
++
++	while ((skb = ieee80211_tx_dequeue(hw, queue))) {
++		if (!ath12k_wifi7_tx_can_batch(skb)) {
++			ath12k_wifi7_tx_batch_flush(&batch);
++			processed = 0;
++			ath12k_wifi7_mac_tx(hw, &control, skb, NULL);
++			continue;
++		}
++
++		ath12k_wifi7_mac_tx(hw, &control, skb, &batch);
++		/* Also bound failed dequeues: an allocation/mapping failure
++		 * need not produce a descriptor, but must not delay a batch.
++		 */
++		if (++processed == ATH12K_TX_BATCH_LIMIT) {
++			ath12k_wifi7_tx_batch_flush(&batch);
++			processed = 0;
++		}
++	}
++
++	/* Queue stop, AQL limit, empty queue or final failed transmission. */
++	ath12k_wifi7_tx_batch_flush(&batch);
++}
++
++static void ath12k_wifi7_mac_wake_tx_queue(struct ieee80211_hw *hw,
++					 struct ieee80211_txq *txq)
++{
++	struct ath12k_hw *ah = ath12k_hw_to_ah(hw);
++	struct ieee80211_txq *queue;
++
++	/* Match mac80211's default scheduler, including its cross-AC
++	 * serialization. Only the synchronous queue-drain boundary changes.
++	 */
++	spin_lock(&ah->txq_lock);
++	ieee80211_txq_schedule_start(hw, txq->ac);
++	while ((queue = ieee80211_next_txq(hw, txq->ac))) {
++		ath12k_wifi7_tx_push_queue(hw, queue);
++		ieee80211_return_txq(hw, queue, false);
++	}
++	ieee80211_txq_schedule_end(hw, txq->ac);
++	spin_unlock(&ah->txq_lock);
++}
++
+ static const struct ieee80211_ops ath12k_ops_wifi7 = {
+ 	.tx				= ath12k_wifi7_mac_op_tx,
+-	.wake_tx_queue			= ieee80211_handle_wake_tx_queue,
++	.wake_tx_queue			= ath12k_wifi7_mac_wake_tx_queue,
+ 	.start                          = ath12k_mac_op_start,
+ 	.stop                           = ath12k_mac_op_stop,
+ 	.reconfig_complete              = ath12k_mac_op_reconfig_complete,

@@ -44,7 +44,7 @@ def main():
         raise ValueError('patch must change only unique ath12k C/header files')
     sync = ['rsync', '-a', '--checksum', '--delete', str(parent) + '/', str(root) + '/']
     subprocess.run(sync, check=True)
-    subprocess.run(['patch', '--batch', '--fuzz=0', '-p1'], input=patch, cwd=root, check=True)
+    subprocess.run(['patch', '--batch', '--no-backup-if-mismatch', '--fuzz=0', '-p1'], input=patch, cwd=root, check=True)
     changed = subprocess.check_output(sync[:2] + [
         '--dry-run', '--itemize-changes', '--no-times', '--omit-dir-times'
     ] + sync[2:], text=True).splitlines()
