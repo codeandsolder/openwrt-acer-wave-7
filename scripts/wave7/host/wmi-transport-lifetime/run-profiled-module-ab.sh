@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# A/B/A module-only contrast on one immutable RF profile. Always restore the
+# approved parent after a candidate with a successful native soak.
+set -Eeuo pipefail
+umask 077
+fail(){ echo "PROFILED_MODULE_AB_FAIL $*" >&2; exit 1; }
+[[ $# == 4 ]] || fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT'
+candidate=$(realpath -e "$1")
+parent=$(realpath -e "$2")
+prev=$(realpath -e "$3")
+out=$(realpath -m "$4")
+lab=/home/jan/firmware/wave7/trials
+[[ "$candidate" == "$lab"/* && "$parent" == "$lab"/* && "$candidate" != "$parent" &&
+   "$prev" == "$parent"/runs/native-* && "$out" == "$candidate"/harness-verification/* ]] || fail 'trial directory'
+[[ $(cat "$prev/status") == SOAK_PASS ]] || fail 'predecessor soak'
+h=$(dirname "$(realpath "$0")")
+t="$h/../secondary-ap/trial-native-image.sh"
+lock="$lab/20261120-secondary-ap-guard8/.lab-control.lock"
+[[ -f $lock && ! -L $lock && -O $lock ]] || fail 'lab lock'
+exec 8<>"$lock"
+flock -n 8 || fail 'lab busy'
+profile=$(jq -er .band_profile "$parent/native-manifest.json")
+[[ "$profile" == "$(jq -er .band_profile "$candidate/native-manifest.json")" ]] || fail 'RF mismatch'
+case "$profile" in 5g80|5g160) band=5 ;; 6g80|6g160) band=6 ;; *) fail 'RF profile' ;; esac
+[[ $(jq -cS .module_sha256 "$parent/native-manifest.json") != "$(jq -cS .module_sha256 "$candidate/native-manifest.json")" ]] || fail 'no module contrast'
+bash "$t" --verify-artifacts "$candidate" "$parent"
+mkdir -m 700 "$out"
+exec > >(tee "$out/wrapper.log") 2>&1
+run_load(){
+    local run=$1 tag=$2 mode=$3 base directory case_path
+    base=$(dirname "$(dirname "$run")")
+    directory="$base/harness-verification/${out##*/}-$tag"
+    bash "$h/run-band-load.sh" "$run" "$directory" "$mode" || return 1
+    rg -q '^BAND_LOAD_COMPLETE ' "$directory/wrapper.log" || return 1
+    case_path=$(realpath -e "$(cat "$directory/single-$band-dir.txt")") || return 1
+    [[ "$case_path" == "$run"/client-ab-* && $(cat "$case_path/status") == exit=0 ]] || return 1
+    printf '%s\n' "$case_path" > "$out/$tag-dir.txt"
+}
+contrast(){
+    local a=$1 b=$2 mode=$3
+    uv run --offline --no-project python -B "$h/compare-load.py" --band "$band" "$(cat "$out/$a-dir.txt")" "$(cat "$out/$b-dir.txt")" > "$out/$mode.json" || return 1
+    jq -e '.matched == true' "$out/$mode.json" >/dev/null
+}
+run_load "$prev" a-default --single-link
+run_load "$prev" a-spread --irq-diagnostic
+bash "$t" --run-native "$candidate" "$parent" "$prev" | tee "$out/candidate-native.log"
+run=$(sed -n 's/^RUN_DIR=//p' "$out/candidate-native.log" | tail -1)
+[[ "$run" == "$candidate"/runs/native-* && $(cat "$run/status") == SOAK_PASS ]] || fail 'candidate soak'
+printf '%s\n' "$run" > "$out/candidate-run.txt"
+rc=0
+run_load "$run" b-default --single-link || rc=1
+if (( ! rc )); then run_load "$run" b-spread --irq-diagnostic || rc=1; fi
+if (( ! rc )); then
+    contrast a-default b-default ab-default || rc=1
+    contrast a-spread b-spread ab-spread || rc=1
+fi
+# Restore through the same independent guarded supervisor, not an ad-hoc flash.
+bash "$t" --run-native "$parent" "$candidate" "$run" | tee "$out/restore-native.log"
+restored=$(sed -n 's/^RUN_DIR=//p' "$out/restore-native.log" | tail -1)
+[[ "$restored" == "$parent"/runs/native-* && $(cat "$restored/status") == SOAK_PASS ]] || fail 'parent restoration'
+printf '%s\n' "$restored" > "$out/restored-run.txt"
+(( ! rc )) || fail 'candidate load/contrast failed; parent restored'
+run_load "$restored" a2-default --single-link
+run_load "$restored" a2-spread --irq-diagnostic
+contrast a-default a2-default drift-default
+contrast a-spread a2-spread drift-spread
+contrast a2-default b-default a2b-default
+contrast a2-spread b-spread a2b-spread
+echo "PROFILED_MODULE_AB_COMPLETE $(date -Is)"

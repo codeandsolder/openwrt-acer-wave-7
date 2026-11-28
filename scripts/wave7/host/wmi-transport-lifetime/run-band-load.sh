@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Independent RF profile characterization, not a matched driver comparison.
+# Sealed load qualification on an immutable RF profile.
 set -Eeuo pipefail
 umask 077
 fail(){ echo "BAND_LOAD_FAIL $*" >&2; exit 1; }
-[[ $# == 2 || $# == 3 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --rate-diagnostic | --irq-diagnostic]'
+[[ $# == 2 || $# == 3 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic]'
 run=$(realpath -e "$1")
 base=$(dirname "$(dirname "$run")")
 out=$(realpath -m "$2")
@@ -12,9 +12,12 @@ lab=/home/jan/firmware/wave7/trials
 resume=''
 rate_diagnostic=0
 irq_diagnostic=0
+single_link=0
 if [[ $# == 3 ]]; then
     if [[ $3 == --rate-diagnostic ]]; then
         rate_diagnostic=1
+    elif [[ $3 == --single-link ]]; then
+        single_link=1
     elif [[ $3 == --irq-diagnostic ]]; then
         irq_diagnostic=1
     else
@@ -66,6 +69,9 @@ remote_sha=$(ssh -o BatchMode=yes acer "ssh -o BatchMode=yes wyse-eth 'sha256sum
 [[ "$remote_sha" == "$local_sha" ]] || fail 'client helper digest'
 ids=("single-$band" "dual-$band" dual-24)
 rate_args=()
+if (( single_link )); then
+    ids=("single-$band")
+fi
 if (( irq_diagnostic )); then
     ids=("single-$band")
     rate_args=(--ap-irq-spread)
