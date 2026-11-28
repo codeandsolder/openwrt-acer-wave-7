@@ -21,6 +21,7 @@ verify_special_nodes = helpers['verify_special_nodes']
 IDENTITIES = helpers['IDENTITIES']
 RADIO = helpers['RADIO']
 bands = runpy.run_path(str(Path(__file__).with_name('band-profile.py')))
+dependencies = runpy.run_path(str(Path(__file__).with_name('module-dependencies.py')))['dependencies']
 
 
 def module_key(name):
@@ -163,7 +164,7 @@ def main():
             module = root / moddir / name
             check(module.is_file() and not module.is_symlink() and sha(module) == before, f'parent module digest: {name}')
             check(cmd('modinfo', '-F', 'vermagic', module) == cmd('modinfo', '-F', 'vermagic', a.modules / name), f'module vermagic: {name}')
-            check(cmd('modinfo', '-F', 'depends', module) == cmd('modinfo', '-F', 'depends', a.modules / name), f'module depends: {name}')
+            check(dependencies(cmd('modinfo', '-F', 'depends', module)) == dependencies(cmd('modinfo', '-F', 'depends', a.modules / name)), f'module depends: {name}')
             module.write_bytes((a.modules / name).read_bytes())
             if before != modules[name][1]:
                 module_delta.add(module.relative_to(root).as_posix())

@@ -5,6 +5,9 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import runpy
+
+dependencies = runpy.run_path(str(Path(__file__).with_name("module-dependencies.py")))["dependencies"]
 
 
 def require(ok, message):
@@ -58,7 +61,7 @@ def main():
     for name, f in new.items():
         vermagic = run('modinfo', '-F', 'vermagic', f)
         require(vermagic.split()[0] == a.kernel and vermagic == run('modinfo', '-F', 'vermagic', old[name]), f'vermagic: {name}')
-        require(run('modinfo', '-F', 'depends', f) == run('modinfo', '-F', 'depends', old[name]), f'depends: {name}')
+        require(dependencies(run('modinfo', '-F', 'depends', f)) == dependencies(run('modinfo', '-F', 'depends', old[name])), f'depends: {name}')
         u, v = imports(f), imports(old[name])
         require(not u - available, f'unresolved {name}: {sorted(u - available)}')
         require(name in selected or not u & changed, f'unchanged closure consumer: {name}')
@@ -71,8 +74,8 @@ def main():
             continue
         require(not imports(f) & changed, f'outside consumer of changed export: {name}')
         # Do not silently mix an ABI consumer outside the rebuilt closure.
-        dependencies = set(run('modinfo', '-F', 'depends', f).strip().split(','))
-        require(not dependencies & {Path(n).stem.replace('-', '_') for n in selected}, f'outside closure dependency: {name}')
+        external_dependencies = dependencies(run('modinfo', '-F', 'depends', f))
+        require(not external_dependencies & {Path(n).stem.replace('-', '_') for n in selected}, f'outside closure dependency: {name}')
         external.append(name)
     print(json.dumps(dict(modules=records, external_consumers=external,
                           exports_changed=sorted(changed), parent_reproduced=sorted(old),
