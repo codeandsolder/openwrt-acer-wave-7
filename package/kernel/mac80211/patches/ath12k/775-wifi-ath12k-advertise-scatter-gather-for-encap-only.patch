@@ -1,0 +1,21 @@
+Subject: [PATCH] wifi: ath12k: limit TX scatter-gather to Ethernet encap
+
+The WiFi 7 TX scatter-gather implementation supports Ethernet encap
+only. Advertise the feature through mac80211's encap-specific interface
+so the stack resolves fragmented frames before the native 802.11 path.
+Require firmware and hardware encap support as well as TX SG support.
+
+---
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -15197,8 +15197,8 @@
+ 
+ 	if (!is_raw_mode) {
+ 		hw->netdev_features = NETIF_F_HW_CSUM;
+-		if (supports_tx_sg)
+-			hw->netdev_features |= NETIF_F_SG;
++		if (supports_tx_sg && eth_offload)
++			hw->encap_netdev_features |= NETIF_F_SG;
+ 		ieee80211_hw_set(hw, SW_CRYPTO_CONTROL);
+ 		ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);
+ 	}
