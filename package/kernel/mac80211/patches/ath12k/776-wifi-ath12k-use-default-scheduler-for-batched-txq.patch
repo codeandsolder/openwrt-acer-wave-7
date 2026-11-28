@@ -1,0 +1,61 @@
+Subject: [PATCH] wifi: ath12k: use default scheduler for batched TXQ
+
+Keep the doorbell batching in the synchronous drain callback and
+share mac80211 scheduling, including AQL completion wakeups. Remove
+the redundant per-hardware scheduling lock.
+
+---
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -839,8 +839,6 @@
+ 	 * between hardware start<=>reconfigure<=>stop transitions.
+ 	 */
+ 	struct mutex hw_mutex;
+-	/* Serialize mac80211 TXQ scheduling rounds across ACs. */
+-	spinlock_t txq_lock;
+ 	enum ath12k_hw_state state;
+ 	bool regd_updated;
+ 	bool use_6ghz_regd;
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -15575,7 +15575,6 @@
+ 	ah->num_radio = num_pdev_map;
+ 
+ 	mutex_init(&ah->hw_mutex);
+-	spin_lock_init(&ah->txq_lock);
+ 	init_completion(&ah->peer_ml_id_done);
+ 
+ 	spin_lock_init(&ah->dp_hw.peer_lock);
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hw.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hw.c
+@@ -1306,28 +1306,10 @@
+ 	ath12k_wifi7_tx_batch_flush(&batch);
+ }
+ 
+-static void ath12k_wifi7_mac_wake_tx_queue(struct ieee80211_hw *hw,
+-					 struct ieee80211_txq *txq)
+-{
+-	struct ath12k_hw *ah = ath12k_hw_to_ah(hw);
+-	struct ieee80211_txq *queue;
+-
+-	/* Match mac80211's default scheduler, including its cross-AC
+-	 * serialization. Only the synchronous queue-drain boundary changes.
+-	 */
+-	spin_lock(&ah->txq_lock);
+-	ieee80211_txq_schedule_start(hw, txq->ac);
+-	while ((queue = ieee80211_next_txq(hw, txq->ac))) {
+-		ath12k_wifi7_tx_push_queue(hw, queue);
+-		ieee80211_return_txq(hw, queue, false);
+-	}
+-	ieee80211_txq_schedule_end(hw, txq->ac);
+-	spin_unlock(&ah->txq_lock);
+-}
+-
+ static const struct ieee80211_ops ath12k_ops_wifi7 = {
+ 	.tx				= ath12k_wifi7_mac_op_tx,
+-	.wake_tx_queue			= ath12k_wifi7_mac_wake_tx_queue,
++	.wake_tx_queue			= ieee80211_handle_wake_tx_queue,
++	.txq_push			= ath12k_wifi7_tx_push_queue,
+ 	.start                          = ath12k_mac_op_start,
+ 	.stop                           = ath12k_mac_op_stop,
+ 	.reconfig_complete              = ath12k_mac_op_reconfig_complete,

@@ -1,0 +1,57 @@
+Subject: [PATCH] wifi: mac80211: allow batched default TXQ drain
+
+Allow a driver to provide a synchronous TXQ drain while retaining the
+mac80211 scheduler and its AQL completion wakeups. The driver owns
+only dequeue and submission, not the scheduling round.
+
+---
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -4717,6 +4717,11 @@
+  *	the function call.
+  *
+  * @wake_tx_queue: Called when new packets have been added to the queue.
++ * @txq_push: Optional synchronous drain for ieee80211_handle_wake_tx_queue.
++ *	Called with RCU held, bottom halves disabled and the default scheduler
++ *	lock held. Dequeue using ieee80211_tx_dequeue(), submit frames and
++ *	publish all pending descriptors before returning. Do not schedule
++ *	or return TXQs from this callback.
+  * @sync_rx_queues: Process all pending frames in RSS queues. This is a
+  *	synchronization which is needed in case driver has in its RSS queues
+  *	pending frames that were received prior to the control path action
+@@ -5154,6 +5159,8 @@
+ 
+ 	void (*wake_tx_queue)(struct ieee80211_hw *hw,
+ 			      struct ieee80211_txq *txq);
++	void (*txq_push)(struct ieee80211_hw *hw,
++			 struct ieee80211_txq *txq);
+ 	void (*sync_rx_queues)(struct ieee80211_hw *hw);
+ 
+ 	int (*start_nan)(struct ieee80211_hw *hw,
+--- a/net/mac80211/main.c
++++ b/net/mac80211/main.c
+@@ -806,6 +806,10 @@
+ 		    !ops->configure_filter || !ops->wake_tx_queue))
+ 		return NULL;
+ 
++	if (WARN_ON(ops->txq_push &&
++		    ops->wake_tx_queue != ieee80211_handle_wake_tx_queue))
++		return NULL;
++
+ 	if (WARN_ON(ops->sta_state && (ops->sta_add || ops->sta_remove)))
+ 		return NULL;
+ 
+--- a/net/mac80211/util.c
++++ b/net/mac80211/util.c
+@@ -290,6 +290,11 @@
+ 		.sta = queue->sta,
+ 	};
+ 	struct sk_buff *skb;
++
++	if (local->ops->txq_push) {
++		local->ops->txq_push(&local->hw, queue);
++		return;
++	}
+ 
+ 	while (1) {
+ 		skb = ieee80211_tx_dequeue(&local->hw, queue);
