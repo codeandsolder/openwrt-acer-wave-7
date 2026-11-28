@@ -1,0 +1,32 @@
+From: Julius Bairaktaris <julius@bairaktaris.de>
+Subject: [PATCH] wifi: mac80211: compute the airtime estimate in 64 bits
+
+Avoid overflow before dividing the scaled duration by the reference packet
+size. This affects long aggregates and future TSO batches.
+
+Link: https://kernelthread.org/t/20261128160335.1815537-1-julius%40bairaktaris.de
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+---
+--- a/net/mac80211/airtime.c
++++ b/net/mac80211/airtime.c
+@@ -614,9 +614,7 @@
+ 	if (!duration)
+ 		return 0;
+ 
+-	duration *= len;
+-	duration /= AVG_PKT_SIZE;
+-	duration /= 1024;
++	duration = div_u64(mul_u32_u32(duration, len), AVG_PKT_SIZE * 1024);
+ 
+ 	return duration + overhead;
+ }
+@@ -811,8 +809,7 @@
+ 	else
+ 		agg_shift = 6;
+ 
+-	duration *= len;
+-	duration /= AVG_PKT_SIZE;
++	duration = div_u64(mul_u32_u32(duration, len), AVG_PKT_SIZE);
+ 	duration += (overhead * 1024 >> agg_shift);
+ 
+ 	return duration;
