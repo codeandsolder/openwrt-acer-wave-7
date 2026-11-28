@@ -1,0 +1,86 @@
+Subject: [PATCH] wifi: ath12k: batch regular RX delivery to GRO
+
+Accumulate mac80211 output for the regular REO receive batch and pass it
+to GRO after frame processing. Preserve existing linearization, page
+ownership, station/link attribution and exceptional receive delivery.
+The batching approach follows Lorenzo Bianconi's ath-next v2 series of
+2026-11-13; separate it from the non-linear skb conversion for measurement.
+
+Link: https://lore.kernel.org/ath12k/20261113-ath12k-rx-avoid-realloc-v2-0-46d186f8688b@oss.qualcomm.com/
+---
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -1396,7 +1396,8 @@
+ 
+ void ath12k_dp_rx_deliver_msdu(struct ath12k_pdev_dp *dp_pdev, struct napi_struct *napi,
+ 			       struct sk_buff *msdu,
+-			       struct hal_rx_desc_data *rx_info)
++			       struct hal_rx_desc_data *rx_info,
++			       struct list_head *list)
+ {
+ 	struct ath12k_dp *dp = dp_pdev->dp;
+ 	struct ieee80211_rx_status *rx_status;
+@@ -1448,7 +1449,10 @@
+ 
+ 	/* TODO: trace rx packet */
+ 
+-	ieee80211_rx_napi(ath12k_pdev_dp_to_hw(dp_pdev), pubsta, msdu, napi);
++	if (list)
++		ieee80211_rx_list(ath12k_pdev_dp_to_hw(dp_pdev), pubsta, msdu, list);
++	else
++		ieee80211_rx_napi(ath12k_pdev_dp_to_hw(dp_pdev), pubsta, msdu, napi);
+ }
+ EXPORT_SYMBOL(ath12k_dp_rx_deliver_msdu);
+ 
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.h
+@@ -197,7 +197,8 @@
+ 			    struct ath12k_dp_peer *peer);
+ void ath12k_dp_rx_deliver_msdu(struct ath12k_pdev_dp *dp_pdev, struct napi_struct *napi,
+ 			       struct sk_buff *msdu,
+-			       struct hal_rx_desc_data *rx_info);
++			       struct hal_rx_desc_data *rx_info,
++			       struct list_head *list);
+ bool ath12k_dp_rx_check_nwifi_hdr_len_valid(struct ath12k_dp *dp,
+ 					    struct sk_buff *msdu,
+ 					    struct hal_rx_desc_data *rx_info);
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
+@@ -677,7 +677,8 @@
+ 	struct ath12k_dp_hw_group *dp_hw_grp = &ag->dp_hw_grp;
+ 	struct ieee80211_rx_status rx_status = {};
+ 	struct ath12k_skb_rxcb *rxcb;
+-	struct sk_buff *msdu;
++	struct sk_buff *msdu, *tmp;
++	LIST_HEAD(rx_list);
+ 	struct ath12k *ar;
+ 	struct ath12k_pdev_dp *dp_pdev;
+ 	struct ath12k_hw_link *hw_links = ag->hw_links;
+@@ -728,7 +729,17 @@
+ 			continue;
+ 		}
+ 
+-		ath12k_dp_rx_deliver_msdu(dp_pdev, napi, msdu, &rx_info);
++		ath12k_dp_rx_deliver_msdu(dp_pdev, napi, msdu, &rx_info, &rx_list);
++	}
++
++	/* Keep packet processing and GRO in separate phases of this poll. */
++	if (napi) {
++		list_for_each_entry_safe(msdu, tmp, &rx_list, list) {
++			skb_list_del_init(msdu);
++			napi_gro_receive(napi, msdu);
++		}
++	} else {
++		netif_receive_skb_list(&rx_list);
+ 	}
+ 
+ 	rcu_read_unlock();
+@@ -1973,7 +1984,7 @@
+ 
+ 	rx_info.rx_status->flag |= RX_FLAG_SKIP_MONITOR;
+ 
+-	ath12k_dp_rx_deliver_msdu(dp_pdev, napi, msdu, &rx_info);
++	ath12k_dp_rx_deliver_msdu(dp_pdev, napi, msdu, &rx_info, NULL);
+ }
+ 
+ void ath12k_wifi7_dp_setup_pn_check_reo_cmd(struct ath12k_hal_reo_cmd *cmd,
