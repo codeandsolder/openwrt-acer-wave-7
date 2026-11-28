@@ -629,6 +629,20 @@ restore_client(){
         sleep 3
     done
 }
+close_wyse_transport(){
+    local deadline=$((SECONDS + 10))
+    if [[ -n $ssh_socket ]]; then
+        ssh -S "$ssh_socket" -O exit acer > "$out/ssh-control-close.txt" 2>&1 || :
+        # OpenSSH acknowledges the exit request before unlinking its socket.
+        while [[ -e $ssh_socket || -L $ssh_socket ]]; do
+            (( SECONDS < deadline )) || return 1
+            sleep 0.1
+        done
+    fi
+    if [[ -n $ssh_dir ]]; then
+        rmdir -- "$ssh_dir" || return 1
+    fi
+}
 cleanup(){
     local rc=$?
     trap - EXIT
@@ -657,12 +671,7 @@ cleanup(){
     if (( active )); then
         restore_client 90 || rc=1
     fi
-    if [[ -n $ssh_socket ]]; then
-        ssh -S "$ssh_socket" -O exit acer > "$out/ssh-control-close.txt" 2>&1 || :
-    fi
-    if [[ -n $ssh_dir ]]; then
-        rmdir "$ssh_dir" || rc=1
-    fi
+    close_wyse_transport || rc=1
     printf 'exit=%s\n' "$rc" > "$out/status"
     (cd "$out"; find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\0' | sort -z | xargs -0 sha256sum > SHA256SUMS)
     printf 'PRIMARY_CLIENT_TEST_DIR=%s\n' "$out"
