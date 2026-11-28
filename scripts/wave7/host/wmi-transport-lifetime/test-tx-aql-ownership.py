@@ -31,7 +31,7 @@ def main():
     core = (driver / 'core.h').read_text()
     retire = one(core, r'^static inline void ath12k_tx_aql_complete\(.*?^\}')
     free = one(core, r'^static inline void ath12k_free_txskb\(.*?^\}')
-    op = one((driver / 'wifi7/hw.c').read_text(), r'^static void\s+ath12k_wifi7_mac_op_tx\(.*?^\}')
+    op = one((driver / 'wifi7/hw.c').read_text(), r'^static void\s+ath12k_wifi7_mac_tx\(.*?^\}')
     complete = one((driver / 'wifi7/dp_tx.c').read_text(), r'^static void\nath12k_wifi7_dp_tx_complete_record\(.*?^\}')
     wmi = one((driver / 'wmi.c').read_text(), r'^static int wmi_process_mgmt_tx_comp\(.*?^\}')
     mgmt = one((driver / 'mac.c').read_text(), r'^static void ath12k_mac_tx_mgmt_free\(.*?^\}')

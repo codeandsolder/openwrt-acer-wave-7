@@ -47,6 +47,7 @@ def main():
     constants += '\n' + '\n'.join(re.findall(r'^#define MAX_(?:TQM_RELEASE_REASON|FW_TX_STATUS) [0-9]+$',dp,re.M))
     enums = '\n'.join(one(hal,rf'^enum {tag} \{{.*?^\}};') for tag in
                        ('hal_wbm_rel_src_module','hal_wbm_htt_tx_comp_status'))
+    enums += '\n' + one(dp, r'^enum ath12k_tx_attempt_class \{.*?^\};')
     code = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -66,6 +67,7 @@ typedef uint64_t dma_addr_t;
 #define HAL_TX_STATUS_FLAGS_RATE_STATS_VALID BIT(3)
 #define upper_32_bits(x) ((u32)((uint64_t)(x) >> 32))
 #define le32_to_cpu(x) (x)
+#define cpu_to_le32(x) (x)
 static u32 le32_encode_bits(u32 val,u32 mask) {return (val<<__builtin_ctz(mask))&mask;}
 static u32 le32_get_bits(u32 val,u32 mask) {return (val&mask)>>__builtin_ctz(mask);}
 #define u32_get_bits le32_get_bits
@@ -107,7 +109,7 @@ struct ath12k_dp {
 struct hal_tx_info { uint64_t paddr; unsigned data_len,encap_type,encrypt_type; };
 ''' + ext_structs + r'''
 struct hal_wbm_completion_ring_tx {u32 info0,info1,info2,info3; struct {u32 info0;} rate_stats;};
-struct hal_tx_status {enum hal_wbm_rel_src_module buf_rel_source; unsigned status,ppdu_id,peer_id,ack_rssi,flags,pkt_type,mcs,sgi,bw,tones,ofdma;};
+struct hal_tx_status {enum hal_wbm_rel_src_module buf_rel_source; unsigned status,ppdu_id,peer_id,ack_rssi,flags,pkt_type,mcs,sgi,bw,tones,ofdma,try_cnt,attempt_class;};
 static unsigned moves,unmaps,ext_unmaps,ext_frees;
 static bool in_rcu;
 static struct sk_buff *payload,*extension;

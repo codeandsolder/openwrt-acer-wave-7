@@ -15,7 +15,7 @@ the TXQ callback. Count actual doorbells for hardware A/B validation.
 ---
 --- a/drivers/net/wireless/ath/ath12k/core.h
 +++ b/drivers/net/wireless/ath/ath12k/core.h
-@@ -824,6 +824,8 @@
+@@ -839,6 +839,8 @@
  	 * between hardware start<=>reconfigure<=>stop transitions.
  	 */
  	struct mutex hw_mutex;
@@ -26,7 +26,7 @@ the TXQ callback. Count actual doorbells for hardware A/B validation.
  	bool use_6ghz_regd;
 --- a/drivers/net/wireless/ath/ath12k/mac.c
 +++ b/drivers/net/wireless/ath/ath12k/mac.c
-@@ -15567,6 +15567,7 @@
+@@ -15575,6 +15575,7 @@
  	ah->num_radio = num_pdev_map;
  
  	mutex_init(&ah->hw_mutex);
@@ -36,7 +36,7 @@ the TXQ callback. Count actual doorbells for hardware A/B validation.
  	spin_lock_init(&ah->dp_hw.peer_lock);
 --- a/drivers/net/wireless/ath/ath12k/dp.h
 +++ b/drivers/net/wireless/ath/ath12k/dp.h
-@@ -56,6 +56,8 @@
+@@ -55,6 +55,8 @@
  
  struct dp_tx_ring {
  	u8 tcl_data_ring_id;
@@ -44,15 +44,15 @@ the TXQ callback. Count actual doorbells for hardware A/B validation.
 +	bool hp_pending;
  	struct dp_srng tcl_data_ring;
  	struct dp_srng tcl_comp_ring;
- 	struct hal_wbm_completion_ring_tx *tx_status;
-@@ -448,6 +450,7 @@
- 	u32 tx_wbm_rel_source[HAL_WBM_REL_SRC_MODULE_MAX];
- 	u32 tx_enqueued[DP_TCL_NUM_RING_MAX];
- 	u32 tx_completed[DP_TCL_NUM_RING_MAX];
-+	u32 tx_doorbells[DP_TCL_NUM_RING_MAX];
- 	u32 reo_excep_msdu_buf_type;
  };
- 
+@@ -452,6 +454,7 @@
+ 	u32 rx_wbm_rel_source[HAL_WBM_REL_SRC_MODULE_MAX][ATH12K_MAX_DEVICES];
+ 	struct ath12k_tx_completion_stats tx_completion[DP_TCL_NUM_RING_MAX];
+ 	u32 tx_enqueued[DP_TCL_NUM_RING_MAX];
++	u32 tx_doorbells[DP_TCL_NUM_RING_MAX];
+ 	u32 tx_sg_enqueued[DP_TCL_NUM_RING_MAX];
+ 	u32 tx_sg_fragments[DP_TCL_NUM_RING_MAX];
+ 	u32 reo_excep_msdu_buf_type;
 --- a/drivers/net/wireless/ath/ath12k/dp.c
 +++ b/drivers/net/wireless/ath/ath12k/dp.c
 @@ -523,6 +523,7 @@
@@ -65,7 +65,7 @@ the TXQ callback. Count actual doorbells for hardware A/B validation.
  					   HAL_TCL_DATA, i, 0,
 --- a/drivers/net/wireless/ath/ath12k/debugfs.c
 +++ b/drivers/net/wireless/ath/ath12k/debugfs.c
-@@ -1220,6 +1220,14 @@
+@@ -1247,6 +1247,14 @@
  
  	len += scnprintf(buf + len, size - len, "\n");
  
@@ -104,12 +104,12 @@ the TXQ callback. Count actual doorbells for hardware A/B validation.
 -		       bool gsn_valid, int mcbc_gsn, bool is_mcast);
 +		       bool gsn_valid, int mcbc_gsn, bool is_mcast,
 +		       struct ath12k_wifi7_tx_batch *batch);
- void ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id);
+ bool ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id,
+ 					   unsigned int budget);
  u32 ath12k_wifi7_dp_tx_get_vdev_bank_config(struct ath12k_base *ab,
- 					    struct ath12k_link_vif *arvif);
 --- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
 +++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
-@@ -72,10 +72,68 @@
+@@ -106,10 +106,68 @@
  
  #define ATH12K_AST_HASH_MASK	0xF
  
@@ -180,7 +180,7 @@ the TXQ callback. Count actual doorbells for hardware A/B validation.
  {
  	struct ath12k_dp *dp = dp_pdev->dp;
  	struct ath12k_hal *hal = dp->hal;
-@@ -356,7 +414,7 @@
+@@ -421,7 +479,7 @@
  		/* NOTE: It is highly unlikely we'll be running out of tcl_ring
  		 * desc because the desc is directly enqueued onto hw queue.
  		 */
@@ -189,7 +189,7 @@ the TXQ callback. Count actual doorbells for hardware A/B validation.
  		dp->device_stats.tx_err.desc_na[ti.ring_id]++;
  		spin_unlock_bh(&tcl_ring->lock);
  		ret = -ENOMEM;
-@@ -392,9 +450,14 @@
+@@ -471,9 +529,14 @@
  
  	/* Completions can run on another CPU as soon as the ring is published. */
  	atomic_inc(&dp_pdev->num_tx_pending);
@@ -207,7 +207,7 @@ the TXQ callback. Count actual doorbells for hardware A/B validation.
  
 --- a/drivers/net/wireless/ath/ath12k/wifi7/hw.c
 +++ b/drivers/net/wireless/ath/ath12k/wifi7/hw.c
-@@ -996,9 +996,10 @@
+@@ -998,9 +998,10 @@
  };
  
  /* Note: called under rcu_read_lock() */
@@ -221,7 +221,7 @@ the TXQ callback. Count actual doorbells for hardware A/B validation.
  {
  	struct ath12k_skb_cb *skb_cb = ATH12K_SKB_CB(skb);
  	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
-@@ -1118,7 +1119,7 @@
+@@ -1133,7 +1134,7 @@
  	if (!vif->valid_links || !is_mcast || is_dvlan ||
  	    (skb_cb->flags & ATH12K_SKB_HW_80211_ENCAP) ||
  	    test_bit(ATH12K_FLAG_RAW_MODE, &ar->ab->dev_flags)) {
@@ -229,17 +229,17 @@ the TXQ callback. Count actual doorbells for hardware A/B validation.
 +		ret = ath12k_wifi7_dp_tx(dp_pdev, arvif, arsta, skb, false, 0, is_mcast, batch);
  		if (unlikely(ret)) {
  			ath12k_warn(ar->ab, "failed to transmit frame %d\n", ret);
- 			ieee80211_free_txskb(ar->ah->hw, skb);
-@@ -1193,7 +1194,7 @@
- 
+ 			ath12k_free_txskb(ar->ah->hw, skb);
+@@ -1209,7 +1210,7 @@
  skip_peer_find:
+ 			ieee80211_tx_aql_clone(hw, skb_cb->aql_owner, msdu_copied);
  			ret = ath12k_wifi7_dp_tx(tmp_dp_pdev, tmp_arvif, arsta,
 -						 msdu_copied, true, mcbc_gsn, is_mcast);
 +						 msdu_copied, true, mcbc_gsn, is_mcast, batch);
  			if (unlikely(ret)) {
  				if (ret == -ENOMEM) {
  					/* Drops are expected during heavy multicast
-@@ -1216,9 +1217,100 @@
+@@ -1233,9 +1234,100 @@
  	}
  }
  

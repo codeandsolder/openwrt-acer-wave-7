@@ -24,6 +24,7 @@ def main():
     tx = (root / 'wifi7/dp_tx.c').read_text()
     function = one(tx, r'^int ath12k_wifi7_dp_tx\(.*?^\}')
     ring = one(function, r'^tcl_ring_sel:.*?(?=^\tspin_lock_bh\(&arvif->link_stats_lock\);)')
+    publish = one(tx, r'^static void ath12k_wifi7_tx_publish\(.*?^\}')
     unwind = one(function, r'^fail_unmap_dma_ext:.*?^\}')
     align = one(common, r'^static void ath12k_dp_tx_move_payload\(.*?^\}') + '\n' + one(common, r'^int ath12k_dp_tx_align_payload\(.*?^\}')
     assert function.count('ath12k_dp_tx_assign_buffer(') == 1
@@ -70,7 +71,7 @@ struct sk_buff {
 #define skb_frag_size(f) (*(f))
 struct ath12k_hw_params { unsigned max_tx_ring; bool tcl_ring_retry; u32 iova_mask; };
 struct hal_srng { int lock; unsigned ring; };
-struct dp_tx_ring { struct { unsigned ring_id; } tcl_data_ring; };
+struct dp_tx_ring { struct { unsigned ring_id; } tcl_data_ring; bool hp_pending; };
 struct ath12k_hal {
     struct { unsigned rbm_id; } tcl_to_wbm_rbm_map[8];
     struct hal_srng srng_list[8];
@@ -78,9 +79,10 @@ struct ath12k_hal {
 struct ath12k_base { int unused; };
 struct ath12k_dp {
     struct ath12k_hw_params *hw_params;
+    struct ath12k_base *ab;
     void *dev;
     struct dp_tx_ring tx_ring[8];
-    struct { struct { unsigned desc_na[8]; } tx_err; } device_stats;
+    struct { struct { unsigned desc_na[8]; } tx_err; unsigned tx_doorbells[8]; } device_stats;
 };
 struct ath12k_tx_desc_info { unsigned unused; };
 struct hal_tcl_data_cmd { int unused; };
@@ -98,6 +100,8 @@ static void ath12k_hal_srng_access_begin(struct ath12k_base *ab, struct hal_srng
 { (void)ab; assert(ring->lock); }
 static void ath12k_hal_srng_access_end(struct ath12k_base *ab, struct hal_srng *ring)
 { (void)ab; assert(ring->lock); }
+#define lockdep_assert_held(l) assert(*(l))
+''' + publish + r'''
 static struct hal_tcl_data_cmd *ath12k_hal_srng_src_get_next_entry(struct ath12k_base *ab, struct hal_srng *ring)
 {
     static struct hal_tcl_data_cmd cmd;
@@ -142,7 +146,9 @@ static int skb_cow(struct sk_buff *s, unsigned headroom)
 static int submit(struct ath12k_dp *dp, struct ath12k_hal *hal, unsigned selector,
                   bool ext, unsigned fail, uintptr_t data_addr, uintptr_t ext_addr)
 {
-    struct ath12k_base base = {0}, *ab = &base;
+    static struct ath12k_base base;
+    struct ath12k_base *ab = &base;
+    dp->ab = ab;
     struct ath12k_link_vif av = {0}, *arvif = &av;
     struct ath12k_tx_desc_info desc = {0}, *tx_desc = &desc;
     static struct sk_buff data, extra;
