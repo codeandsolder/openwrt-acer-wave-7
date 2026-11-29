@@ -226,12 +226,33 @@ verify_runtime(){
     local release; release=$(jq -er .radio_release "$manifest")
     remote "lsmod | grep -E '^ath12k[[:space:]]'; lsmod | grep -E '^ath12k_wifi7[[:space:]]'; dmesg | grep -F '$release'" > "$out/${prefix}radio-runtime.txt" || return 1
 }
-ready(){
-    local s=$1 wanted_rev=$2 wanted_kernel=$3 wanted_builder=$4
+readiness_failures(){
+    local s=$1 wanted_rev=$2 wanted_kernel=$3 wanted_builder=$4 line
     for line in "rev=$wanted_rev" "merged_rev=$wanted_rev" "kernel=$wanted_kernel" "builder=$wanted_builder" bootfail=0 keep=1 token=1 q6=3 ap=2 noc=0 lan=1 lan_speed=2500 lan1=1 lan1_speed=1000 local_ready=1 ping=1 address=192.168.76.1/24; do
-        grep -Fxq "$line" <<< "$s" || return 1
+        if ! grep -Fxq "$line" <<< "$s"; then
+            printf '%s expected=%s actual=%s\n' "${line%%=*}" "${line#*=}" "$(value "$s" "${line%%=*}")"
+        fi
     done
-    systemctl is-active --quiet wave7-lab-upstream-guard8.service || return 1
+    if ! systemctl is-active --quiet wave7-lab-upstream-guard8.service; then
+        printf '%s\n' 'upstream_service expected=active actual=inactive'
+    fi
+}
+ready(){
+    [[ -z $(readiness_failures "$@") ]]
+}
+predecessor_ok(){
+    local run=$1 status
+    [[ -d $run && -f $run/status && -s $run/last-state.txt && -s $run/known_hosts ]] || return 1
+    status=$(cat "$run/status")
+    if [[ $run == "$parent"/runs/native-* && $status == SOAK_PASS ]]; then
+        return 0
+    fi
+    # A failed restore may have successfully booted and soaked its
+    # rollback image. The record belongs to the attempted target, not
+    # the currently running image. Do not rewrite or copy its status.
+    [[ $run == "$base"/runs/native-* && $status == ROLLED_BACK ]] || return 1
+    grep -Eq ' ROLLBACK_IDENTITY_VERIFIED$' "$run/observer.log" &&
+        grep -Eq ' ROLLED_BACK$' "$run/observer.log"
 }
 # Non-login SSH and remote executor sessions need not export the systemd
 # user bus environment. Resolve the real login manager runtime directory;
@@ -285,7 +306,7 @@ case "${1:-}" in
     acquire_native_lab_lock
     common_preflight
     predecessor=$(realpath -e "$4")
-    [[ $predecessor == "$parent"/runs/* && $(cat "$predecessor/status") == SOAK_PASS ]] || fail 'parent soak incomplete'
+    predecessor_ok "$predecessor" || fail 'parent soak incomplete'
     known="$predecessor/known_hosts"
     source_boot=$(value "$(cat "$predecessor/last-state.txt")" boot)
     state=$(read_state)
@@ -296,6 +317,7 @@ case "${1:-}" in
     out="$base/runs/$tag"
     mkdir -p "$out"
     verify_runtime "$rollback_manifest" predecessor- || fail 'predecessor runtime identity'
+    printf '%s\n' "$predecessor" > "$out/predecessor-run.txt"
     printf '%s\n' "$source_boot" > "$out/stock-boot"
     printf '%s\n' "$state" > "$out/predecessor-state.txt"
     remote 'cat /proc/sys/kernel/random/boot_id; dmesg; logread' > "$out/predecessor-capture.txt"
@@ -358,6 +380,7 @@ case "${1:-}" in
     log ARMED
     deadline=$(( $(date +%s) + 1350 ))
     current_boot='' verified=0 healthy_since=0 first_seen=0 accepted=0 restoring=0 attempted=0
+    prior_state='' prior_failures=''
     while (( $(date +%s) < deadline )); do
         now=$(date +%s)
         if [[ ! -s $known ]] && ! pin_native; then
@@ -387,6 +410,10 @@ case "${1:-}" in
             printf '%s\n' "$state" > "$out/first-$boot.txt"
         fi
         printf '%s\n' "$state" > "$out/last-state.txt"
+        if [[ "$state" != "$prior_state" ]]; then
+            { printf '=== %s\n' "$(date -Is)"; printf '%s\n' "$state"; } >> "$out/state-history.txt"
+            prior_state=$state
+        fi
         if [[ $restoring == 1 ]]; then
             [[ $gotrev == "$rollback_rev" && $(value "$state" kernel) == "$rollback_kernel" && $(value "$state" builder) == "$rollback_builder" ]] || { sleep 3; continue; }
             if (( ! verified )) && [[ $(value "$state" q6) == 3 && $(value "$state" ap) == 2 ]]; then
@@ -394,7 +421,7 @@ case "${1:-}" in
             fi
             (( verified )) || { sleep 3; continue; }
             if [[ $(value "$state" keep) == 0 ]]; then
-                "$attestor" --run "$router" "$rollback_rev" "$rollback_kernel" "$iface" "$ip" "$known" > "$out/rollback-attest.log" 2>&1 || :
+                "$attestor" --run "$router" "$rollback_rev" "$rollback_kernel" "$iface" "$ip" "$known" >> "$out/rollback-attest.log" 2>&1 || :
             elif ready "$state" "$rollback_rev" "$rollback_kernel" "$rollback_builder"; then
                 (( healthy_since )) || healthy_since=$now
                 if (( now-healthy_since >= 300 )); then finish ROLLED_BACK; fi
@@ -412,11 +439,16 @@ case "${1:-}" in
             fi
         fi
         if (( verified )) && [[ $(value "$state" keep) == 0 ]]; then
-            "$attestor" --run "$router" "$rev" "$kernel" "$iface" "$ip" "$known" > "$out/attest.log" 2>&1 || :
+            "$attestor" --run "$router" "$rev" "$kernel" "$iface" "$ip" "$known" >> "$out/attest.log" 2>&1 || :
         fi
         if [[ $(value "$state" keep) == 1 && $(value "$state" bootfail) == 0 ]]; then
             if (( ! accepted )); then accepted=1; log KEEP_BOOT; fi
-            if (( verified )) && ready "$state" "$rev" "$kernel" "$builder"; then
+            failures=$(readiness_failures "$state" "$rev" "$kernel" "$builder")
+            if [[ "$failures" != "$prior_failures" ]]; then
+                { printf '=== %s\n' "$(date -Is)"; printf '%s\n' "${failures:-READY}"; } >> "$out/readiness-history.txt"
+                prior_failures=$failures
+            fi
+            if (( verified )) && [[ -z "$failures" ]]; then
                 if (( ! healthy_since )); then healthy_since=$now; log FIRST_HEALTHY; echo SOAKING > "$out/status"; fi
                 if (( now-healthy_since >= 300 )); then
                     remote 'cat /proc/sys/kernel/random/boot_id; dmesg; iw dev ap-mld0 info' > "$out/soak-final.txt"
@@ -427,6 +459,8 @@ case "${1:-}" in
                 if [[ $(value "$state" noc) =~ ^[1-9][0-9]*$ ]] || (( now-first_seen > 165 )); then
                     (( ! attempted )) || finish ROLLBACK_FAILED 2
                     attempted=1
+                    printf '%s\n' "$state" > "$out/pre-rollback-state.txt"
+                    printf '%s\n' "$failures" > "$out/pre-rollback-readiness.txt"
                     log ROLLBACK_REQUESTED
                     remote 'cat /proc/sys/kernel/random/boot_id; dmesg; logread' > "$out/pre-rollback.txt" 2>&1 || :
                     upload "$rollback" /tmp/wave7-radio-rollback.bin || finish ROLLBACK_COPY_FAILED 2
