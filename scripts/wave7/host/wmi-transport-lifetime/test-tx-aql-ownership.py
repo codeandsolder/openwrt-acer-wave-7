@@ -24,23 +24,28 @@ def main():
     driver = root / 'drivers/net/wireless/ath/ath12k'
     sta = (mac / 'sta_info.c').read_text()
     owner = one((mac / 'sta_info.h').read_text(), r'^struct ieee80211_aql_owner \{.*?^\};')
+    completion = one((root / 'include/net/mac80211.h').read_text(), r'^struct ieee80211_aql_completion \{.*?^\};')
     helpers = '\n'.join(one(sta, rf'^(?:static )?(?:void|struct ieee80211_aql_owner \*\n)\s*{name}\(.*?^\}}') for name in (
         'ieee80211_aql_update_pending_airtime', 'ieee80211_sta_update_pending_airtime',
-        'ieee80211_tx_aql_get', 'ieee80211_tx_aql_put', 'ieee80211_tx_aql_clone',
-        'ieee80211_tx_aql_complete'))
+        'ieee80211_tx_aql_get', 'ieee80211_tx_aql_put_many', 'ieee80211_tx_aql_put', 'ieee80211_tx_aql_clone',
+        'ieee80211_tx_aql_complete_batch', 'ieee80211_tx_aql_complete'))
     core = (driver / 'core.h').read_text()
     retire = one(core, r'^static inline void ath12k_tx_aql_complete\(.*?^\}')
     free = one(core, r'^static inline void ath12k_free_txskb\(.*?^\}')
     op = one((driver / 'wifi7/hw.c').read_text(), r'^static void\s+ath12k_wifi7_mac_tx\(.*?^\}')
-    complete = one((driver / 'wifi7/dp_tx.c').read_text(), r'^static void\nath12k_wifi7_dp_tx_complete_record\(.*?^\}')
+    tx = (driver / 'wifi7/dp_tx.c').read_text()
+    prepare = one(tx, r'^static void\nath12k_wifi7_dp_tx_prepare_record\(.*?^\}')
+    complete = one(tx, r'^static void\nath12k_wifi7_dp_tx_complete_batch\(.*?^\}')
     wmi = one((driver / 'wmi.c').read_text(), r'^static int wmi_process_mgmt_tx_comp\(.*?^\}')
     mgmt = one((driver / 'mac.c').read_text(), r'^static void ath12k_mac_tx_mgmt_free\(.*?^\}')
     assert op.index('ieee80211_tx_aql_get(') < op.index('ath12k_free_txskb(')
     assert op.index('ieee80211_tx_aql_clone(') < op.index('ath12k_wifi7_dp_tx(tmp_dp_pdev')
     assert op.index('ath12k_wifi7_dp_tx(tmp_dp_pdev') < op.index('ath12k_tx_aql_complete(hw, msdu_copied')
-    assert complete.index('ath12k_wifi7_tx_retire(') < complete.index('ath12k_tx_aql_complete(')
-    assert complete.index('ath12k_tx_aql_complete(') < complete.index('ieee80211_free_txskb(')
-    assert complete.index('ath12k_tx_aql_complete(') < complete.index('atomic_dec_and_test(')
+    assert 'ath12k_wifi7_tx_retire(' in prepare
+    assert complete.index('guard(rcu)();') < complete.index('ath12k_wifi7_dp_tx_prepare_record(')
+    assert complete.index('ath12k_wifi7_dp_tx_prepare_record(') < complete.index('ieee80211_tx_aql_complete_batch(')
+    assert complete.index('ieee80211_tx_aql_complete_batch(') < complete.index('ath12k_wifi7_dp_tx_finish_record(')
+    assert complete.index('ath12k_wifi7_dp_tx_finish_record(') < complete.index('ath12k_wifi7_dp_tx_finish_pending(')
     for fn in (wmi, mgmt):
         assert fn.index('ath12k_tx_aql_complete(') < fn.index('memset(&info->status')
     cleanup = (driver / 'dp.c').read_text()
@@ -62,16 +67,18 @@ typedef uint16_t u16;
 typedef struct { int value; } atomic_t;
 typedef struct { unsigned value; } refcount_t;
 #define IEEE80211_NUM_ACS 4
+#define U16_MAX UINT16_MAX
+static unsigned atomic_updates, ref_updates;
 #define NL80211_EXT_FEATURE_AQL 1
 #define DEFERRED_AIRTIME_REPORT 1
 #define READ_ONCE(x) (x)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
-static void atomic_add(int n,atomic_t *v){v->value+=n;}
-static int atomic_sub_return(int n,atomic_t *v){return v->value-=n;}
-static void atomic_sub(int n,atomic_t *v){v->value-=n;}
+static void atomic_add(int n,atomic_t *v){++atomic_updates;v->value+=n;}
+static int atomic_sub_return(int n,atomic_t *v){++atomic_updates;return v->value-=n;}
+static void atomic_sub(int n,atomic_t *v){++atomic_updates;v->value-=n;}
 static int atomic_cmpxchg(atomic_t *v,int old,int new){int prior=v->value;if(prior==old)v->value=new;return prior;}
 static void refcount_inc(refcount_t *r){assert(r->value);++r->value;}
-static bool refcount_dec_and_test(refcount_t *r){assert(r->value);return !--r->value;}
+static bool refcount_sub_and_test(unsigned n,refcount_t *r){assert(n && r->value>=n);++ref_updates;return !(r->value-=n);}
 static unsigned freed, warns, schedules, statuses;
 static void kfree(void *p){++freed;free(p);}
 #define WARN_ONCE(x,...) ((x)?(++warns,true):false)
@@ -104,10 +111,68 @@ static u8 skb_get_queue_mapping(struct sk_buff *s){return s->ac;}
 static void ieee80211_free_txskb(struct ieee80211_hw *h,struct sk_buff *s){assert(h && !s->info.estimate);++statuses;}
 ''' + owner + r'''
 struct sta_info { struct ieee80211_sta sta; struct ieee80211_aql_owner *aql; };
-''' + helpers + '\n' + retire + '\n' + free + r'''
+''' + completion + '\n' + helpers + '\n' + retire + '\n' + free + r'''
 static struct ieee80211_aql_owner *new_owner(void)
 {
     struct ieee80211_aql_owner *o=calloc(1,sizeof(*o));assert(o);o->refs.value=1;return o;
+}
+
+/* Compare retirement against the individual charge API for all mixed
+ * sequences. Include the maximum representable airtime, zero estimates,
+ * different hardware, owners, ACs, multicast and deferred reports. */
+static void mixed(unsigned seq,unsigned count,bool deferred,bool wake,
+                  bool remove,bool batch,unsigned *atomics,unsigned *refs)
+{
+    struct ieee80211_ops ops={.wake_tx_queue=ieee80211_handle_wake_tx_queue};
+    struct ieee80211_local l[2]={{.ops=&ops},{.ops=&ops}};
+    struct sta_info a[2][2];
+    struct sk_buff frames[32]={0};
+    struct ieee80211_aql_completion entries[32];
+    unsigned expected[2][2][4]={0};
+    unsigned frees=freed, before=schedules;
+    bool scheduled[2]={0};
+    for(unsigned h=0;h<2;++h){
+        l[h].hw=(struct ieee80211_hw){.local=&l[h],.wiphy=true,.deferred=deferred};
+        for(unsigned o=0;o<2;++o)a[h][o].aql=new_owner();
+    }
+    for(unsigned i=0;i<count;++i){
+        unsigned symbol=seq&7;seq>>=3;
+        unsigned h=symbol==4, o=symbol==2, ac=symbol==3?2:1;
+        bool mc=symbol==5, unowned=symbol==6;
+        u16 estimate=symbol==7?0:4092;
+        struct sta_info *sta=mc||unowned?NULL:&a[h][o];
+        frames[i].ac=ac;
+        frames[i].info=(struct ieee80211_tx_info){estimate,mc};
+        ieee80211_sta_update_pending_airtime(&l[h],sta,ac,estimate,false,mc);
+        entries[i]=(struct ieee80211_aql_completion){.hw=&l[h].hw,
+            .owner=ieee80211_tx_aql_get(sta?&sta->sta:NULL,&frames[i]),.skb=&frames[i]};
+        if(sta)expected[h][o][ac]+=estimate;
+        scheduled[h]|=estimate&&wake;
+    }
+    if(remove)
+        for(unsigned h=0;h<2;++h)for(unsigned o=0;o<2;++o)
+            ieee80211_tx_aql_put(a[h][o].aql);
+    unsigned olda=atomic_updates, oldr=ref_updates;
+    if(batch)ieee80211_tx_aql_complete_batch(entries,count,wake);
+    else for(unsigned i=0;i<count;++i)
+        ieee80211_tx_aql_complete(entries[i].hw,entries[i].owner,entries[i].skb,wake);
+    *atomics=atomic_updates-olda; *refs=ref_updates-oldr;
+    for(unsigned i=0;i<count;++i)assert(!frames[i].info.estimate);
+    assert(schedules-before==(unsigned)scheduled[0]+scheduled[1]);
+    for(unsigned h=0;h<2;++h){
+        assert(!l[h].aql_total_pending_airtime.value&&!l[h].aql_bc_pending_airtime.value);
+        for(unsigned ac=0;ac<4;++ac)assert(!l[h].aql_ac_pending_airtime[ac].value);
+        if(!remove)for(unsigned o=0;o<2;++o){
+            struct ieee80211_aql_owner *owner=a[h][o].aql;
+            assert(owner->refs.value==1);
+            for(unsigned ac=0;ac<4;++ac){
+                assert(!owner->pending[ac].value);
+                assert(owner->completed[ac].value==(deferred?(int)expected[h][o][ac]:0));
+            }
+            ieee80211_tx_aql_put(owner);
+        }
+    }
+    assert(freed-frees==4&&!warns);
 }
 int main(void)
 {
@@ -175,6 +240,23 @@ int main(void)
         ieee80211_tx_aql_put(a.aql);
         ++cases;
     }
+
+    unsigned batched=0, ba,br,sa,sr;
+    for(unsigned seq=0;seq<32768;++seq)
+    for(unsigned deferred=0;deferred<2;++deferred)
+    for(unsigned remove=0;remove<2;++remove){
+        mixed(seq,5,deferred,true,remove,false,&sa,&sr);
+        mixed(seq,5,deferred,true,remove,true,&ba,&br);
+        assert(ba<=sa&&br<=sr);
+        if(deferred)assert(ba==sa&&br==sr);
+        ++batched;
+    }
+    mixed(0,32,false,true,true,false,&sa,&sr);
+    mixed(0,32,false,true,true,true,&ba,&br);
+    assert(sa==96&&sr==32&&ba==6&&br==2);
+    printf("AQL_BATCH_PASS mixed=%u max_airtime_atomic_updates=%u->%u ref_updates=%u->%u\n",batched,sa,ba,sr,br);
+    mixed(0,0,false,false,false,true,&ba,&br);
+    assert(!ba&&!br);
     printf("AQL_OWNER_PASS cases=%u status_returns=%u tasklet_wakes=%u\n",cases,statuses,schedules);
     return 0;
 }

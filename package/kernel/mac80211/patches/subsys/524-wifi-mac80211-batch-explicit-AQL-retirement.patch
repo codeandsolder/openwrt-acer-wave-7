@@ -1,0 +1,148 @@
+Subject: [PATCH] wifi: mac80211: batch explicit AQL retirement
+
+Retire adjacent completion charges for the same hardware, station owner,
+AC and multicast class with one accounting update and reference release.
+Keep deferred airtime reports per-frame, preserve the bounded u16 airtime
+contract, and clear every skb charge before returning it to its driver.
+
+---
+
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -3516,6 +3516,31 @@
+ 			       struct sk_buff *skb, bool wake);
+ 
+ /**
++ * struct ieee80211_aql_completion - one retained TX airtime charge
++ * @hw: hardware owning the charge
++ * @owner: retained station charge owner, or NULL
++ * @skb: completed frame, still owned by the driver
++ */
++struct ieee80211_aql_completion {
++	struct ieee80211_hw *hw;
++	struct ieee80211_aql_owner *owner;
++	struct sk_buff *skb;
++};
++
++/**
++ * ieee80211_tx_aql_complete_batch - retire a bounded set of TX charges
++ * @entries: completed frames with retained charge references
++ * @count: number of entries
++ * @wake: resume generic TX queue scheduling
++ *
++ * Clears each skb estimate and consumes each owner reference. Drivers must
++ * keep all entries and their hardware alive until this call returns, and
++ * report TX status or free the skbs only afterwards.
++ */
++void ieee80211_tx_aql_complete_batch(const struct ieee80211_aql_completion *entries,
++				     unsigned int count, bool wake);
++
++/**
+  * ieee80211_tx_aql_put - release a charge owner reference
+  * @owner: retained owner, or NULL
+  *
+--- a/net/mac80211/sta_info.c
++++ b/net/mac80211/sta_info.c
+@@ -2637,10 +2637,16 @@
+ }
+ EXPORT_SYMBOL(ieee80211_tx_aql_get);
+ 
++static void ieee80211_tx_aql_put_many(struct ieee80211_aql_owner *owner,
++				      unsigned int count)
++{
++	if (owner && refcount_sub_and_test(count, &owner->refs))
++		kfree(owner);
++}
++
+ void ieee80211_tx_aql_put(struct ieee80211_aql_owner *owner)
+ {
+-	if (owner && refcount_dec_and_test(&owner->refs))
+-		kfree(owner);
++	ieee80211_tx_aql_put_many(owner, 1);
+ }
+ EXPORT_SYMBOL(ieee80211_tx_aql_put);
+ 
+@@ -2662,24 +2668,69 @@
+ }
+ EXPORT_SYMBOL(ieee80211_tx_aql_clone);
+ 
++void ieee80211_tx_aql_complete_batch(const struct ieee80211_aql_completion *entries,
++				     unsigned int count, bool wake)
++{
++	while (count) {
++		const struct ieee80211_aql_completion *entry = entries;
++		struct ieee80211_aql_owner *owner = entry->owner;
++		struct ieee80211_local *local = hw_to_local(entry->hw);
++		struct ieee80211_tx_info *info = IEEE80211_SKB_CB(entry->skb);
++		u16 airtime = ieee80211_info_get_tx_time_est(info);
++		u8 ac = skb_get_queue_mapping(entry->skb);
++		bool mcast = info->tx_time_mc;
++		unsigned int n = 1;
++
++		if (!airtime)
++			goto put;
++		ieee80211_info_set_tx_time_est(info, 0);
++
++		/* Deferred airtime reports reset completed[] asynchronously.
++		 * Preserve per-frame retirement for those devices.
++		 */
++		while (n < count &&
++		       !ieee80211_hw_check(&local->hw, DEFERRED_AIRTIME_REPORT)) {
++			const struct ieee80211_aql_completion *next = &entries[n];
++			u16 estimate;
++
++			if (next->hw != entry->hw || next->owner != owner ||
++			    skb_get_queue_mapping(next->skb) != ac)
++				break;
++			info = IEEE80211_SKB_CB(next->skb);
++			estimate = ieee80211_info_get_tx_time_est(info);
++			if (info->tx_time_mc != mcast || !estimate ||
++			    estimate > U16_MAX - airtime)
++				break;
++
++			airtime += estimate;
++			ieee80211_info_set_tx_time_est(info, 0);
++			n++;
++		}
++
++		ieee80211_aql_update_pending_airtime(local, owner, ac,
++						     airtime, true, mcast);
++		if (wake && local->ops->wake_tx_queue == ieee80211_handle_wake_tx_queue &&
++		    !READ_ONCE(local->aql_wake_disabled))
++			tasklet_schedule(&local->aql_txq_tasklet);
++put:
++		ieee80211_tx_aql_put_many(owner, n);
++		entries += n;
++		count -= n;
++	}
++}
++EXPORT_SYMBOL(ieee80211_tx_aql_complete_batch);
++
+ void ieee80211_tx_aql_complete(struct ieee80211_hw *hw,
+ 			       struct ieee80211_aql_owner *owner,
+ 			       struct sk_buff *skb, bool wake)
+ {
+-	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+-	u16 airtime = ieee80211_info_get_tx_time_est(info);
+-	struct ieee80211_local *local = hw_to_local(hw);
+-
+-	if (airtime) {
+-		ieee80211_aql_update_pending_airtime(local, owner,
+-						     skb_get_queue_mapping(skb),
+-						     airtime, true, info->tx_time_mc);
+-		ieee80211_info_set_tx_time_est(info, 0);
+-		if (wake && local->ops->wake_tx_queue == ieee80211_handle_wake_tx_queue &&
+-		    !READ_ONCE(local->aql_wake_disabled))
+-			tasklet_schedule(&local->aql_txq_tasklet);
+-	}
+-	ieee80211_tx_aql_put(owner);
++	const struct ieee80211_aql_completion entry = {
++		.hw = hw,
++		.owner = owner,
++		.skb = skb,
++	};
++
++	ieee80211_tx_aql_complete_batch(&entry, 1, wake);
+ }
+ EXPORT_SYMBOL(ieee80211_tx_aql_complete);
+ 

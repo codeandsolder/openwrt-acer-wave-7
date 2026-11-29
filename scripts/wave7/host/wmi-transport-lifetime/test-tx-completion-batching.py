@@ -80,11 +80,13 @@ static void ath12k_hal_srng_access_end(struct ath12k_base *ab,struct hal_srng *r
     while(r->published<r->read)memset(&r->entry[r->published++%CAP],0xA5,sizeof(r->entry[0]));
     produce(r,n<r->refill?n:r->refill);
 }
-static void ath12k_wifi7_dp_tx_complete_record(struct ath12k_dp *dp,struct dp_tx_ring *tx,struct hal_wbm_completion_ring_tx *record){
+static void ath12k_wifi7_dp_tx_complete_batch(struct ath12k_dp *dp,struct dp_tx_ring *tx,struct hal_wbm_completion_ring_tx *record,unsigned count){
+    for(unsigned i=0;i<count;++i,++record){
     struct hal_srng *r=&dp->hal->srng_list[tx->tcl_comp_ring.ring_id];
     assert(!r->lock && r->consumed<r->published);
     unsigned seq=r->consumed++;
     for(unsigned j=0;j<8;j++)assert(record->words[j]==(seq^((j+1)*0x1020304u)));
+    }
 }
 static int rx(int budget){assert(budget>0);unsigned n=min_t(unsigned,budget,rx_remaining);rx_remaining-=n;rx_done+=n;return n;}
 static int ath12k_wifi7_dp_rx_process_err(struct ath12k_dp *dp,struct napi_struct *n,int budget){assert(dp&&n);return rx(budget);}

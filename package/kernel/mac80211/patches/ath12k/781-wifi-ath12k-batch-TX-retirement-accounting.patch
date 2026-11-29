@@ -1,0 +1,243 @@
+Subject: [PATCH] wifi: ath12k: batch TX retirement accounting
+
+Separate WBM descriptor ownership transfer and DMA retirement from TX
+status delivery in bounded eight-entry groups. Retire explicit AQL
+charges before status, and amortize per-pdev pending decrements while
+keeping the flush barrier after every retired skb. Non-final TSO
+segments retain their original per-descriptor pending accounting.
+
+---
+
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+@@ -1403,33 +1403,42 @@
+ 	return true;
+ }
+ 
++struct ath12k_wifi7_tx_completion {
++	struct ath12k_pdev_dp *dp_pdev;
++	struct ath12k_tx_desc_params params;
++	struct hal_tx_status ts;
++	u8 release_status;
++	bool tso;
++	bool batch_ok;
++	bool return_status;
++};
++
+ static void
+-ath12k_wifi7_dp_tx_complete_record(struct ath12k_dp *dp,
+-				   struct dp_tx_ring *tx_ring,
+-				   struct hal_wbm_completion_ring_tx *tx_status)
++ath12k_wifi7_dp_tx_prepare_record(struct ath12k_dp *dp,
++				  struct dp_tx_ring *tx_ring,
++				  struct hal_wbm_completion_ring_tx *tx_status,
++				  struct ath12k_wifi7_tx_completion *record)
+ {
+ 	struct ath12k_base *ab = dp->ab;
+ 	struct ath12k_tx_completion_stats *stats =
+ 		&dp->device_stats.tx_completion[tx_ring->tcl_data_ring_id];
+-	struct ath12k_tx_desc_params desc_params;
+ 	struct ath12k_tx_desc_info *tx_desc;
+-	struct ath12k_pdev_dp *dp_pdev;
+-	struct hal_tx_status ts = {};
+-	u8 release_status;
+ 	u32 desc_id;
+ 	u64 desc_va;
+-	bool tso, ok, batch_ok;
+-
+-	ath12k_wifi7_dp_tx_status_parse(tx_status, &ts);
++	bool ok;
++	struct hal_tx_status *ts = &record->ts;
++	struct ath12k_tx_desc_params *params = &record->params;
++	struct ath12k_pdev_dp *dp_pdev;
++
++	*record = (struct ath12k_wifi7_tx_completion) {};
++	ath12k_wifi7_dp_tx_status_parse(tx_status, ts);
+ 	/* FW and TQM use the same four-bit field in the WBM entry. */
+-	release_status = le32_get_bits(tx_status->info0,
+-				       HAL_WBM_COMPL_TX_INFO0_TQM_RELEASE_REASON);
++	record->release_status = le32_get_bits(tx_status->info0,
++					       HAL_WBM_COMPL_TX_INFO0_TQM_RELEASE_REASON);
+ 	if (!ath12k_wifi7_tx_completion_is_release(dp, stats,
+-						   ts.buf_rel_source,
+-						   release_status))
++						   ts->buf_rel_source,
++						   record->release_status))
+ 		return;
+-
+-	guard(rcu)();
+ 
+ 	if (le32_get_bits(tx_status->info0, HAL_WBM_COMPL_TX_INFO0_CC_DONE)) {
+ 		/* HW done cookie conversion */
+@@ -1448,42 +1457,123 @@
+ 		return;
+ 	}
+ 
+-	dp_pdev = ath12k_dp_tx_take_completed(dp, tx_desc, &desc_params);
++	dp_pdev = ath12k_dp_tx_take_completed(dp, tx_desc, params);
+ 	if (!dp_pdev) {
+ 		ath12k_warn(ab, "TX completion without a live descriptor owner\n");
+ 		return;
+ 	}
+ 
+-	tso = desc_params.ext && desc_params.ext->tso;
+-	ok = ts.buf_rel_source == HAL_WBM_REL_SRC_MODULE_FW ?
+-		release_status == HAL_WBM_REL_HTT_TX_COMP_STATUS_OK :
+-		ts.status == HAL_WBM_TQM_REL_REASON_FRAME_ACKED;
+-	if (tso)
+-		ath12k_wifi7_dp_tx_count_attempts(dp->tx_attempt_stats, &ts);
+-	if (!ath12k_wifi7_tx_retire(dp_pdev, &desc_params,
+-				    tx_ring->tcl_data_ring_id, ok, &batch_ok))
+-		goto complete_pending;
+-	ath12k_tx_aql_complete(ath12k_pdev_dp_to_hw(dp_pdev), desc_params.skb, true);
+-
+-	if ((tso && !batch_ok) ||
+-	    !rcu_dereference(ab->pdevs_active[dp_pdev->mac_id]) ||
+-	    !ATH12K_SKB_CB(desc_params.skb)->vif) {
+-		ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev),
+-				     desc_params.skb);
+-	} else if (ts.buf_rel_source == HAL_WBM_REL_SRC_MODULE_FW) {
+-		ath12k_dp_tx_process_htt_tx_complete(dp_pdev, tx_status,
+-						     &desc_params, release_status);
+-	} else if (release_status >= MAX_TQM_RELEASE_REASON) {
+-		ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev),
+-				     desc_params.skb);
++	record->dp_pdev = dp_pdev;
++	record->tso = params->ext && params->ext->tso;
++	ok = ts->buf_rel_source == HAL_WBM_REL_SRC_MODULE_FW ?
++		record->release_status == HAL_WBM_REL_HTT_TX_COMP_STATUS_OK :
++		ts->status == HAL_WBM_TQM_REL_REASON_FRAME_ACKED;
++	if (record->tso)
++		ath12k_wifi7_dp_tx_count_attempts(dp->tx_attempt_stats, ts);
++	record->return_status = ath12k_wifi7_tx_retire(dp_pdev, params,
++						       tx_ring->tcl_data_ring_id,
++						       ok, &record->batch_ok);
++}
++
++static void
++ath12k_wifi7_dp_tx_finish_record(struct ath12k_dp *dp,
++				 struct hal_wbm_completion_ring_tx *tx_status,
++				 struct ath12k_wifi7_tx_completion *record)
++{
++	struct ath12k_pdev_dp *dp_pdev = record->dp_pdev;
++	struct ath12k_tx_desc_params *params = &record->params;
++
++	if (!dp_pdev || !record->return_status)
++		return;
++
++	if ((record->tso && !record->batch_ok) ||
++	    !rcu_dereference(dp->ab->pdevs_active[dp_pdev->mac_id]) ||
++	    !ATH12K_SKB_CB(params->skb)->vif) {
++		ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev), params->skb);
++	} else if (record->ts.buf_rel_source == HAL_WBM_REL_SRC_MODULE_FW) {
++		ath12k_dp_tx_process_htt_tx_complete(dp_pdev, tx_status, params,
++						     record->release_status);
++	} else if (record->release_status >= MAX_TQM_RELEASE_REASON) {
++		ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev), params->skb);
+ 	} else {
+-		ath12k_wifi7_dp_tx_complete_msdu(dp_pdev, &desc_params, &ts);
+-	}
+-
+-complete_pending:
+-	/* The flush barrier includes DMA unmap and mac80211 status. */
+-	if (atomic_dec_and_test(&dp_pdev->num_tx_pending))
+-		wake_up(&dp_pdev->tx_empty_waitq);
++		ath12k_wifi7_dp_tx_complete_msdu(dp_pdev, params, &record->ts);
++	}
++}
++
++static void
++ath12k_wifi7_dp_tx_finish_pending(struct ath12k_pdev_dp *pdev, unsigned int count)
++{
++	/* A flush waiter must see DMA, AQL and TX status retirement
++	 * before the final pending descriptor is removed.
++	 */
++	if (count && atomic_sub_and_test(count, &pdev->num_tx_pending))
++		wake_up(&pdev->tx_empty_waitq);
++}
++
++/* Keep completion ownership on the NAPI stack. Eight records cap stack use
++ * and the amount of outstanding accounting before publishing TX status.
++ */
++#define ATH12K_TX_RETIRE_BATCH	8
++
++static void
++ath12k_wifi7_dp_tx_complete_batch(struct ath12k_dp *dp,
++				  struct dp_tx_ring *tx_ring,
++				  struct hal_wbm_completion_ring_tx *batch,
++				  unsigned int count)
++{
++	struct ath12k_wifi7_tx_completion records[ATH12K_TX_RETIRE_BATCH];
++	struct ieee80211_aql_completion charges[ATH12K_TX_RETIRE_BATCH];
++
++	guard(rcu)();
++	while (count) {
++		struct ath12k_pdev_dp *pending_pdev = NULL;
++		unsigned int pending = 0, nr_charges = 0;
++		unsigned int n = min_t(unsigned int, count, ARRAY_SIZE(records));
++		unsigned int i;
++
++		for (i = 0; i < n; i++) {
++			struct ath12k_wifi7_tx_completion *record = &records[i];
++			struct ath12k_skb_cb *cb;
++			struct sk_buff *skb;
++
++			ath12k_wifi7_dp_tx_prepare_record(dp, tx_ring, &batch[i],
++							  record);
++			if (!record->return_status)
++				continue;
++			skb = record->params.skb;
++			if (!ieee80211_info_get_tx_time_est(IEEE80211_SKB_CB(skb)))
++				continue;
++			cb = ATH12K_SKB_CB(skb);
++			charges[nr_charges++] = (struct ieee80211_aql_completion) {
++				.hw = ath12k_pdev_dp_to_hw(record->dp_pdev),
++				.owner = cb->aql_owner,
++				.skb = skb,
++			};
++			cb->aql_owner = NULL;
++		}
++
++		if (nr_charges)
++			ieee80211_tx_aql_complete_batch(charges, nr_charges, true);
++
++		for (i = 0; i < n; i++) {
++			struct ath12k_pdev_dp *pdev = records[i].dp_pdev;
++
++			ath12k_wifi7_dp_tx_finish_record(dp, &batch[i], &records[i]);
++			if (!pdev)
++				continue;
++			if (pending_pdev != pdev) {
++				ath12k_wifi7_dp_tx_finish_pending(pending_pdev, pending);
++				pending = 0;
++			}
++			pending_pdev = pdev;
++			pending++;
++		}
++
++		ath12k_wifi7_dp_tx_finish_pending(pending_pdev, pending);
++
++		batch += n;
++		count -= n;
++	}
+ }
+ 
+ static unsigned int
+@@ -1524,15 +1614,14 @@
+ 	struct dp_tx_ring *tx_ring = &dp->tx_ring[ring_id];
+ 	struct hal_srng *status_ring =
+ 		&dp->hal->srng_list[tx_ring->tcl_comp_ring.ring_id];
+-	unsigned int count, limit, i;
++	unsigned int count, limit;
+ 
+ 	while (budget) {
+ 		limit = min_t(unsigned int, budget, ARRAY_SIZE(batch));
+ 		count = ath12k_wifi7_dp_tx_read_batch(dp, status_ring, batch,
+ 						      limit);
+ 
+-		for (i = 0; i < count; i++)
+-			ath12k_wifi7_dp_tx_complete_record(dp, tx_ring, &batch[i]);
++		ath12k_wifi7_dp_tx_complete_batch(dp, tx_ring, batch, count);
+ 
+ 		budget -= count;
+ 		if (count < limit)
