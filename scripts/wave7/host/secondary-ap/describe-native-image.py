@@ -93,11 +93,16 @@ def describe(image, sha256, revision, kernel, builder, host_tree, scratch, closu
         mods = root / 'lib/modules'
         require([p.name for p in mods.iterdir() if p.is_dir()] == [kernel], 'kernel module directory mismatch')
         module_hashes = {}
-        for name in MODULES:
-            f = mods / kernel / name
-            require(f.is_file() and not f.is_symlink(), f'missing module {name}')
-            require(command('modinfo', '-F', 'vermagic', f).split()[0] == kernel, f'module version {name}')
-            module_hashes[name] = digest(f)
+        files = sorted((mods / kernel).rglob('*.ko'))
+        require(all(f.is_file() and not f.is_symlink() and f.parent == mods / kernel
+                    and re.fullmatch(r'[a-zA-Z0-9_-]+[.]ko', f.name) for f in files),
+                'unexpected module path')
+        require(set(MODULES) | {'qcom-ppe.ko'} <= {f.name for f in files},
+                'missing required module')
+        for f in files:
+            require(command('modinfo', '-F', 'vermagic', f).split()[0] == kernel,
+                    f'module version {f.name}')
+            module_hashes[f.name] = digest(f)
         radio = root / 'lib/firmware/ath12k'
         actual_radio = {p.relative_to(radio).as_posix(): digest(p) for p in sorted(radio.rglob('*')) if p.is_file() and not p.is_symlink()}
         pinned_radio = {}

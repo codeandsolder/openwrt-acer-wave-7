@@ -28,7 +28,16 @@ flock -n 8 || fail 'lab busy'
 profile=$(jq -er .band_profile "$parent/native-manifest.json")
 [[ "$profile" == "$(jq -er .band_profile "$candidate/native-manifest.json")" ]] || fail 'RF mismatch'
 case "$profile" in 5g80|5g160) band=5 ;; 6g80|6g160) band=6 ;; *) fail 'RF profile' ;; esac
-[[ $(jq -cS .module_sha256 "$parent/native-manifest.json") != "$(jq -cS .module_sha256 "$candidate/native-manifest.json")" ]] || fail 'no module contrast'
+jq -en --slurpfile p "$parent/native-manifest.json" --slurpfile c "$candidate/native-manifest.json" --slurpfile r "$candidate/report.json" '
+    $p[0] as $p | $c[0] as $c | $r[0] as $r |
+    ($p.module_sha256 | keys) == ($c.module_sha256 | keys) and
+    $r.status == "OFFLINE_VERIFIED" and $r.roundtrip_identical == true and
+    $r.parent_sha256 == $p.image_sha256 and $r.image_sha256 == $c.image_sha256 and
+    $r.fit_sha256 == $c.fit_sha256 and $r.revision == $c.revision and
+    $r.builder_commit == $c.builder_commit and
+    ($r.module_sha256 | length > 0) and
+    ($c.module_sha256 | with_entries(select(.value != $p.module_sha256[.key]))) == $r.module_sha256
+' >/dev/null || fail 'unattested module contrast'
 bash "$t" --verify-artifacts "$candidate" "$parent"
 mkdir -m 700 "$out"
 exec > >(tee "$out/wrapper.log") 2>&1

@@ -40,11 +40,11 @@ validate_manifest(){
       (.builder_commit|type=="string" and test("^[a-f0-9]{40}$")) and
       (.radio_release|type=="string" and test("^[a-zA-Z0-9_.-]+$")) and
       (.radio_sha256|hashes and length==46 and all(keys[]; test("^(IPQ5332|QCN6432)/hw1[.]0/[a-zA-Z0-9_.-]+$"))) and
-      (.module_sha256|hashes and (keys==["ath12k.ko","ath12k_wifi7.ko","cfg80211.ko","mac80211.ko"])) and
+      (.module_sha256|hashes and all(keys[]; test("^[a-zA-Z0-9_-]+[.]ko$")) and has("ath12k.ko") and has("ath12k_wifi7.ko") and has("cfg80211.ko") and has("mac80211.ko") and has("qcom-ppe.ko")) and
       (if has("full_module_sha256") or has("kernel_notes_sha256") then
           (.kernel_notes_sha256|hash) and
           (.full_module_sha256|hashes and length>=4 and all(keys[]; test("^[a-zA-Z0-9_-]+[.]ko$"))) and
-          (. as $m | all($m.module_sha256|to_entries[]; $m.full_module_sha256[.key] == .value))
+          (.module_sha256 == .full_module_sha256)
        else true end) and
       (.policy_sha256|hashes and (keys==["etc/config/dhcp","etc/config/dropbear","etc/config/firewall","etc/config/network","etc/config/wireless","etc/dropbear/authorized_keys","etc/init.d/wave7-firstboot-failsafe","etc/openwrt_version","etc/shadow","etc/wave7-role-profile","lib/preinit/05_wave7_firstboot_watchdog","lib/preinit/76_wave7_ap_overlay_reset","lib/wave7/overlay-reset.sh","lib/wave7/role-firstboot.sh"]))
     ' "$manifest" >/dev/null || fail 'manifest schema'
@@ -92,6 +92,7 @@ verify_artifacts(){
                $(jq -cS '.policy_sha256 | del(.["etc/openwrt_version"], .["etc/wave7-role-profile"])' "$candidate_manifest") == \
                $(jq -cS '.policy_sha256 | del(.["etc/openwrt_version"], .["etc/wave7-role-profile"])' "$rollback_manifest") ]] ||
                 fail 'same-profile trial changed FIT/radio/policy'
+            [[ $(jq -cS '.module_sha256 | keys' "$candidate_manifest") == "$(jq -cS '.module_sha256 | keys' "$rollback_manifest")" ]] || fail 'module inventory changed'
             [[ $(jq -cS '.full_module_sha256 // null' "$candidate_manifest") == $(jq -cS '.full_module_sha256 // null' "$rollback_manifest") &&
                $(jq -cS '.kernel_notes_sha256 // null' "$candidate_manifest") == $(jq -cS '.kernel_notes_sha256 // null' "$rollback_manifest") ]] ||
                 fail 'same-profile diagnostic kernel identity changed'
