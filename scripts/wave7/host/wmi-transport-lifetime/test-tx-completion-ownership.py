@@ -25,7 +25,9 @@ def main():
     hal = (root / 'hal.h').read_text()
     desc = (root / 'wifi7/hal_desc.h').read_text()
     dp = (root / 'dp.h').read_text()
-    take = one(common, r'^struct ath12k_pdev_dp \*\nath12k_dp_tx_take_completed\(.*?^\}')
+    take = one(common, r'^unsigned int\nath12k_dp_tx_take_completed_batch\(.*?^\}')
+    owner = one((root / 'dp_tx.h').read_text(), r'^struct ath12k_tx_completion_owner \{.*?^\};')
+    decode = one(tx, r'^static struct ath12k_tx_desc_info \*\nath12k_wifi7_dp_tx_decode_record\(.*?^\}')
     classify = one(tx, r'^static bool\s+ath12k_wifi7_tx_completion_is_release\(.*?^\}')
     retire = one(tx, r'^static bool ath12k_wifi7_tx_retire\(.*?^\}')
     parse = one(tx, r'^static void\nath12k_wifi7_dp_tx_status_parse\(.*?^\}')
@@ -37,11 +39,13 @@ def main():
     finish = one(tx, r'^static void\nath12k_wifi7_dp_tx_finish_record\(.*?^\}')
     batch = one(tx, r'^static void\nath12k_wifi7_dp_tx_complete_batch\(.*?^\}')
     pending = one(tx, r'^static void\nath12k_wifi7_dp_tx_finish_pending\(.*?^\}')
-    assert prepare.index('ath12k_wifi7_tx_completion_is_release(') < prepare.index('desc_va =')
-    assert prepare.index('ath12k_dp_tx_take_completed(') < prepare.index('ath12k_wifi7_tx_retire(')
-    assert prepare.index('*record = (struct ath12k_wifi7_tx_completion) {};') < prepare.index('ath12k_wifi7_dp_tx_status_parse(')
+    assert decode.index('ath12k_wifi7_tx_completion_is_release(') < decode.index('desc_va =')
+    assert prepare.index('if (!owner->pdev)') < prepare.index('ath12k_wifi7_tx_retire(')
+    assert decode.index('*record = (struct ath12k_wifi7_tx_completion) {};') < decode.index('ath12k_wifi7_dp_tx_status_parse(')
     assert 'ath12k_dp_tx_process_htt_tx_complete(' in finish and 'ath12k_wifi7_dp_tx_complete_msdu(' in finish
-    assert batch.index('guard(rcu)();') < batch.index('ath12k_wifi7_dp_tx_prepare_record(')
+    assert batch.index('guard(rcu)();') < batch.index('ath12k_wifi7_dp_tx_decode_record(')
+    assert batch.index('ath12k_wifi7_dp_tx_decode_record(') < batch.index('ath12k_dp_tx_take_completed_batch(')
+    assert batch.index('ath12k_dp_tx_take_completed_batch(') < batch.index('ath12k_wifi7_dp_tx_prepare_record(')
     assert batch.index('ath12k_wifi7_dp_tx_prepare_record(') < batch.index('ieee80211_tx_aql_complete_batch(')
     assert batch.index('ieee80211_tx_aql_complete_batch(') < batch.index('ath12k_wifi7_dp_tx_finish_record(')
     assert batch.index('ath12k_wifi7_dp_tx_finish_record(') < batch.index('ath12k_wifi7_dp_tx_finish_pending(')
@@ -115,12 +119,12 @@ struct hal_tx_info { uint64_t paddr; unsigned data_len,encap_type,encrypt_type; 
 ''' + ext_structs + r'''
 struct hal_wbm_completion_ring_tx {u32 info0,info1,info2,info3; struct {u32 info0;} rate_stats;};
 struct hal_tx_status {enum hal_wbm_rel_src_module buf_rel_source; unsigned status,ppdu_id,peer_id,ack_rssi,flags,pkt_type,mcs,sgi,bw,tones,ofdma,try_cnt,attempt_class;};
-static unsigned moves,unmaps,ext_frees;
+static unsigned moves,unmaps,ext_frees,lock_calls,held_locks;
 static bool in_rcu;
 static struct sk_buff *payload;
 static struct ath12k_tx_ext *extension;
-static void spin_lock_bh(int *lock) {assert(!*lock);*lock=1;}
-static void spin_unlock_bh(int *lock) {assert(*lock);*lock=0;}
+static void spin_lock_bh(int *lock) {assert(!*lock && !held_locks);*lock=1;++lock_calls;++held_locks;}
+static void spin_unlock_bh(int *lock) {assert(*lock && held_locks==1);*lock=0;--held_locks;}
 static int ath12k_hw_mac_id_to_pdev_id(void *hw,unsigned mac) {(void)hw;return mac==255?-1:(int)mac;}
 static struct ath12k_pdev_dp *ath12k_dp_to_pdev_dp(struct ath12k_dp *dp,int id)
 {assert(in_rcu);return dp->dp_pdevs[id];}
@@ -135,7 +139,7 @@ static void dma_pool_free(void *pool,void *vaddr,uintptr_t addr) {assert(pool &&
 static struct ath12k_vif *ath12k_vif_to_ahvif(struct ieee80211_vif *vif) {return &vif->priv;}
 static bool ath12k_dp_tx_tso_retire(struct ath12k_dp *dp, struct sk_buff *skb, struct ath12k_tx_ext *ext, bool ok, bool *batch_ok)
 {(void)dp;(void)skb;(void)ext;(void)ok;(void)batch_ok;assert(0);return false;}
-''' + unmap + '\n' + take + '\n' + classify + '\n' + retire + '\n' + parse + '\n' + ext_buf + '\n' + ext + r'''
+''' + owner + '\n' + unmap + '\n' + take + '\n' + classify + '\n' + retire + '\n' + parse + '\n' + ext_buf + '\n' + ext + r'''
 int main(void)
 {
     struct ath12k_base ab={0};
@@ -173,23 +177,103 @@ int main(void)
         struct sk_buff data={.len=1514};
         struct ath12k_tx_ext extra={.paddr=0x456789,.nr_frags=3,.frags={1,0,3}};
         struct ath12k_tx_desc_info desc={.list={99},.skb=published?&data:NULL,.ext=published&&ext?&extra:NULL,.mac_id=mac,.pool_id=pool};
-        struct ath12k_tx_desc_params out={0};
+        struct ath12k_tx_completion_owner out={.desc=&desc};
         for(unsigned i=0;i<3;i++)dp.dp_pdevs[i]=(mask&BIT(i))?&radios[i]:NULL;
         moves=0;in_rcu=true;
         bool success=published && mac<3 && (mask&BIT(mac));
-        assert(ath12k_dp_tx_take_completed(&dp,&desc,&out)==(success?&radios[mac]:NULL));
+        assert(ath12k_dp_tx_take_completed_batch(&dp,&out,1)==1);
+        assert(out.pdev==(success?&radios[mac]:NULL));
         assert(moves==success);
         if(success){
-            assert(out.skb==&data && out.ext==(ext?&extra:NULL));
+            assert(out.params.skb==&data && out.params.ext==(ext?&extra:NULL));
             assert(!desc.skb && !desc.ext && desc.list.id==pool+10);
-            assert(!ath12k_dp_tx_take_completed(&dp,&desc,&out) && moves==1);
+            assert(ath12k_dp_tx_take_completed_batch(&dp,&out,1)==1);
+            assert(!out.pdev && moves==1);
         }else{
             assert(desc.skb==(published?&data:NULL) && desc.ext==(published&&ext?&extra:NULL) && desc.list.id==99);
-            assert(!out.skb);
+            assert(!out.params.skb);
         }
         assert(!dp.tx_desc_lock[pool]);in_rcu=false;
         ++cases;
     }
+    /* A batch contains holes, distinct descriptors, duplicate terminal
+     * cookies, invalid pool IDs, dead pdevs and unpublished reservations.
+     * Each descriptor stays owned until its first valid transfer. */
+    unsigned mixed=0;
+    for(unsigned seq=0;seq<262144;++seq){
+        struct sk_buff frames[5]={0};
+        struct ath12k_tx_ext extras[5]={0};
+        struct ath12k_tx_desc_info descs[7]={0};
+        struct ath12k_tx_completion_owner owners[6]={0};
+        bool transferred[7]={0};
+        unsigned x=seq, expected_moves=0, expected_locks=0;
+        int previous=-1;
+        for(unsigned i=0;i<7;++i){
+            descs[i].list.id=99;
+            descs[i].pool_id=i==6?255:i%4;
+            descs[i].mac_id=i==5?2:0;
+            if(i!=4){descs[i].skb=&frames[i%5];descs[i].ext=&extras[i%5];}
+        }
+        dp.dp_pdevs[0]=&radios[0];dp.dp_pdevs[1]=&radios[1];dp.dp_pdevs[2]=NULL;
+        for(unsigned i=0;i<6;++i){
+            unsigned symbol=x%8;x/=8;
+            owners[i].desc=symbol?&descs[symbol-1]:NULL;
+            owners[i].pdev=&radios[2]; /* Failure must clear stale owner. */
+            if(symbol && symbol!=7){
+                int pool=(int)descs[symbol-1].pool_id;
+                if(previous!=pool)++expected_locks;
+                previous=pool;
+            }
+        }
+        moves=lock_calls=0;in_rcu=true;
+        assert(ath12k_dp_tx_take_completed_batch(&dp,owners,6)==expected_locks);
+        for(unsigned i=0;i<6;++i){
+            if(!owners[i].desc){assert(!owners[i].pdev);continue;}
+            unsigned id=owners[i].desc-descs;
+            bool success=id<4&&!transferred[id];
+            assert(owners[i].pdev==(success?&radios[0]:NULL));
+            if(success){
+                assert(owners[i].params.skb==&frames[id]&&owners[i].params.ext==&extras[id]);
+                transferred[id]=true;++expected_moves;
+            }
+        }
+        for(unsigned i=0;i<7;++i){
+            assert(descs[i].skb==(i==4||transferred[i]?NULL:&frames[i%5]));
+            assert(descs[i].ext==(i==4||transferred[i]?NULL:&extras[i%5]));
+            assert(descs[i].list.id==(transferred[i]?10+i%4:99));
+        }
+        assert(!held_locks&&moves==expected_moves&&lock_calls==expected_locks);
+        in_rcu=false;++mixed;
+    }
+    /* Multiple distinct owners in one pool should not pay one lock
+     * per descriptor. Empty batches and sparse input do not lock. */
+    for(unsigned pool=0;pool<4;++pool)
+    for(unsigned mask=0;mask<256;++mask){
+        struct sk_buff frames[8]={0};
+        struct ath12k_tx_ext extras[8]={0};
+        struct ath12k_tx_desc_info descs[8]={0};
+        struct ath12k_tx_completion_owner owners[8]={0};
+        for(unsigned i=0;i<8;++i){
+            descs[i]=(struct ath12k_tx_desc_info){.list={99},.skb=&frames[i],
+                .ext=&extras[i],.mac_id=i%2,.pool_id=pool};
+            owners[i].desc=(mask&BIT(i))?&descs[i]:NULL;
+        }
+        dp.dp_pdevs[0]=&radios[0];dp.dp_pdevs[1]=&radios[1];
+        moves=lock_calls=0;in_rcu=true;
+        assert(!ath12k_dp_tx_take_completed_batch(&dp,owners,0));
+        assert(!moves&&!lock_calls);
+        assert(ath12k_dp_tx_take_completed_batch(&dp,owners,8)==!!mask);
+        assert(!held_locks&&lock_calls==!!mask&&moves==(unsigned)__builtin_popcount(mask));
+        for(unsigned i=0;i<8;++i){
+            bool success=!!(mask&BIT(i));
+            assert(owners[i].pdev==(success?&radios[i%2]:NULL));
+            assert(descs[i].skb==(success?NULL:&frames[i]));
+            assert(descs[i].ext==(success?NULL:&extras[i]));
+            if(success)assert(owners[i].params.skb==&frames[i]&&owners[i].params.ext==&extras[i]);
+        }
+        in_rcu=false;++mixed;
+    }
+    printf("TX_COOKIE_BATCH_PASS mixed=%u\n",mixed);
     for(unsigned ring=0;ring<4;ring++)
     for(unsigned ext=0;ext<2;ext++)
     for(unsigned zero=0;zero<2;zero++)

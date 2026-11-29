@@ -44,7 +44,8 @@ TX_MATRIX = {"tx_wbm_rel_source", "tqm_rel_reason", "fw_tx_status", "tx_enqueued
 SG_MATRIX = {"tx_sg_enqueued", "tx_sg_fragments", "tx_sg_completed"}
 DOORBELL_MATRIX = {"tx_doorbells"}
 TSO_MATRIX = {"tx_tso_batches", "tx_tso_segments", "tx_tso_completed"}
-OPTIONAL_TX_MATRICES = (SG_MATRIX, DOORBELL_MATRIX, TSO_MATRIX)
+RETIRE_MATRIX = {"tx_retire_records", "tx_retire_batches", "tx_cookie_pool_locks"}
+OPTIONAL_TX_MATRICES = (SG_MATRIX, DOORBELL_MATRIX, TSO_MATRIX, RETIRE_MATRIX)
 
 
 def require(ok, message):

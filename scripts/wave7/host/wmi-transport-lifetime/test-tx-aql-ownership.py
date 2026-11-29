@@ -42,7 +42,8 @@ def main():
     assert op.index('ieee80211_tx_aql_clone(') < op.index('ath12k_wifi7_dp_tx(tmp_dp_pdev')
     assert op.index('ath12k_wifi7_dp_tx(tmp_dp_pdev') < op.index('ath12k_tx_aql_complete(hw, msdu_copied')
     assert 'ath12k_wifi7_tx_retire(' in prepare
-    assert complete.index('guard(rcu)();') < complete.index('ath12k_wifi7_dp_tx_prepare_record(')
+    assert complete.index('guard(rcu)();') < complete.index('ath12k_dp_tx_take_completed_batch(')
+    assert complete.index('ath12k_dp_tx_take_completed_batch(') < complete.index('ath12k_wifi7_dp_tx_prepare_record(')
     assert complete.index('ath12k_wifi7_dp_tx_prepare_record(') < complete.index('ieee80211_tx_aql_complete_batch(')
     assert complete.index('ieee80211_tx_aql_complete_batch(') < complete.index('ath12k_wifi7_dp_tx_finish_record(')
     assert complete.index('ath12k_wifi7_dp_tx_finish_record(') < complete.index('ath12k_wifi7_dp_tx_finish_pending(')

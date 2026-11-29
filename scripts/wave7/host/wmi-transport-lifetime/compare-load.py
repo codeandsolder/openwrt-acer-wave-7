@@ -176,6 +176,8 @@ def read_run(path, band):
                             rates=d['station_rates'])
         if doorbells := doorbell_summary(d['tx_delta']):
             phases[mode]['tx_doorbells'] = doorbells
+        if retirement := retirement_summary(d['tx_delta']):
+            phases[mode]['tx_retirement'] = retirement
         if tso := tso_summary(d['tx_delta']):
             phases[mode]['tx_tso'] = tso
         if 'tx_attempt' in extra:
@@ -248,6 +250,28 @@ def tso_summary(tx_delta):
                            rings={r: summary((r,)) for r in sorted(rings)})
     return result
 
+
+
+def retirement_summary(tx_delta):
+    """Report actual WBM batch occupancy and cookie-pool lock acquisitions."""
+    result = {}
+    for dev, counters in tx_delta.items():
+        rings = {k.split('/')[1] for k in counters if k.startswith('tx_retire_batches/')}
+        if not rings:
+            continue
+
+        def summary(selected):
+            records, batches, locks, completed = (
+                sum(counters[f'{name}/{ring}'] for ring in selected)
+                for name in ('tx_retire_records', 'tx_retire_batches',
+                             'tx_cookie_pool_locks', 'tx_completed'))
+            return dict(records=records, batches=batches, cookie_pool_locks=locks,
+                        completed=completed, records_per_batch=records / batches if batches else None,
+                        pool_locks_per_completion=locks / completed if completed else None)
+
+        result[dev] = dict(total=summary(rings),
+                           rings={r: summary((r,)) for r in sorted(rings)})
+    return result
 
 def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=False):
     mismatches = sorted(k for k in a['identity'].keys() | b['identity'].keys()

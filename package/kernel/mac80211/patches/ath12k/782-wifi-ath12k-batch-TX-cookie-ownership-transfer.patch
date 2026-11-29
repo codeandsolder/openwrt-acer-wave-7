@@ -1,0 +1,347 @@
+Subject: [PATCH] wifi: ath12k: retire TX cookie ownership in bounded pool batches
+
+Decode terminal WBM releases before transferring ownership. Acquire each
+consecutive descriptor pool once, never nest pool locks, and leave the
+pool before DMA retirement and TX status callbacks. Preserve the RCU
+lifetime and per-descriptor pending barrier, including TSO segments and
+non-terminal notifications. Invalid or inactive owners stay untouched.
+Expose actual per-ring batch
+size and pool-lock counts, without adding per-descriptor atomics.
+
+---
+
+--- a/drivers/net/wireless/ath/ath12k/dp.h
++++ b/drivers/net/wireless/ath/ath12k/dp.h
+@@ -469,6 +469,9 @@
+ 	u32 completed;
+ 	u32 sg_completed;
+ 	u32 tso_completed;
++	u32 retire_records;
++	u32 retire_batches;
++	u32 cookie_pool_locks;
+ } ____cacheline_aligned_in_smp;
+ 
+ struct ath12k_device_dp_stats {
+--- a/drivers/net/wireless/ath/ath12k/dp_tx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_tx.h
+@@ -34,8 +34,17 @@
+ 				 unsigned int count);
+ struct ath12k_tx_desc_info *ath12k_dp_tx_assign_buffer(struct ath12k_dp *dp,
+ 						       u8 pool_id);
+-struct ath12k_pdev_dp *
+-ath12k_dp_tx_take_completed(struct ath12k_dp *dp,
+-			    struct ath12k_tx_desc_info *desc,
+-			    struct ath12k_tx_desc_params *params);
++/* A terminal completion transfers its descriptor's skb and DMA owner.
++ * The caller retains RCU through retirement and status delivery.
++ */
++struct ath12k_tx_completion_owner {
++	struct ath12k_tx_desc_info *desc;
++	struct ath12k_pdev_dp *pdev;
++	struct ath12k_tx_desc_params params;
++};
++
++unsigned int
++ath12k_dp_tx_take_completed_batch(struct ath12k_dp *dp,
++				  struct ath12k_tx_completion_owner *owners,
++				  unsigned int count);
+ #endif
+--- a/drivers/net/wireless/ath/ath12k/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_tx.c
+@@ -258,34 +258,62 @@
+  * the skb. VIF teardown clears references under the same pool lock and then
+  * waits for RCU when unassigning a link.
+  */
+-struct ath12k_pdev_dp *
+-ath12k_dp_tx_take_completed(struct ath12k_dp *dp,
+-			    struct ath12k_tx_desc_info *desc,
+-			    struct ath12k_tx_desc_params *params)
+-{
+-	struct ath12k_pdev_dp *dp_pdev = NULL;
+-	u8 pool_id = desc->pool_id;
+-	int pdev_idx;
+-
+-	spin_lock_bh(&dp->tx_desc_lock[pool_id]);
+-	if (!desc->skb)
+-		goto out;
+-
+-	pdev_idx = ath12k_hw_mac_id_to_pdev_id(dp->hw_params, desc->mac_id);
+-	if ((unsigned int)pdev_idx >= ARRAY_SIZE(dp->dp_pdevs))
+-		goto out;
+-
+-	dp_pdev = ath12k_dp_to_pdev_dp(dp, pdev_idx);
+-	if (!dp_pdev)
+-		goto out; /* Device teardown still owns this descriptor. */
+-
+-	params->skb = desc->skb;
+-	params->ext = desc->ext;
+-	desc->skb = NULL;
+-	desc->ext = NULL;
+-	list_move_tail(&desc->list, &dp->tx_desc_free_list[pool_id]);
+-out:
+-	spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
+-	return dp_pdev;
+-}
+-EXPORT_SYMBOL(ath12k_dp_tx_take_completed);
++unsigned int
++ath12k_dp_tx_take_completed_batch(struct ath12k_dp *dp,
++				  struct ath12k_tx_completion_owner *owners,
++				  unsigned int count)
++{
++	int locked_pool = -1;
++	unsigned int i, locks = 0;
++
++	for (i = 0; i < count; i++) {
++		struct ath12k_tx_completion_owner *owner = &owners[i];
++		struct ath12k_tx_desc_info *desc = owner->desc;
++		struct ath12k_pdev_dp *pdev;
++		int pdev_idx;
++		u8 pool_id;
++
++		owner->pdev = NULL;
++		if (!desc)
++			continue;
++
++		pool_id = desc->pool_id;
++		if (pool_id >= ARRAY_SIZE(dp->tx_desc_lock))
++			continue;
++
++		/* Preserve completion order. A hole in the input does not
++		 * require releasing the current pool, but never nest locks.
++		 */
++		if (locked_pool != pool_id) {
++			if (locked_pool >= 0)
++				spin_unlock_bh(&dp->tx_desc_lock[locked_pool]);
++			spin_lock_bh(&dp->tx_desc_lock[pool_id]);
++			locked_pool = pool_id;
++			locks++;
++		}
++
++		if (!desc->skb)
++			continue;
++		pdev_idx = ath12k_hw_mac_id_to_pdev_id(dp->hw_params,
++						       desc->mac_id);
++		if ((unsigned int)pdev_idx >= ARRAY_SIZE(dp->dp_pdevs))
++			continue;
++
++		pdev = ath12k_dp_to_pdev_dp(dp, pdev_idx);
++		if (!pdev)
++			continue; /* Device teardown still owns this descriptor. */
++
++		owner->params.skb = desc->skb;
++		owner->params.ext = desc->ext;
++		owner->pdev = pdev;
++		desc->skb = NULL;
++		desc->ext = NULL;
++		list_move_tail(&desc->list, &dp->tx_desc_free_list[pool_id]);
++	}
++
++	if (locked_pool >= 0)
++		spin_unlock_bh(&dp->tx_desc_lock[locked_pool]);
++
++	return locks;
++}
++EXPORT_SYMBOL(ath12k_dp_tx_take_completed_batch);
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+@@ -1404,8 +1404,6 @@
+ }
+ 
+ struct ath12k_wifi7_tx_completion {
+-	struct ath12k_pdev_dp *dp_pdev;
+-	struct ath12k_tx_desc_params params;
+ 	struct hal_tx_status ts;
+ 	u8 release_status;
+ 	bool tso;
+@@ -1413,11 +1411,11 @@
+ 	bool return_status;
+ };
+ 
+-static void
+-ath12k_wifi7_dp_tx_prepare_record(struct ath12k_dp *dp,
+-				  struct dp_tx_ring *tx_ring,
+-				  struct hal_wbm_completion_ring_tx *tx_status,
+-				  struct ath12k_wifi7_tx_completion *record)
++static struct ath12k_tx_desc_info *
++ath12k_wifi7_dp_tx_decode_record(struct ath12k_dp *dp,
++				 struct dp_tx_ring *tx_ring,
++				 struct hal_wbm_completion_ring_tx *tx_status,
++				 struct ath12k_wifi7_tx_completion *record)
+ {
+ 	struct ath12k_base *ab = dp->ab;
+ 	struct ath12k_tx_completion_stats *stats =
+@@ -1425,10 +1423,7 @@
+ 	struct ath12k_tx_desc_info *tx_desc;
+ 	u32 desc_id;
+ 	u64 desc_va;
+-	bool ok;
+ 	struct hal_tx_status *ts = &record->ts;
+-	struct ath12k_tx_desc_params *params = &record->params;
+-	struct ath12k_pdev_dp *dp_pdev;
+ 
+ 	*record = (struct ath12k_wifi7_tx_completion) {};
+ 	ath12k_wifi7_dp_tx_status_parse(tx_status, ts);
+@@ -1438,7 +1433,7 @@
+ 	if (!ath12k_wifi7_tx_completion_is_release(dp, stats,
+ 						   ts->buf_rel_source,
+ 						   record->release_status))
+-		return;
++		return NULL;
+ 
+ 	if (le32_get_bits(tx_status->info0, HAL_WBM_COMPL_TX_INFO0_CC_DONE)) {
+ 		/* HW done cookie conversion */
+@@ -1452,25 +1447,35 @@
+ 
+ 		tx_desc = ath12k_dp_get_tx_desc(dp, desc_id);
+ 	}
+-	if (!tx_desc) {
+-		ath12k_warn(ab, "unable to retrieve tx_desc!");
++	if (!tx_desc)
++		ath12k_warn(ab, "unable to retrieve tx_desc!\n");
++
++	return tx_desc;
++}
++
++static void
++ath12k_wifi7_dp_tx_prepare_record(struct ath12k_dp *dp,
++				  struct dp_tx_ring *tx_ring,
++				  struct ath12k_tx_completion_owner *owner,
++				  struct ath12k_wifi7_tx_completion *record)
++{
++	struct hal_tx_status *ts = &record->ts;
++	struct ath12k_tx_desc_params *params = &owner->params;
++	bool ok;
++
++	if (!owner->pdev) {
++		if (owner->desc)
++			ath12k_warn(dp->ab, "TX completion without a live descriptor owner\n");
+ 		return;
+ 	}
+ 
+-	dp_pdev = ath12k_dp_tx_take_completed(dp, tx_desc, params);
+-	if (!dp_pdev) {
+-		ath12k_warn(ab, "TX completion without a live descriptor owner\n");
+-		return;
+-	}
+-
+-	record->dp_pdev = dp_pdev;
+ 	record->tso = params->ext && params->ext->tso;
+ 	ok = ts->buf_rel_source == HAL_WBM_REL_SRC_MODULE_FW ?
+ 		record->release_status == HAL_WBM_REL_HTT_TX_COMP_STATUS_OK :
+ 		ts->status == HAL_WBM_TQM_REL_REASON_FRAME_ACKED;
+ 	if (record->tso)
+ 		ath12k_wifi7_dp_tx_count_attempts(dp->tx_attempt_stats, ts);
+-	record->return_status = ath12k_wifi7_tx_retire(dp_pdev, params,
++	record->return_status = ath12k_wifi7_tx_retire(owner->pdev, params,
+ 						       tx_ring->tcl_data_ring_id,
+ 						       ok, &record->batch_ok);
+ }
+@@ -1478,10 +1483,11 @@
+ static void
+ ath12k_wifi7_dp_tx_finish_record(struct ath12k_dp *dp,
+ 				 struct hal_wbm_completion_ring_tx *tx_status,
++				 struct ath12k_tx_completion_owner *owner,
+ 				 struct ath12k_wifi7_tx_completion *record)
+ {
+-	struct ath12k_pdev_dp *dp_pdev = record->dp_pdev;
+-	struct ath12k_tx_desc_params *params = &record->params;
++	struct ath12k_pdev_dp *dp_pdev = owner->pdev;
++	struct ath12k_tx_desc_params *params = &owner->params;
+ 
+ 	if (!dp_pdev || !record->return_status)
+ 		return;
+@@ -1521,7 +1527,10 @@
+ 				  struct hal_wbm_completion_ring_tx *batch,
+ 				  unsigned int count)
+ {
++	struct ath12k_tx_completion_stats *stats =
++		&dp->device_stats.tx_completion[tx_ring->tcl_data_ring_id];
+ 	struct ath12k_wifi7_tx_completion records[ATH12K_TX_RETIRE_BATCH];
++	struct ath12k_tx_completion_owner owners[ATH12K_TX_RETIRE_BATCH];
+ 	struct ieee80211_aql_completion charges[ATH12K_TX_RETIRE_BATCH];
+ 
+ 	guard(rcu)();
+@@ -1531,21 +1540,31 @@
+ 		unsigned int n = min_t(unsigned int, count, ARRAY_SIZE(records));
+ 		unsigned int i;
+ 
++		for (i = 0; i < n; i++)
++			owners[i].desc = ath12k_wifi7_dp_tx_decode_record(dp, tx_ring,
++									  &batch[i],
++									  &records[i]);
++
++		stats->cookie_pool_locks += ath12k_dp_tx_take_completed_batch(dp, owners, n);
++		stats->retire_batches++;
++		stats->retire_records += n;
++
+ 		for (i = 0; i < n; i++) {
+ 			struct ath12k_wifi7_tx_completion *record = &records[i];
++			struct ath12k_tx_completion_owner *owner = &owners[i];
+ 			struct ath12k_skb_cb *cb;
+ 			struct sk_buff *skb;
+ 
+-			ath12k_wifi7_dp_tx_prepare_record(dp, tx_ring, &batch[i],
++			ath12k_wifi7_dp_tx_prepare_record(dp, tx_ring, owner,
+ 							  record);
+ 			if (!record->return_status)
+ 				continue;
+-			skb = record->params.skb;
++			skb = owner->params.skb;
+ 			if (!ieee80211_info_get_tx_time_est(IEEE80211_SKB_CB(skb)))
+ 				continue;
+ 			cb = ATH12K_SKB_CB(skb);
+ 			charges[nr_charges++] = (struct ieee80211_aql_completion) {
+-				.hw = ath12k_pdev_dp_to_hw(record->dp_pdev),
++				.hw = ath12k_pdev_dp_to_hw(owner->pdev),
+ 				.owner = cb->aql_owner,
+ 				.skb = skb,
+ 			};
+@@ -1556,9 +1575,10 @@
+ 			ieee80211_tx_aql_complete_batch(charges, nr_charges, true);
+ 
+ 		for (i = 0; i < n; i++) {
+-			struct ath12k_pdev_dp *pdev = records[i].dp_pdev;
+-
+-			ath12k_wifi7_dp_tx_finish_record(dp, &batch[i], &records[i]);
++			struct ath12k_pdev_dp *pdev = owners[i].pdev;
++
++			ath12k_wifi7_dp_tx_finish_record(dp, &batch[i], &owners[i],
++							 &records[i]);
+ 			if (!pdev)
+ 				continue;
+ 			if (pending_pdev != pdev) {
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -1103,7 +1103,7 @@
+ 	int len = 0, i, j, ret;
+ 	u32 total;
+ 	struct ath12k *ar;
+-	const int size = 4096;
++	const int size = 2 * PAGE_SIZE;
+ 	static const char *rxdma_err[HAL_REO_ENTR_RING_RXDMA_ECODE_MAX] = {
+ 		[HAL_REO_ENTR_RING_RXDMA_ECODE_OVERFLOW_ERR] = "Overflow",
+ 		[HAL_REO_ENTR_RING_RXDMA_ECODE_MPDU_LEN_ERR] = "MPDU len",
+@@ -1277,6 +1277,23 @@
+ 
+ 	len += scnprintf(buf + len, size - len, "\n");
+ 
++	len += scnprintf(buf + len, size - len, "\ntx_retire_records:");
++	for (i = 0; i < DP_TCL_NUM_RING_MAX; i++)
++		len += scnprintf(buf + len, size - len, " %d:%u", i,
++				 READ_ONCE(device_stats->tx_completion[i].retire_records));
++
++	len += scnprintf(buf + len, size - len, "\ntx_retire_batches:");
++	for (i = 0; i < DP_TCL_NUM_RING_MAX; i++)
++		len += scnprintf(buf + len, size - len, " %d:%u", i,
++				 READ_ONCE(device_stats->tx_completion[i].retire_batches));
++
++	len += scnprintf(buf + len, size - len, "\ntx_cookie_pool_locks:");
++	for (i = 0; i < DP_TCL_NUM_RING_MAX; i++)
++		len += scnprintf(buf + len, size - len, " %d:%u", i,
++				 READ_ONCE(device_stats->tx_completion[i].cookie_pool_locks));
++
++	len += scnprintf(buf + len, size - len, "\n");
++
+ 	rcu_read_lock();
+ 	for (i = 0; i < ab->num_radios; i++) {
+ 		ar = ath12k_mac_get_ar_by_pdev_id(ab, DP_SW2HW_MACID(i));

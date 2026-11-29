@@ -24,6 +24,8 @@ def main():
     bound = one(tx, r'^#define ATH12K_TX_RETIRE_BATCH\s+\d+$')
     pending = one(tx, r'^static void\nath12k_wifi7_dp_tx_finish_pending\(.*?^\}')
     batch = one(tx, r'^static void\nath12k_wifi7_dp_tx_complete_batch\(.*?^\}')
+    owner = one((args.source / 'drivers/net/wireless/ath/ath12k/dp_tx.h').read_text(),
+                r'^struct ath12k_tx_completion_owner \{.*?^\};')
     completion = one((args.source / 'include/net/mac80211.h').read_text(),
                      r'^struct ieee80211_aql_completion \{.*?^\};')
     code = r'''
@@ -46,9 +48,12 @@ struct ath12k_pdev_dp {
     struct ieee80211_hw hw;
     unsigned num_tx_pending,tx_empty_waitq,finished,accounted;
 };
-struct ath12k_dp {struct ath12k_pdev_dp pdev[3];};
-struct dp_tx_ring {unsigned unused;};
+struct ath12k_tx_completion_stats {unsigned retire_records,retire_batches,cookie_pool_locks;};
+struct ath12k_dp {struct ath12k_pdev_dp pdev[3];struct {struct ath12k_tx_completion_stats tx_completion[4];} device_stats;};
+struct dp_tx_ring {unsigned tcl_data_ring_id;};
 struct hal_wbm_completion_ring_tx {unsigned symbol;struct sk_buff *skb;};
+struct ath12k_tx_desc_info {struct hal_wbm_completion_ring_tx *status;};
+static struct ath12k_tx_desc_info descriptors[40];
 #define IEEE80211_SKB_CB(s) (s)
 #define ATH12K_SKB_CB(s) (&(s)->cb)
 #define ieee80211_info_get_tx_time_est(s) ((s)->estimate)
@@ -57,7 +62,7 @@ static bool locked;
 static void leave_rcu(bool *held){assert(*held&&locked);locked=false;}
 static bool enter_rcu(void){assert(!locked);locked=true;return true;}
 #define guard(x) bool held __attribute__((cleanup(leave_rcu)))=enter_rcu
-static unsigned credits,atomic_calls,wakes,prepared,finished,charge_calls;
+static unsigned credits,atomic_calls,wakes,decoded,transferred,prepared,finished,charge_calls;
 static bool atomic_sub_and_test(unsigned count,unsigned *v)
 {
     struct ath12k_pdev_dp *p=(void *)((char *)v - offsetof(struct ath12k_pdev_dp,num_tx_pending));
@@ -71,23 +76,48 @@ static void wake_up(unsigned *q)
     assert(!p->num_tx_pending&&p->accounted==p->finished);
     assert(!*q);++*q;++wakes;
 }
-''' + record + '\n' + completion + '\n' + bound + r'''
-static void ath12k_wifi7_dp_tx_prepare_record(struct ath12k_dp *dp,struct dp_tx_ring *ring,
-    struct hal_wbm_completion_ring_tx *s,struct ath12k_wifi7_tx_completion *r)
+''' + record + '\n' + owner + '\n' + completion + '\n' + bound + r'''
+static struct ath12k_tx_desc_info *ath12k_wifi7_dp_tx_decode_record(struct ath12k_dp *dp,
+    struct dp_tx_ring *ring,struct hal_wbm_completion_ring_tx *s,
+    struct ath12k_wifi7_tx_completion *r)
 {
-    (void)ring;
+    (void)dp;(void)ring;
     assert(locked);
     *r=(struct ath12k_wifi7_tx_completion){0};
+    struct ath12k_tx_desc_info *desc=&descriptors[decoded++];
+    desc->status=s;
+    return s->symbol?desc:NULL;
+}
+static unsigned int ath12k_dp_tx_take_completed_batch(struct ath12k_dp *dp,
+    struct ath12k_tx_completion_owner *owners,unsigned n)
+{
+    assert(locked&&decoded==transferred+n&&prepared==transferred);
+    unsigned transfers=0;
+    for(unsigned i=0;i<n;++i){
+        struct ath12k_tx_completion_owner *o=&owners[i];
+        o->pdev=NULL;
+        if(!o->desc)continue;
+        struct hal_wbm_completion_ring_tx *s=o->desc->status;
+        unsigned p=(s->symbol-1)%3;
+        o->pdev=&dp->pdev[p];
+        ++transfers;
+        o->params.skb=s->symbol>=4?s->skb:(void *)1;
+    }
+    transferred+=n;
+    return transfers;
+}
+static void ath12k_wifi7_dp_tx_prepare_record(struct ath12k_dp *dp,struct dp_tx_ring *ring,
+    struct ath12k_tx_completion_owner *o,struct ath12k_wifi7_tx_completion *r)
+{
+    (void)dp;(void)ring;
+    assert(locked&&prepared<transferred);
     ++prepared;
-    /* 0 is not a completion, 1..3 non-final TSO segment, 4..6
-     * final charged frame, 7..9 uncharged frame. Non-final segments
-     * deliberately carry an invalid skb pointer: no dereference allowed. */
-    if(!s->symbol)return;
-    unsigned p=(s->symbol-1)%3;
-    r->dp_pdev=&dp->pdev[p];
-    r->return_status=s->symbol>=4;
-    r->params.skb=r->return_status?s->skb:(void *)1;
-    if(r->return_status){assert(!s->skb->prepared);s->skb->prepared=true;}
+    if(!o->pdev)return;
+    r->return_status=o->desc->status->symbol>=4;
+    if(r->return_status){
+        struct sk_buff *skb=o->params.skb;
+        assert(!skb->prepared);skb->prepared=true;
+    }
 }
 static void ieee80211_tx_aql_complete_batch(const struct ieee80211_aql_completion *entries,
     unsigned n,bool wake)
@@ -102,30 +132,30 @@ static void ieee80211_tx_aql_complete_batch(const struct ieee80211_aql_completio
     }
 }
 static void ath12k_wifi7_dp_tx_finish_record(struct ath12k_dp *dp,
-    struct hal_wbm_completion_ring_tx *s,struct ath12k_wifi7_tx_completion *r)
+    struct hal_wbm_completion_ring_tx *s,struct ath12k_tx_completion_owner *o,struct ath12k_wifi7_tx_completion *r)
 {
     (void)dp;
     assert(locked&&finished<prepared);
     ++finished;
-    if(!r->dp_pdev){assert(!s->symbol);return;}
+    if(!o->pdev){assert(!s->symbol);return;}
     if(r->return_status){
-        assert(s->skb==r->params.skb&&s->skb->prepared&&!s->skb->finished);
+        assert(s->skb==o->params.skb&&s->skb->prepared&&!s->skb->finished);
         assert(!s->skb->estimate&&!s->skb->cb.aql_owner);
         assert(s->skb->charged==(s->symbol<7));
         s->skb->finished=true;
     }
-    ++r->dp_pdev->finished;
+    ++o->pdev->finished;
 }
 ''' + pending + '\n' + batch + r'''
 static void trial(const unsigned *symbols,unsigned n,bool homogeneous)
 {
     struct ath12k_dp dp={0};
-    struct dp_tx_ring ring={0};
+    struct dp_tx_ring ring={.tcl_data_ring_id=2};
     struct hal_wbm_completion_ring_tx statuses[40]={0};
     struct sk_buff skbs[40]={0};
     struct ieee80211_aql_owner owner[3]={0};
     unsigned counts[3]={0},total=0,devices=0;
-    credits=atomic_calls=wakes=prepared=finished=charge_calls=0;
+    credits=atomic_calls=wakes=decoded=transferred=prepared=finished=charge_calls=0;
     for(unsigned p=0;p<3;++p)dp.pdev[p].hw.id=p;
     for(unsigned i=0;i<n;++i){
         unsigned x=symbols[i];
@@ -140,9 +170,15 @@ static void trial(const unsigned *symbols,unsigned n,bool homogeneous)
         dp.pdev[p].num_tx_pending=counts[p];devices+=!!counts[p];
     }
     ath12k_wifi7_dp_tx_complete_batch(&dp,&ring,statuses,n);
-    assert(!locked&&credits==total&&wakes==devices&&prepared==n&&finished==n);
+    assert(!locked&&credits==total&&wakes==devices&&decoded==n&&transferred==n&&prepared==n&&finished==n);
     for(unsigned i=0;i<n;++i)assert(skbs[i].finished==(symbols[i]>=4));
     for(unsigned p=0;p<3;++p)assert(!owner[p].refs&&!dp.pdev[p].num_tx_pending);
+    for(unsigned i=0;i<4;++i){
+        const struct ath12k_tx_completion_stats *st=&dp.device_stats.tx_completion[i];
+        assert(st->retire_records==(i==2?n:0));
+        assert(st->retire_batches==(i==2?(n+ATH12K_TX_RETIRE_BATCH-1)/ATH12K_TX_RETIRE_BATCH:0));
+        assert(st->cookie_pool_locks==(i==2?total:0));
+    }
     if(homogeneous){assert(atomic_calls==(n+ATH12K_TX_RETIRE_BATCH-1)/ATH12K_TX_RETIRE_BATCH);
         assert(charge_calls==atomic_calls);}
 }
