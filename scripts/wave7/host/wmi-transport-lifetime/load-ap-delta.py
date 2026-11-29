@@ -43,7 +43,8 @@ MATRIX = re.compile(r"^(\w+):\s+((?:\d+:\d+\s*)+)$")
 TX_MATRIX = {"tx_wbm_rel_source", "tqm_rel_reason", "fw_tx_status", "tx_enqueued", "tx_completed"}
 SG_MATRIX = {"tx_sg_enqueued", "tx_sg_fragments", "tx_sg_completed"}
 DOORBELL_MATRIX = {"tx_doorbells"}
-OPTIONAL_TX_MATRICES = (SG_MATRIX, DOORBELL_MATRIX)
+TSO_MATRIX = {"tx_tso_batches", "tx_tso_segments", "tx_tso_completed"}
+OPTIONAL_TX_MATRICES = (SG_MATRIX, DOORBELL_MATRIX, TSO_MATRIX)
 
 
 def require(ok, message):

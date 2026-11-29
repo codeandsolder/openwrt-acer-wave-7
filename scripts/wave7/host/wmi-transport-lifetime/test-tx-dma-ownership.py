@@ -35,7 +35,7 @@ def main():
     assert function.index('tx_desc->skb = skb;') < function.index('atomic_inc(&dp_pdev->num_tx_pending);')
     assert 'tx_desc->skb = NULL;' in common
     assert 'ath12k_dp_tx_unmap(dp, skb, tx_desc_info->ext);' in (root / 'dp.c').read_text()
-    retire = one(tx, r'^static void ath12k_wifi7_tx_retire\(.*?^\}')
+    retire = one(tx, r'^static bool ath12k_wifi7_tx_retire\(.*?^\}')
     assert 'ath12k_dp_tx_unmap(dp, skb, params->ext);' in retire
     unmap = one(common, r'^void ath12k_dp_tx_unmap\(.*?^\}')
     assert 'if (skb_cb->paddr_ext_desc)' not in tx + common

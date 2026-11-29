@@ -1,0 +1,48 @@
+Subject: wifi: mac80211: validate encapsulated GSO before queuing
+
+Allow a driver to refine encapsulation-only offload features before
+software GSO and AQL charging. Unsupported scatter layouts therefore
+use the existing software segmentation path, without transferring
+charged SKB ownership to the driver.
+
+---
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -4751,6 +4751,9 @@
+  *	the function call.
+  *
+  * @wake_tx_queue: Called when new packets have been added to the queue.
++ * @encap_features_check: Refine encapsulation offload features for a
++ *	packet before mac80211 performs GSO and checksum fixup.
++ *	Called with RCU held; must not modify the skb or sleep.
+  * @txq_push: Optional synchronous drain for ieee80211_handle_wake_tx_queue.
+  *	Called with RCU held, bottom halves disabled and the default scheduler
+  *	lock held. Dequeue using ieee80211_tx_dequeue(), submit frames and
+@@ -5195,6 +5198,9 @@
+ 			      struct ieee80211_txq *txq);
+ 	void (*txq_push)(struct ieee80211_hw *hw,
+ 			 struct ieee80211_txq *txq);
++	netdev_features_t (*encap_features_check)(struct ieee80211_hw *hw,
++						  struct sk_buff *skb,
++						  netdev_features_t features);
+ 	void (*sync_rx_queues)(struct ieee80211_hw *hw);
+ 
+ 	int (*start_nan)(struct ieee80211_hw *hw,
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -5029,8 +5029,13 @@
+ 
+ 	features = ieee80211_sdata_netdev_features(sdata) |
+ 		   local->hw.encap_netdev_features;
+-	if (skb_is_gso(skb) && !ieee80211_8023_gso_fits(sdata, sta, skb, queue))
+-		features &= ~NETIF_F_GSO_MASK;
++	if (skb_is_gso(skb)) {
++		if (!ieee80211_8023_gso_fits(sdata, sta, skb, queue))
++			features &= ~NETIF_F_GSO_MASK;
++		if (local->ops->encap_features_check)
++			features = local->ops->encap_features_check(&local->hw, skb,
++								   features);
++	}
+ 
+ 	skb = ieee80211_tx_skb_fixup(skb, features);
+ 	if (!skb)

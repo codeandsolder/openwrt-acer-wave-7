@@ -176,6 +176,8 @@ def read_run(path, band):
                             rates=d['station_rates'])
         if doorbells := doorbell_summary(d['tx_delta']):
             phases[mode]['tx_doorbells'] = doorbells
+        if tso := tso_summary(d['tx_delta']):
+            phases[mode]['tx_tso'] = tso
         if 'tx_attempt' in extra:
             phases[mode]['tx_attempt'] = extra['tx_attempt']
         if 'reo_command' in extra:
@@ -222,6 +224,28 @@ def doorbell_summary(tx_delta):
         result[dev] = dict(
             total=summary(sum(counters[f"tx_enqueued/{r}"] for r in rings), sum(rings.values())),
             rings={r: summary(counters[f"tx_enqueued/{r}"], v) for r, v in rings.items()})
+    return result
+
+
+def tso_summary(tx_delta):
+    """Per-radio TSO activity; completions can straddle the load interval."""
+    result = {}
+    for dev, counters in tx_delta.items():
+        rings = {k.split('/')[1] for k in counters if k.startswith('tx_tso_batches/')}
+        if not rings:
+            continue
+
+        def summary(selected):
+            batches = sum(counters[f'tx_tso_batches/{r}'] for r in selected)
+            segments = sum(counters[f'tx_tso_segments/{r}'] for r in selected)
+            completed = sum(counters[f'tx_tso_completed/{r}'] for r in selected)
+            enqueued = sum(counters[f'tx_enqueued/{r}'] for r in selected)
+            return dict(batches=batches, segments=segments, completed=completed,
+                        segments_per_batch=segments / batches if batches else None,
+                        fraction_of_descriptors=segments / enqueued if enqueued else None)
+
+        result[dev] = dict(total=summary(rings),
+                           rings={r: summary((r,)) for r in sorted(rings)})
     return result
 
 

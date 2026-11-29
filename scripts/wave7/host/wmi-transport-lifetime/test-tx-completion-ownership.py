@@ -27,7 +27,7 @@ def main():
     dp = (root / 'dp.h').read_text()
     take = one(common, r'^struct ath12k_pdev_dp \*\nath12k_dp_tx_take_completed\(.*?^\}')
     classify = one(tx, r'^static bool\s+ath12k_wifi7_tx_completion_is_release\(.*?^\}')
-    retire = one(tx, r'^static void ath12k_wifi7_tx_retire\(.*?^\}')
+    retire = one(tx, r'^static bool ath12k_wifi7_tx_retire\(.*?^\}')
     parse = one(tx, r'^static void\nath12k_wifi7_dp_tx_status_parse\(.*?^\}')
     ext = one(tx, r'^static void\nath12k_wifi7_hal_tx_cmd_ext_desc_setup\(.*?^\}')
     ext_buf = one(tx, r'^static void\nath12k_wifi7_hal_tx_ext_set_buffer\(.*?^\}')
@@ -78,7 +78,7 @@ struct ath12k_link_vif { int link_stats_lock; struct { unsigned tx_completed; } 
 struct ath12k_vif { struct ath12k_link_vif *link[4]; };
 struct ieee80211_vif { struct ath12k_vif priv; };
 struct ath12k_skb_cb { uintptr_t paddr; struct ieee80211_vif *vif; u8 link_id; };
-struct ath12k_tx_ext { unsigned char data[104]; uintptr_t paddr, frags[5]; unsigned nr_frags; };
+struct ath12k_tx_ext { unsigned char data[104]; struct ath12k_tx_tso *tso; uintptr_t paddr, frags[5]; unsigned nr_frags; };
 struct skb_shared_info { unsigned nr_frags, frags[5]; };
 struct sk_buff { unsigned len; struct ath12k_skb_cb cb; struct skb_shared_info shinfo; };
 #define skb_shinfo(s) (&(s)->shinfo)
@@ -93,7 +93,7 @@ struct ath12k_tx_completion_stats {
     unsigned tx_wbm_rel_source[HAL_WBM_REL_SRC_MODULE_MAX];
     unsigned tqm_rel_reason[MAX_TQM_RELEASE_REASON];
     unsigned fw_tx_status[MAX_FW_TX_STATUS];
-    unsigned completed, sg_completed;
+    unsigned completed, sg_completed, tso_completed;
 };
 struct ath12k_dp {
     struct ath12k_base *ab;
@@ -127,6 +127,8 @@ static void dma_pool_free(void *pool,void *vaddr,uintptr_t addr) {assert(pool &&
 #define ATH12K_SKB_CB(s) (&(s)->cb)
 #define rcu_dereference(p) (assert(in_rcu),(p))
 static struct ath12k_vif *ath12k_vif_to_ahvif(struct ieee80211_vif *vif) {return &vif->priv;}
+static bool ath12k_dp_tx_tso_retire(struct ath12k_dp *dp, struct sk_buff *skb, struct ath12k_tx_ext *ext, bool ok, bool *batch_ok)
+{(void)dp;(void)skb;(void)ext;(void)ok;(void)batch_ok;assert(0);return false;}
 ''' + unmap + '\n' + take + '\n' + classify + '\n' + retire + '\n' + parse + '\n' + ext_buf + '\n' + ext + r'''
 int main(void)
 {
@@ -195,7 +197,8 @@ int main(void)
         struct ath12k_tx_desc_params out={.skb=&data,.ext=ext?&extra:NULL};
         memset(&dp.device_stats,0,sizeof(dp.device_stats));
         payload=&data;extension=out.ext;unmaps=ext_frees=0;in_rcu=true;
-        ath12k_wifi7_tx_retire(&radios[0],&out,ring);
+        bool batch_ok=false;
+        assert(ath12k_wifi7_tx_retire(&radios[0],&out,ring,true,&batch_ok)&&batch_ok);
         assert(unmaps==1 && ext_frees==ext);
         assert(link.link_stats.tx_completed==(vif_present&&link_present));
         for(unsigned i=0;i<4;i++)assert(dp.device_stats.tx_completion[i].completed==(i==ring));

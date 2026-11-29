@@ -32,8 +32,9 @@ def main():
     assert 'local->hw.encap_netdev_features' in xmit
     assert 'features &= ~NETIF_F_GSO_MASK;' in xmit
     assert xmit.index('ieee80211_8023_gso_fits(') < xmit.index('ieee80211_tx_skb_fixup(skb, features)')
-    assert 'if (supports_tx_sg && eth_offload)\n\t\t\thw->encap_netdev_features |= NETIF_F_SG;' in mac
+    assert 'if (supports_tx_sg && eth_offload) {\n\t\t\thw->encap_netdev_features |= NETIF_F_SG;' in mac
     assert 'hw->netdev_features |= NETIF_F_SG' not in mac
+    assert xmit.index('local->ops->encap_features_check(') < xmit.index('ieee80211_tx_skb_fixup(skb, features)')
     code = r'''
 #include <assert.h>
 #include <stdbool.h>

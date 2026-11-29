@@ -1,0 +1,1015 @@
+Subject: wifi: ath12k: add experimental Ethernet TSO
+
+Build the documented six-buffer TCL segmentation extension descriptors
+from one set of DMA mappings. Reserve cookies and ring space as one
+transaction and publish all pending credits before the doorbell. The last
+segment retires the shared mapping and mac80211 AQL owner.
+
+Keep offload disabled unless explicitly enabled by tx_tso on the
+QCN6432 and IPQ5332 hardware with Ethernet encapsulation. Hardware
+qualification is still required.
+
+---
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -34,6 +34,11 @@
+ module_param_named(ftm_mode, ath12k_ftm_mode, bool, 0444);
+ MODULE_PARM_DESC(ftm_mode, "Boots up in factory test mode");
+ EXPORT_SYMBOL(ath12k_ftm_mode);
++
++bool ath12k_tx_tso;
++module_param_named(tx_tso, ath12k_tx_tso, bool, 0444);
++MODULE_PARM_DESC(tx_tso, "Enable experimental Ethernet TX segmentation offload");
++EXPORT_SYMBOL(ath12k_tx_tso);
+ 
+ /* protected with ath12k_hw_group_mutex */
+ static struct list_head ath12k_hw_group_list = LIST_HEAD_INIT(ath12k_hw_group_list);
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -124,6 +124,8 @@
+ 	ATH12K_SKB_MLO_STA = BIT(2),
+ };
+ 
++extern bool ath12k_tx_tso;
++
+ struct ath12k_skb_cb {
+ 	dma_addr_t paddr;
+ 	struct ath12k *ar;
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -1247,6 +1247,20 @@
+ 
+ 	len += scnprintf(buf + len, size - len, "\n");
+ 
++	len += scnprintf(buf + len, size - len, "\ntx_tso_batches:");
++	for (i = 0; i < DP_TCL_NUM_RING_MAX; i++)
++		len += scnprintf(buf + len, size - len, " %d:%u", i,
++				 READ_ONCE(device_stats->tx_tso_batches[i]));
++	len += scnprintf(buf + len, size - len, "\ntx_tso_segments:");
++	for (i = 0; i < DP_TCL_NUM_RING_MAX; i++)
++		len += scnprintf(buf + len, size - len, " %d:%u", i,
++				 READ_ONCE(device_stats->tx_tso_segments[i]));
++	len += scnprintf(buf + len, size - len, "\ntx_tso_completed:");
++	for (i = 0; i < DP_TCL_NUM_RING_MAX; i++)
++		len += scnprintf(buf + len, size - len, " %d:%u", i,
++				 READ_ONCE(device_stats->tx_completion[i].tso_completed));
++	len += scnprintf(buf + len, size - len, "\n");
++
+ 	len += scnprintf(buf + len, size - len, "\ntx_doorbells:");
+ 
+ 	for (i = 0; i < DP_TCL_NUM_RING_MAX; i++)
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -1088,6 +1088,9 @@
+ 
+ 		list_for_each_entry_safe(tx_desc_info, tmp1,
+ 					 &dp->tx_desc_used_list[i], list) {
++			bool last = true, batch_ok;
++			bool unregistering;
++
+ 			list_del(&tx_desc_info->list);
+ 			skb = tx_desc_info->skb;
+ 
+@@ -1095,19 +1098,29 @@
+ 				continue;
+ 
+ 			skb_cb = ATH12K_SKB_CB(skb);
+-			ath12k_dp_tx_unmap(dp, skb, tx_desc_info->ext);
+-
+-			/* During unregister the hw and ar may already be gone. */
+-			if (!test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags)) {
+-				ar = skb_cb->ar;
+-				ath12k_tx_aql_complete(ath12k_ar_to_hw(ar), skb, false);
+-
++			unregistering = test_bit(ATH12K_FLAG_UNREGISTERING,
++						 &ab->dev_flags);
++			/* A non-final segment may lose its skb reference during
++			 * retirement, so snapshot the pending counter owner.
++			 */
++			ar = unregistering ? NULL : skb_cb->ar;
++			if (tx_desc_info->ext && tx_desc_info->ext->tso)
++				last = ath12k_dp_tx_tso_retire(dp, skb,
++							       tx_desc_info->ext,
++							       false, &batch_ok);
++			else
++				ath12k_dp_tx_unmap(dp, skb, tx_desc_info->ext);
++
++			if (ar) {
++				if (last)
++					ath12k_tx_aql_complete(ath12k_ar_to_hw(ar), skb, false);
+ 				if (atomic_dec_and_test(&ar->dp.num_tx_pending))
+ 					wake_up(&ar->dp.tx_empty_waitq);
+-			} else {
++			} else if (last) {
+ 				ieee80211_tx_aql_put(skb_cb->aql_owner);
+ 			}
+-			dev_kfree_skb_any(skb);
++			if (last)
++				dev_kfree_skb_any(skb);
+ 		}
+ 
+ 		spin_unlock_bh(&dp->tx_desc_lock[i]);
+--- a/drivers/net/wireless/ath/ath12k/dp.h
++++ b/drivers/net/wireless/ath/ath12k/dp.h
+@@ -346,9 +346,22 @@
+ #define ATH12K_TX_EXT_MAX_FRAGS 5
+ #define ATH12K_TX_EXT_SIZE 104
+ 
++/* Shared by every descriptor of an immutable GSO skb. */
++struct ath12k_tx_tso {
++	refcount_t remaining;
++	atomic_t failed;
++	dma_addr_t head_dma;
++	dma_addr_t header_dma;
++	void *header;
++	dma_addr_t frags[MAX_SKB_FRAGS];
++	unsigned int nr_frags;
++	bool head_mapped;
++};
++
+ struct ath12k_tx_ext {
+ 	/* Only this prefix is consumed by TCL. The rest is host ownership. */
+ 	u8 data[ATH12K_TX_EXT_SIZE];
++	struct ath12k_tx_tso *tso;
+ 	dma_addr_t paddr;
+ 	dma_addr_t frags[ATH12K_TX_EXT_MAX_FRAGS];
+ 	unsigned int nr_frags;
+@@ -455,6 +468,7 @@
+ 	u32 tx_wbm_rel_source[HAL_WBM_REL_SRC_MODULE_MAX];
+ 	u32 completed;
+ 	u32 sg_completed;
++	u32 tso_completed;
+ } ____cacheline_aligned_in_smp;
+ 
+ struct ath12k_device_dp_stats {
+@@ -469,6 +483,8 @@
+ 	struct ath12k_tx_completion_stats tx_completion[DP_TCL_NUM_RING_MAX];
+ 	u32 tx_enqueued[DP_TCL_NUM_RING_MAX];
+ 	u32 tx_doorbells[DP_TCL_NUM_RING_MAX];
++	u32 tx_tso_batches[DP_TCL_NUM_RING_MAX];
++	u32 tx_tso_segments[DP_TCL_NUM_RING_MAX];
+ 	u32 tx_sg_enqueued[DP_TCL_NUM_RING_MAX];
+ 	u32 tx_sg_fragments[DP_TCL_NUM_RING_MAX];
+ 	u32 reo_excep_msdu_buf_type;
+--- a/drivers/net/wireless/ath/ath12k/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_tx.c
+@@ -105,6 +105,46 @@
+ }
+ EXPORT_SYMBOL(ath12k_dp_tx_unmap);
+ 
++/* Also handles partially prepared, never-published batches. */
++void ath12k_dp_tx_tso_unmap(struct ath12k_dp *dp, struct sk_buff *skb,
++			    struct ath12k_tx_tso *tso)
++{
++	unsigned int i;
++
++	for (i = 0; i < tso->nr_frags; i++)
++		dma_unmap_page(dp->dev, tso->frags[i],
++			       skb_frag_size(&skb_shinfo(skb)->frags[i]),
++			       DMA_TO_DEVICE);
++
++	if (tso->head_mapped)
++		dma_unmap_single(dp->dev, tso->head_dma, skb_headlen(skb),
++				 DMA_TO_DEVICE);
++	if (tso->header)
++		dma_pool_free(dp->tx_ext_pool, tso->header, tso->header_dma);
++	kfree(tso);
++}
++EXPORT_SYMBOL(ath12k_dp_tx_tso_unmap);
++
++/* The caller must finish all accesses to the skb before releasing its
++ * reference. Only the last owner may return the skb to mac80211.
++ */
++bool ath12k_dp_tx_tso_retire(struct ath12k_dp *dp, struct sk_buff *skb,
++			     struct ath12k_tx_ext *ext, bool ok, bool *batch_ok)
++{
++	struct ath12k_tx_tso *tso = ext->tso;
++
++	dma_pool_free(dp->tx_ext_pool, ext, ext->paddr);
++	if (!ok)
++		atomic_set(&tso->failed, 1);
++	if (!refcount_dec_and_test(&tso->remaining))
++		return false;
++
++	*batch_ok = !atomic_read(&tso->failed);
++	ath12k_dp_tx_tso_unmap(dp, skb, tso);
++	return true;
++}
++EXPORT_SYMBOL(ath12k_dp_tx_tso_retire);
++
+ void ath12k_dp_tx_release_txbuf(struct ath12k_dp *dp,
+ 				struct ath12k_tx_desc_info *tx_desc,
+ 				u8 pool_id)
+@@ -117,23 +157,43 @@
+ }
+ EXPORT_SYMBOL(ath12k_dp_tx_release_txbuf);
+ 
++bool ath12k_dp_tx_assign_buffers(struct ath12k_dp *dp, u8 pool_id,
++				 struct ath12k_tx_desc_info **descs,
++				 unsigned int count)
++{
++	unsigned int i;
++
++	spin_lock_bh(&dp->tx_desc_lock[pool_id]);
++	for (i = 0; i < count; i++) {
++		struct ath12k_tx_desc_info *desc;
++
++		desc = list_first_entry_or_null(&dp->tx_desc_free_list[pool_id],
++						struct ath12k_tx_desc_info, list);
++		if (!desc)
++			goto undo;
++		list_move_tail(&desc->list, &dp->tx_desc_used_list[pool_id]);
++		descs[i] = desc;
++	}
++	spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
++	return true;
++
++undo:
++	while (i--)
++		list_move_tail(&descs[i]->list, &dp->tx_desc_free_list[pool_id]);
++	spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
++	return false;
++}
++EXPORT_SYMBOL(ath12k_dp_tx_assign_buffers);
++
+ struct ath12k_tx_desc_info *ath12k_dp_tx_assign_buffer(struct ath12k_dp *dp,
+ 						       u8 pool_id)
+ {
+ 	struct ath12k_tx_desc_info *desc;
+ 
+-	spin_lock_bh(&dp->tx_desc_lock[pool_id]);
+-	desc = list_first_entry_or_null(&dp->tx_desc_free_list[pool_id],
+-					struct ath12k_tx_desc_info,
+-					list);
+-	if (!desc) {
+-		spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
++	if (!ath12k_dp_tx_assign_buffers(dp, pool_id, &desc, 1)) {
+ 		ath12k_warn(dp->ab, "failed to allocate data Tx buffer\n");
+ 		return NULL;
+ 	}
+-
+-	list_move_tail(&desc->list, &dp->tx_desc_used_list[pool_id]);
+-	spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
+ 
+ 	return desc;
+ }
+--- a/drivers/net/wireless/ath/ath12k/dp_tx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_tx.h
+@@ -16,6 +16,10 @@
+ 
+ void ath12k_dp_tx_unmap(struct ath12k_dp *dp, struct sk_buff *skb,
+ 			struct ath12k_tx_ext *ext);
++void ath12k_dp_tx_tso_unmap(struct ath12k_dp *dp, struct sk_buff *skb,
++			    struct ath12k_tx_tso *tso);
++bool ath12k_dp_tx_tso_retire(struct ath12k_dp *dp, struct sk_buff *skb,
++			     struct ath12k_tx_ext *ext, bool ok, bool *batch_ok);
+ void ath12k_dp_tx_put_bank_profile(struct ath12k_dp *dp, u8 bank_id);
+ enum hal_tcl_encap_type
+ ath12k_dp_tx_get_encap_type(struct ath12k_base *ab, struct sk_buff *skb);
+@@ -25,6 +29,9 @@
+ void ath12k_dp_tx_release_txbuf(struct ath12k_dp *dp,
+ 				struct ath12k_tx_desc_info *tx_desc,
+ 				u8 pool_id);
++bool ath12k_dp_tx_assign_buffers(struct ath12k_dp *dp, u8 pool_id,
++				 struct ath12k_tx_desc_info **descs,
++				 unsigned int count);
+ struct ath12k_tx_desc_info *ath12k_dp_tx_assign_buffer(struct ath12k_dp *dp,
+ 						       u8 pool_id);
+ struct ath12k_pdev_dp *
+--- a/drivers/net/wireless/ath/ath12k/hal.c
++++ b/drivers/net/wireless/ath/ath12k/hal.c
+@@ -394,6 +394,7 @@
+ 	else
+ 		return ((srng->ring_size - hp + tp) / srng->entry_size) - 1;
+ }
++EXPORT_SYMBOL(ath12k_hal_srng_src_num_free);
+ 
+ void *ath12k_hal_srng_src_next_peek(struct ath12k_base *ab,
+ 				    struct hal_srng *srng)
+--- a/drivers/net/wireless/ath/ath12k/hw.h
++++ b/drivers/net/wireless/ath/ath12k/hw.h
+@@ -235,6 +235,7 @@
+ 
+ 	u32 iova_mask;
+ 	bool supports_tx_sg;
++	bool supports_tx_tso;
+ 
+ 	const struct ce_ie_addr *ce_ie_addr;
+ 	const struct ce_remap *ce_remap;
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -14996,7 +14996,7 @@
+ 	int ret, i, j;
+ 	u32 ht_cap = U32_MAX, antennas_rx = 0, antennas_tx = 0;
+ 	bool is_6ghz = false, is_raw_mode = false, is_monitor_disable = false;
+-	bool supports_tx_sg = true;
++	bool supports_tx_sg = true, supports_tx_tso = true;
+ 	u8 *mac_addr = NULL;
+ 	u8 mbssid_max_interfaces = 0;
+ 
+@@ -15049,6 +15049,8 @@
+ 
+ 		if (!ar->ab->hw_params->supports_tx_sg)
+ 			supports_tx_sg = false;
++		if (!ar->ab->hw_params->supports_tx_tso)
++			supports_tx_tso = false;
+ 
+ 		if (i == 0)
+ 			mac_addr = ar->mac_addr;
+@@ -15197,8 +15199,13 @@
+ 
+ 	if (!is_raw_mode) {
+ 		hw->netdev_features = NETIF_F_HW_CSUM;
+-		if (supports_tx_sg && eth_offload)
++		if (supports_tx_sg && eth_offload) {
+ 			hw->encap_netdev_features |= NETIF_F_SG;
++			if (supports_tx_tso && ath12k_tx_tso) {
++				hw->encap_netdev_features |= NETIF_F_ALL_TSO | NETIF_F_GSO_ACCECN;
++				hw->encap_gso_max_segs = DP_TCL_DATA_RING_SIZE - 1;
++			}
++		}
+ 		ieee80211_hw_set(hw, SW_CRYPTO_CONTROL);
+ 		ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);
+ 	}
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+@@ -5,6 +5,9 @@
+  */
+ 
+ #include <linux/dmapool.h>
++#include <linux/if_vlan.h>
++#include <net/ip.h>
++#include <net/tcp.h>
+ 
+ #include "../core.h"
+ #include "../debug.h"
+@@ -152,6 +155,426 @@
+ 		ath12k_wifi7_tx_batch_flush(batch);
+ }
+ 
++struct ath12k_wifi7_tso_layout {
++	unsigned int hdr_len, l2_len, ip_off, mss, count;
++	u32 seq;
++	u16 flags, ip_id;
++	bool fixed_id, accecn;
++};
++
++struct ath12k_wifi7_tso_cursor {
++	unsigned int piece, off;
++};
++
++/* The preflight and encoder use identical scatter-list geometry. */
++static bool
++ath12k_wifi7_tso_slice(struct sk_buff *skb,
++		       struct ath12k_wifi7_tso_cursor *cursor,
++		       unsigned int len, struct hal_tx_msdu_ext_desc *msg,
++		       const struct ath12k_tx_tso *tso)
++{
++	unsigned int used = 0;
++
++	while (len) {
++		unsigned int size, take;
++		dma_addr_t addr;
++
++		if (cursor->piece > skb_shinfo(skb)->nr_frags)
++			return false;
++		size = cursor->piece ?
++			skb_frag_size(&skb_shinfo(skb)->frags[cursor->piece - 1]) :
++			skb_headlen(skb);
++		if (cursor->off > size)
++			return false;
++		if (cursor->off == size) {
++			cursor->piece++;
++			cursor->off = 0;
++			continue;
++		}
++		take = min(len, size - cursor->off);
++		if (++used > ATH12K_TX_EXT_MAX_FRAGS || take > U16_MAX)
++			return false;
++		if (msg) {
++			addr = cursor->piece ? tso->frags[cursor->piece - 1] :
++				tso->head_dma;
++			ath12k_wifi7_hal_tx_ext_set_buffer(&msg->buf[used],
++							   addr + cursor->off, take);
++		}
++		cursor->off += take;
++		len -= take;
++	}
++	return true;
++}
++
++static bool ath12k_wifi7_tso_layout(struct sk_buff *skb,
++				    struct ath12k_wifi7_tso_layout *l)
++{
++	const struct skb_shared_info *sh = skb_shinfo(skb);
++	const struct tcphdr *tcp;
++	struct ath12k_wifi7_tso_cursor cursor;
++	unsigned int head = skb_headlen(skb), payload, left, i;
++	int network, transport;
++	u32 type = sh->gso_type;
++	__be16 proto;
++	const u32 allowed = SKB_GSO_TCPV4 | SKB_GSO_TCPV6 | SKB_GSO_TCP_ECN |
++		SKB_GSO_TCP_FIXEDID | __SKB_GSO_TCP_FIXEDID | SKB_GSO_TCP_ACCECN;
++
++	if (!skb_is_gso(skb) || skb->encapsulation || skb_has_frag_list(skb) ||
++	    skb_vlan_tag_present(skb) || skb->ip_summed != CHECKSUM_PARTIAL ||
++	    type & ~allowed ||
++	    (!!(type & SKB_GSO_TCPV4) == !!(type & SKB_GSO_TCPV6)) ||
++	    !skb_transport_header_was_set(skb) || head < ETH_HLEN ||
++	    is_multicast_ether_addr(skb->data))
++		return false;
++
++	network = skb_network_offset(skb);
++	transport = skb_transport_offset(skb);
++	if (network < ETH_HLEN || transport < network || transport > head ||
++	    head - transport < sizeof(*tcp) ||
++	    skb_checksum_start_offset(skb) != transport ||
++	    skb->csum_offset != offsetof(struct tcphdr, check))
++		return false;
++
++	/* Walk actual in-frame VLAN headers, not only skb protocol metadata. */
++	proto = ((struct ethhdr *)skb->data)->h_proto;
++	i = ETH_HLEN;
++	while (eth_type_vlan(proto)) {
++		const struct vlan_hdr *vlan;
++
++		if (i + VLAN_HLEN > network)
++			return false;
++		vlan = (const void *)(skb->data + i);
++		proto = vlan->h_vlan_encapsulated_proto;
++		i += VLAN_HLEN;
++	}
++	if (i != network)
++		return false;
++
++	l->l2_len = network;
++	l->ip_off = network;
++	l->ip_id = 0;
++	l->fixed_id = true;
++	if (type & SKB_GSO_TCPV4) {
++		const struct iphdr *ip = (const void *)(skb->data + network);
++
++		if (proto != htons(ETH_P_IP) || transport - network < sizeof(*ip) ||
++		    ip->version != 4 || ip->ihl < 5 || ip->ihl * 4 != transport - network ||
++		    ip->protocol != IPPROTO_TCP || ip_is_fragment(ip))
++			return false;
++		l->ip_id = ntohs(ip->id);
++		l->fixed_id = type & (SKB_GSO_TCP_FIXEDID | __SKB_GSO_TCP_FIXEDID);
++	} else {
++		const struct ipv6hdr *ip = (const void *)(skb->data + network);
++
++		if (proto != htons(ETH_P_IPV6) || transport - network != sizeof(*ip) ||
++		    ip->version != 6 || ip->nexthdr != IPPROTO_TCP)
++			return false;
++		l->ip_off = transport;
++	}
++
++	tcp = (const void *)(skb->data + transport);
++	l->hdr_len = transport + tcp->doff * 4;
++	if (tcp->doff < 5 || l->hdr_len > head || l->hdr_len >= skb->len ||
++	    ALIGN(l->hdr_len, 8) > sizeof(struct ath12k_tx_ext))
++		return false;
++	l->seq = ntohl(tcp->seq);
++	l->flags = (ntohl(tcp_flag_word(tcp)) >> 16) & 0x1ff;
++	l->accecn = type & SKB_GSO_TCP_ACCECN;
++	l->mss = sh->gso_size;
++	payload = skb->len - l->hdr_len;
++	if (!l->mss || l->hdr_len - l->ip_off + l->mss > U16_MAX)
++		return false;
++	l->count = 1 + (payload - 1) / l->mss;
++	if (l->count != sh->gso_segs || l->count >= DP_TCL_DATA_RING_SIZE)
++		return false;
++
++	/* Reject layouts which cannot be represented before mac80211 queues
++	 * the skb and charges airtime. The ordinary software GSO path handles
++	 * them instead, preserving the original per-segment accounting.
++	 */
++	cursor = (struct ath12k_wifi7_tso_cursor){ .off = l->hdr_len };
++	for (i = 0, left = payload; i < l->count; i++) {
++		unsigned int len = min(l->mss, left);
++
++		if (!ath12k_wifi7_tso_slice(skb, &cursor, len, NULL, NULL))
++			return false;
++		left -= len;
++	}
++	for (i = 0; i < sh->nr_frags; i++)
++		if (!skb_frag_size(&sh->frags[i]))
++			return false;
++	return !left;
++}
++
++netdev_features_t
++ath12k_wifi7_encap_features_check(struct ieee80211_hw *hw, struct sk_buff *skb,
++				  netdev_features_t features)
++{
++	struct ath12k_wifi7_tso_layout layout;
++
++	if ((features & NETIF_F_ALL_TSO) &&
++	    (!ath12k_tx_tso || !ath12k_wifi7_tso_layout(skb, &layout)))
++		features &= ~NETIF_F_GSO_MASK;
++	return features;
++}
++
++static bool ath12k_wifi7_tso_dma_fits(dma_addr_t addr, unsigned int len)
++{
++	return len && addr <= DMA_BIT_MASK(40) && len - 1 <= DMA_BIT_MASK(40) - addr;
++}
++
++static int
++ath12k_wifi7_tso_copy_header(struct ath12k_dp *dp, struct sk_buff *skb,
++			     struct ath12k_tx_tso *tso,
++			     const struct ath12k_wifi7_tso_layout *l,
++			     dma_addr_t *header_dma)
++{
++	unsigned int pad = ALIGN(l->hdr_len, 8) - l->hdr_len;
++
++	tso->header = dma_pool_alloc(dp->tx_ext_pool, GFP_ATOMIC,
++				     &tso->header_dma);
++	if (!tso->header)
++		return -ENOMEM;
++	*header_dma = tso->header_dma + pad;
++	if (!ath12k_wifi7_tso_dma_fits(*header_dma, l->hdr_len))
++		return -ERANGE;
++	memcpy((u8 *)tso->header + pad, skb->data, l->hdr_len);
++	return 0;
++}
++
++static int ath12k_wifi7_tso_map(struct ath12k_dp *dp, struct sk_buff *skb,
++				struct ath12k_tx_tso *tso,
++				const struct ath12k_wifi7_tso_layout *l,
++				dma_addr_t *header_dma)
++{
++	unsigned int head = skb_headlen(skb), i;
++	dma_addr_t addr;
++	int ret;
++
++	/* Copy an unaligned header before mapping the streaming payload.
++	 * The coherent header block is shared by all segments.
++	 */
++	if (!IS_ALIGNED((unsigned long)skb->data + l->hdr_len, 8)) {
++		ret = ath12k_wifi7_tso_copy_header(dp, skb, tso, l, header_dma);
++		if (ret)
++			return ret;
++	}
++
++map_head:
++	/* A copied header with entirely non-linear payload needs no head DMA. */
++	if (!tso->header || head != l->hdr_len) {
++		addr = dma_map_single(dp->dev, skb->data, head, DMA_TO_DEVICE);
++		if (dma_mapping_error(dp->dev, addr))
++			return -ENOMEM;
++		tso->head_dma = addr;
++		tso->head_mapped = true;
++		if (!ath12k_wifi7_tso_dma_fits(addr, head))
++			return -ERANGE;
++		if (!tso->header) {
++			if (!IS_ALIGNED(addr + l->hdr_len, 8)) {
++				/* DMA alignment need not equal virtual alignment. */
++				dma_unmap_single(dp->dev, addr, head, DMA_TO_DEVICE);
++				tso->head_mapped = false;
++				ret = ath12k_wifi7_tso_copy_header(dp, skb, tso, l,
++								   header_dma);
++				if (ret)
++					return ret;
++				goto map_head;
++			}
++			*header_dma = addr;
++		}
++	}
++
++	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++) {
++		skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
++		unsigned int len = skb_frag_size(frag);
++
++		addr = skb_frag_dma_map(dp->dev, frag, 0, len, DMA_TO_DEVICE);
++		if (dma_mapping_error(dp->dev, addr))
++			return -ENOMEM;
++		tso->frags[tso->nr_frags++] = addr;
++		if (!ath12k_wifi7_tso_dma_fits(addr, len))
++			return -ERANGE;
++	}
++	return 0;
++}
++
++static void
++ath12k_wifi7_tso_encode(struct hal_tx_msdu_ext_desc *msg,
++			const struct ath12k_wifi7_tso_layout *l,
++			unsigned int index, unsigned int offset, unsigned int len,
++			dma_addr_t header_dma)
++{
++	u16 flags = l->flags, id = l->ip_id;
++
++	if (index && !l->accecn)
++		flags &= ~TCPHDR_CWR;
++	if (index + 1 != l->count)
++		flags &= ~(TCPHDR_FIN | TCPHDR_PSH);
++	if (!l->fixed_id)
++		id += index;
++
++	msg->tso_info0 = cpu_to_le32(HAL_TX_MSDU_EXT_TSO_INFO0_ENABLE) |
++		le32_encode_bits(flags, HAL_TX_MSDU_EXT_TSO_INFO0_FLAGS) |
++		le32_encode_bits(0x1ff, HAL_TX_MSDU_EXT_TSO_INFO0_MASK);
++	msg->tso_info1 = le32_encode_bits(l->l2_len, HAL_TX_MSDU_EXT_TSO_INFO1_L2_LEN) |
++		le32_encode_bits(l->hdr_len - l->ip_off + len, HAL_TX_MSDU_EXT_TSO_INFO1_IP_LEN);
++	msg->tcp_seq = cpu_to_le32(l->seq + offset);
++	msg->tso_info3 = le32_encode_bits(id, HAL_TX_MSDU_EXT_TSO_INFO3_IP_ID);
++	ath12k_wifi7_hal_tx_ext_set_buffer(&msg->buf[0], header_dma, l->hdr_len);
++}
++
++/* Nothing is visible to TCL until all segment descriptors, cookies, ring
++ * entries and pending credits have been acquired. Every failure unwinds the
++ * entire transaction; no partial TCP aggregate is submitted.
++ */
++static int
++ath12k_wifi7_dp_tx_tso(struct ath12k_pdev_dp *dp_pdev,
++		       struct ath12k_link_vif *arvif,
++		       struct ath12k_dp_link_vif *dp_link_vif,
++		       struct sk_buff *skb, struct hal_tx_info *ti,
++		       const struct ath12k_wifi7_tso_layout *l,
++		       u8 pool_id, u8 ring_selector)
++{
++	struct ath12k_dp *dp = dp_pdev->dp;
++	struct ath12k_base *ab = dp->ab;
++	struct ath12k_tx_tso *tso;
++	struct ath12k_tx_ext **exts;
++	struct ath12k_tx_desc_info **descs;
++	struct ath12k_wifi7_tso_cursor cursor = { .off = l->hdr_len };
++	struct hal_srng *ring;
++	dma_addr_t header_dma = 0;
++	unsigned int i, made = 0, offset = 0, left = skb->len - l->hdr_len;
++	u8 ring_map = 0;
++	u32 hp, reap_hp;
++	int ret = -ENOMEM;
++
++	tso = kzalloc(sizeof(*tso), GFP_ATOMIC);
++	exts = kcalloc(l->count, sizeof(*exts), GFP_ATOMIC);
++	descs = kcalloc(l->count, sizeof(*descs), GFP_ATOMIC);
++	if (!tso || !exts || !descs)
++		goto fail;
++	ret = ath12k_wifi7_tso_map(dp, skb, tso, l, &header_dma);
++	if (ret)
++		goto fail;
++
++	for (i = 0; i < l->count; i++) {
++		struct hal_tx_msdu_ext_desc *msg;
++		struct ath12k_tx_ext *ext;
++		dma_addr_t addr;
++		unsigned int len = min(l->mss, left);
++
++		ret = -ENOMEM;
++		ext = dma_pool_zalloc(dp->tx_ext_pool, GFP_ATOMIC, &addr);
++		if (!ext)
++			goto fail;
++		ext->paddr = addr;
++		ext->tso = tso;
++		exts[made++] = ext;
++		msg = (void *)ext->data;
++		if (!ath12k_wifi7_tso_dma_fits(addr, sizeof(*msg))) {
++			ret = -ERANGE;
++			goto fail;
++		}
++		ath12k_wifi7_tso_encode(msg, l, i, offset, len, header_dma);
++		if (WARN_ON_ONCE(!ath12k_wifi7_tso_slice(skb, &cursor, len, msg, tso))) {
++			ret = -EINVAL;
++			goto fail;
++		}
++		offset += len;
++		left -= len;
++	}
++
++	ti->type = HAL_TCL_DESC_TYPE_EXT_DESC;
++	ti->data_len = sizeof(struct hal_tx_msdu_ext_desc);
++retry_ring:
++	ti->ring_id = ring_selector;
++	ring_map |= BIT(ring_selector);
++	ti->rbm_id = dp->hal->tcl_to_wbm_rbm_map[ring_selector].rbm_id;
++	ring = &dp->hal->srng_list[dp->tx_ring[ring_selector].tcl_data_ring.ring_id];
++	spin_lock_bh(&ring->lock);
++	ath12k_hal_srng_access_begin(ab, ring);
++	if (ath12k_hal_srng_src_num_free(ab, ring, false) < l->count) {
++		ath12k_wifi7_tx_publish(dp, ring_selector, ring);
++		dp->device_stats.tx_err.desc_na[ring_selector]++;
++		spin_unlock_bh(&ring->lock);
++		if (dp->hw_params->tcl_ring_retry &&
++		    ring_map != BIT(dp->hw_params->max_tx_ring) - 1) {
++			ring_selector = (ring_selector + 1) % dp->hw_params->max_tx_ring;
++			goto retry_ring;
++		}
++		ret = -ENOMEM;
++		goto fail;
++	}
++	if (unlikely(test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))) {
++		spin_unlock_bh(&ring->lock);
++		ret = -ESHUTDOWN;
++		goto fail;
++	}
++	if (!ath12k_dp_tx_assign_buffers(dp, pool_id, descs, l->count)) {
++		spin_unlock_bh(&ring->lock);
++		ret = -ENOMEM;
++		goto fail;
++	}
++
++	hp = ring->u.src_ring.hp;
++	reap_hp = ring->u.src_ring.reap_hp;
++	for (i = 0; i < l->count; i++) {
++		struct hal_tcl_data_cmd *cmd = ath12k_hal_srng_src_get_next_entry(ab, ring);
++
++		if (WARN_ON_ONCE(!cmd)) {
++			ring->u.src_ring.hp = hp;
++			ring->u.src_ring.reap_hp = reap_hp;
++			for (i = 0; i < l->count; i++)
++				ath12k_dp_tx_release_txbuf(dp, descs[i], pool_id);
++			spin_unlock_bh(&ring->lock);
++			ret = -EIO;
++			goto fail;
++		}
++		ti->paddr = exts[i]->paddr;
++		ti->desc_id = descs[i]->desc_id;
++		ath12k_wifi7_hal_tx_cmd_desc_setup(ab, cmd, ti);
++	}
++
++	refcount_set(&tso->remaining, l->count);
++	spin_lock_bh(&dp->tx_desc_lock[pool_id]);
++	for (i = 0; i < l->count; i++) {
++		descs[i]->skb = skb;
++		descs[i]->ext = exts[i];
++		descs[i]->mac_id = dp_link_vif->pdev_idx;
++	}
++	spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
++	spin_lock_bh(&arvif->link_stats_lock);
++	arvif->link_stats.tx_encap_type[ti->encap_type] += l->count;
++	arvif->link_stats.tx_encrypt_type[ti->encrypt_type] += l->count;
++	arvif->link_stats.tx_desc_type[ti->type] += l->count;
++	arvif->link_stats.tx_enqueued += l->count;
++	spin_unlock_bh(&arvif->link_stats_lock);
++	dp->device_stats.tx_enqueued[ring_selector] += l->count;
++	dp->device_stats.tx_tso_batches[ring_selector]++;
++	dp->device_stats.tx_tso_segments[ring_selector] += l->count;
++	atomic_add(l->count, &dp_pdev->num_tx_pending);
++	dp->tx_ring[ring_selector].hp_pending = true;
++	ath12k_wifi7_tx_publish(dp, ring_selector, ring);
++	spin_unlock_bh(&ring->lock);
++	/* A completion may already have freed the shared owner and skb. */
++	kfree(descs);
++	kfree(exts);
++	return 0;
++
++fail:
++	while (made--) {
++		struct ath12k_tx_ext *ext = exts[made];
++
++		dma_pool_free(dp->tx_ext_pool, ext, ext->paddr);
++	}
++	if (tso)
++		ath12k_dp_tx_tso_unmap(dp, skb, tso);
++	kfree(descs);
++	kfree(exts);
++	return ret;
++}
++
+ int ath12k_wifi7_dp_tx(struct ath12k_pdev_dp *dp_pdev, struct ath12k_link_vif *arvif,
+ 		       struct ath12k_link_sta *arsta, struct sk_buff *skb,
+ 		       bool gsn_valid, int mcbc_gsn, bool is_mcast,
+@@ -161,7 +584,8 @@
+ 	struct ath12k_hal *hal = dp->hal;
+ 	struct ath12k_base *ab = dp->ab;
+ 	struct hal_tx_info ti = {};
+-	struct ath12k_tx_desc_info *tx_desc;
++	struct ath12k_tx_desc_info *tx_desc = NULL;
++	struct ath12k_wifi7_tso_layout tso_layout;
+ 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+ 	struct ath12k_skb_cb *skb_cb = ATH12K_SKB_CB(skb);
+ 	struct hal_tcl_data_cmd *hal_tcl_desc;
+@@ -184,14 +608,19 @@
+ 	bool is_diff_encap = false;
+ 	bool is_null_frame = false;
+ 	bool sg = false;
++	bool tso = skb_is_gso(skb);
+ 
+ 	if (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
+ 		return -ESHUTDOWN;
+ 
+-	if (skb_is_gso(skb))
+-		return -EOPNOTSUPP;
+-
+-	if (skb_is_nonlinear(skb)) {
++	if (tso) {
++		if (!ath12k_tx_tso || !dp->hw_params->supports_tx_tso || iova_mask ||
++		    test_bit(ATH12K_FLAG_RAW_MODE, &ab->dev_flags) ||
++		    !(skb_cb->flags & ATH12K_SKB_HW_80211_ENCAP) ||
++		    dp_vif->tx_encap_type != HAL_TCL_ENCAP_TYPE_ETHERNET ||
++		    is_mcast || gsn_valid || !ath12k_wifi7_tso_layout(skb, &tso_layout))
++			return -EOPNOTSUPP;
++	} else if (skb_is_nonlinear(skb)) {
+ 		sg = ath12k_wifi7_tx_sg_eligible(dp, dp_vif, skb);
+ 		if (!sg && skb_linearize(skb))
+ 			return -ENOMEM;
+@@ -217,9 +646,11 @@
+ 	ring_selector = dp->hw_params->hw_ops->get_ring_selector(skb) %
+ 			dp->hw_params->max_tx_ring;
+ 
+-	tx_desc = ath12k_dp_tx_assign_buffer(dp, pool_id);
+-	if (!tx_desc)
+-		return -ENOMEM;
++	if (!tso) {
++		tx_desc = ath12k_dp_tx_assign_buffer(dp, pool_id);
++		if (!tx_desc)
++			return -ENOMEM;
++	}
+ 
+ 	dp_link_vif = ath12k_dp_vif_to_dp_link_vif(&ahvif->dp_vif, arvif->link_id);
+ 
+@@ -336,6 +767,14 @@
+ 		goto fail_remove_tx_buf;
+ 	}
+ 
++	if (tso) {
++		ret = ath12k_wifi7_dp_tx_tso(dp_pdev, arvif, dp_link_vif, skb, &ti,
++					     &tso_layout, pool_id, ring_selector);
++		if (ret)
++			goto fail_remove_tx_buf;
++		return 0;
++	}
++
+ 	if (iova_mask &&
+ 	    (unsigned long)skb->data & iova_mask) {
+ 		ret = ath12k_dp_tx_align_payload(dp, skb);
+@@ -524,7 +963,8 @@
+ 	ath12k_dp_tx_unmap(dp, skb, ext);
+ 
+ fail_remove_tx_buf:
+-	ath12k_dp_tx_release_txbuf(dp, tx_desc, pool_id);
++	if (tx_desc)
++		ath12k_dp_tx_release_txbuf(dp, tx_desc, pool_id);
+ 
+ 	spin_lock_bh(&arvif->link_stats_lock);
+ 	arvif->link_stats.tx_dropped++;
+@@ -764,7 +1204,8 @@
+ 	/* skip tx rate update from ieee80211_status*/
+ 	info->status.rates[0].idx = -1;
+ 
+-	ath12k_wifi7_dp_tx_count_attempts(dp->tx_attempt_stats, ts);
++	if (!skb_is_gso(msdu))
++		ath12k_wifi7_dp_tx_count_attempts(dp->tx_attempt_stats, ts);
+ 
+ 	switch (ts->status) {
+ 	case HAL_WBM_TQM_REL_REASON_FRAME_ACKED:
+@@ -924,9 +1365,9 @@
+ 	return status != HAL_WBM_REL_HTT_TX_COMP_STATUS_MEC_NOTIFY;
+ }
+ 
+-static void ath12k_wifi7_tx_retire(struct ath12k_pdev_dp *dp_pdev,
++static bool ath12k_wifi7_tx_retire(struct ath12k_pdev_dp *dp_pdev,
+ 				   struct ath12k_tx_desc_params *params,
+-				   int ring)
++				   int ring, bool ok, bool *batch_ok)
+ {
+ 	struct ath12k_dp *dp = dp_pdev->dp;
+ 	struct sk_buff *skb = params->skb;
+@@ -934,15 +1375,19 @@
+ 	struct ieee80211_vif *vif = skb_cb->vif;
+ 	struct ath12k_link_vif *arvif;
+ 	struct ath12k_vif *ahvif;
+-
+-	if (skb_is_nonlinear(skb))
+-		dp->device_stats.tx_completion[ring].sg_completed++;
+-
+-	ath12k_dp_tx_unmap(dp, skb, params->ext);
++	bool tso = params->ext && params->ext->tso;
++
++	if (tso) {
++		dp->device_stats.tx_completion[ring].tso_completed++;
++	} else {
++		if (skb_is_nonlinear(skb))
++			dp->device_stats.tx_completion[ring].sg_completed++;
++		ath12k_dp_tx_unmap(dp, skb, params->ext);
++	}
+ 	dp->device_stats.tx_completion[ring].completed++;
+ 
+ 	if (!vif)
+-		return;
++		goto done;
+ 
+ 	ahvif = ath12k_vif_to_ahvif(vif);
+ 	arvif = rcu_dereference(ahvif->link[skb_cb->link_id]);
+@@ -951,6 +1396,11 @@
+ 		arvif->link_stats.tx_completed++;
+ 		spin_unlock_bh(&arvif->link_stats_lock);
+ 	}
++done:
++	if (tso)
++		return ath12k_dp_tx_tso_retire(dp, skb, params->ext, ok, batch_ok);
++	*batch_ok = ok;
++	return true;
+ }
+ 
+ static void
+@@ -968,6 +1418,7 @@
+ 	u8 release_status;
+ 	u32 desc_id;
+ 	u64 desc_va;
++	bool tso, ok, batch_ok;
+ 
+ 	ath12k_wifi7_dp_tx_status_parse(tx_status, &ts);
+ 	/* FW and TQM use the same four-bit field in the WBM entry. */
+@@ -1003,11 +1454,19 @@
+ 		return;
+ 	}
+ 
+-	ath12k_wifi7_tx_retire(dp_pdev, &desc_params,
+-			       tx_ring->tcl_data_ring_id);
++	tso = desc_params.ext && desc_params.ext->tso;
++	ok = ts.buf_rel_source == HAL_WBM_REL_SRC_MODULE_FW ?
++		release_status == HAL_WBM_REL_HTT_TX_COMP_STATUS_OK :
++		ts.status == HAL_WBM_TQM_REL_REASON_FRAME_ACKED;
++	if (tso)
++		ath12k_wifi7_dp_tx_count_attempts(dp->tx_attempt_stats, &ts);
++	if (!ath12k_wifi7_tx_retire(dp_pdev, &desc_params,
++				    tx_ring->tcl_data_ring_id, ok, &batch_ok))
++		goto complete_pending;
+ 	ath12k_tx_aql_complete(ath12k_pdev_dp_to_hw(dp_pdev), desc_params.skb, true);
+ 
+-	if (!rcu_dereference(ab->pdevs_active[dp_pdev->mac_id]) ||
++	if ((tso && !batch_ok) ||
++	    !rcu_dereference(ab->pdevs_active[dp_pdev->mac_id]) ||
+ 	    !ATH12K_SKB_CB(desc_params.skb)->vif) {
+ 		ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev),
+ 				     desc_params.skb);
+@@ -1021,6 +1480,7 @@
+ 		ath12k_wifi7_dp_tx_complete_msdu(dp_pdev, &desc_params, &ts);
+ 	}
+ 
++complete_pending:
+ 	/* The flush barrier includes DMA unmap and mac80211 status. */
+ 	if (atomic_dec_and_test(&dp_pdev->num_tx_pending))
+ 		wake_up(&dp_pdev->tx_empty_waitq);
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.h
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.h
+@@ -19,6 +19,9 @@
+ 	u8 queued;
+ };
+ 
++netdev_features_t ath12k_wifi7_encap_features_check(struct ieee80211_hw *hw,
++						    struct sk_buff *skb,
++						    netdev_features_t features);
+ void ath12k_wifi7_tx_batch_flush(struct ath12k_wifi7_tx_batch *batch);
+ int ath12k_wifi7_dp_tx(struct ath12k_pdev_dp *dp_pdev, struct ath12k_link_vif *arvif,
+ 		       struct ath12k_link_sta *arsta, struct sk_buff *skb,
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hal_desc.h
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hal_desc.h
+@@ -1280,6 +1280,16 @@
+ 
+ #define HAL_TCL_DESC_LEN sizeof(struct hal_tcl_data_cmd)
+ 
++/* Control dwords precede the six buffer records. QCA5332/QCN6432
++ * tx_msdu_extension.h, 18 dwords, little endian.
++ */
++#define HAL_TX_MSDU_EXT_TSO_INFO0_ENABLE	BIT(0)
++#define HAL_TX_MSDU_EXT_TSO_INFO0_FLAGS	GENMASK(15, 7)
++#define HAL_TX_MSDU_EXT_TSO_INFO0_MASK	GENMASK(24, 16)
++#define HAL_TX_MSDU_EXT_TSO_INFO1_L2_LEN	GENMASK(15, 0)
++#define HAL_TX_MSDU_EXT_TSO_INFO1_IP_LEN	GENMASK(31, 16)
++#define HAL_TX_MSDU_EXT_TSO_INFO3_IP_ID	GENMASK(15, 0)
++
+ #define HAL_TX_MSDU_EXT_INFO0_BUF_PTR_LO	GENMASK(31, 0)
+ 
+ #define HAL_TX_MSDU_EXT_INFO1_BUF_PTR_HI	GENMASK(7, 0)
+@@ -1294,7 +1304,11 @@
+ };
+ 
+ struct hal_tx_msdu_ext_desc {
+-	__le32 rsvd0[6];
++	__le32 tso_info0;
++	__le32 tso_info1;
++	__le32 tcp_seq;
++	__le32 tso_info3;
++	__le32 rsvd0[2];
+ 	struct hal_tx_msdu_ext_buffer buf[1 + ATH12K_TX_EXT_MAX_FRAGS];
+ };
+ 
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hw.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hw.c
+@@ -715,6 +715,7 @@
+ 		.acpi_guid = NULL,
+ 		.supports_dynamic_smps_6ghz = false,
+ 		.supports_tx_sg = true,
++		.supports_tx_tso = true,
+ 		.iova_mask = 0,
+ 		.supports_aspm = false,
+ 
+@@ -797,6 +798,7 @@
+ 		.acpi_guid = NULL,
+ 		.supports_dynamic_smps_6ghz = false,
+ 		.supports_tx_sg = true,
++		.supports_tx_tso = true,
+ 		.iova_mask = 0,
+ 		.supports_aspm = true,
+ 
+@@ -1276,6 +1278,7 @@
+ 	.tx				= ath12k_wifi7_mac_op_tx,
+ 	.wake_tx_queue			= ieee80211_handle_wake_tx_queue,
+ 	.txq_push			= ath12k_wifi7_tx_push_queue,
++	.encap_features_check		= ath12k_wifi7_encap_features_check,
+ 	.start                          = ath12k_mac_op_start,
+ 	.stop                           = ath12k_mac_op_stop,
+ 	.reconfig_complete              = ath12k_mac_op_reconfig_complete,
