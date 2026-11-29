@@ -1,10 +1,11 @@
 Subject: [PATCH] wifi: ath12k: pool TX extension descriptors
 
 Allocate coherent, 8-byte aligned extension descriptors that cannot cross
-a 4 KiB DMA boundary. Store explicit mapping ownership in the TX descriptor
-and retire it once on completion or unwind. Both SG and HTT metadata
-use the same allocation; the metadata remains at the original offset.
-This removes the per-frame extension skb and streaming DMA mapping.
+a 4 KiB DMA boundary. Keep explicit mapping ownership in the allocated
+block after the hardware descriptor prefix, retaining the original TX
+cookie size. Both SG and HTT metadata use the same allocation; the
+metadata remains at the original offset. This removes the per-frame
+extension skb and streaming DMA mapping.
 
 ---
 --- a/drivers/net/wireless/ath/ath12k/core.h
@@ -32,7 +33,7 @@ This removes the per-frame extension skb and streaming DMA mapping.
  	bool is_first_msdu;
 --- a/drivers/net/wireless/ath/ath12k/dp.h
 +++ b/drivers/net/wireless/ath/ath12k/dp.h
-@@ -340,10 +340,23 @@
+@@ -340,10 +340,24 @@
  	   reserved	: 4;
  };
  
@@ -43,7 +44,8 @@ This removes the per-frame extension skb and streaming DMA mapping.
 +#define ATH12K_TX_EXT_SIZE 104
 +
 +struct ath12k_tx_ext {
-+	void *vaddr;
++	/* Only this prefix is consumed by TCL. The rest is host ownership. */
++	u8 data[ATH12K_TX_EXT_SIZE];
 +	dma_addr_t paddr;
 +	dma_addr_t frags[ATH12K_TX_EXT_MAX_FRAGS];
 +	unsigned int nr_frags;
@@ -53,20 +55,20 @@ This removes the per-frame extension skb and streaming DMA mapping.
  	struct list_head list;
  	struct sk_buff *skb;
 -	struct sk_buff *skb_ext_desc;
-+	struct ath12k_tx_ext ext;
++	struct ath12k_tx_ext *ext;
  	u32 desc_id; /* Cookie */
  	u8 mac_id;
  	u8 pool_id;
-@@ -351,7 +364,7 @@
+@@ -351,7 +365,7 @@
  
  struct ath12k_tx_desc_params {
  	struct sk_buff *skb;
 -	struct sk_buff *skb_ext_desc;
-+	struct ath12k_tx_ext ext;
++	struct ath12k_tx_ext *ext;
  };
  
  struct ath12k_spt_info {
-@@ -583,6 +596,7 @@
+@@ -583,6 +597,7 @@
  	u32 rx_ppt_base;
  	struct ath12k_rx_desc_info **rxbaddr;
  	struct ath12k_tx_desc_info **txbaddr;
@@ -103,7 +105,7 @@ This removes the per-frame extension skb and streaming DMA mapping.
  
 -	for (i = 0; i < nr_frags; i++)
 -		dma_unmap_page(dp->dev, ATH12K_TX_EXT_CB(ext)->frags[i],
-+	for (i = 0; i < ext->nr_frags; i++)
++	for (i = 0; ext && i < ext->nr_frags; i++)
 +		dma_unmap_page(dp->dev, ext->frags[i],
  			       skb_frag_size(&skb_shinfo(skb)->frags[i]),
  			       DMA_TO_DEVICE);
@@ -116,15 +118,14 @@ This removes the per-frame extension skb and streaming DMA mapping.
 -void ath12k_dp_tx_unmap(struct ath12k_dp *dp, struct sk_buff *skb,
 -			struct sk_buff *ext)
 -{
--	if (ext)
++
+ 	if (ext)
 -		dma_unmap_single(dp->dev, ATH12K_TX_EXT_CB(ext)->paddr,
 -				 ext->len, DMA_TO_DEVICE);
 -
 -	ath12k_dp_tx_unmap_payload(dp, skb, ext, skb_shinfo(skb)->nr_frags);
 -	dev_kfree_skb_any(ext);
-+
-+	if (ext->vaddr)
-+		dma_pool_free(dp->tx_ext_pool, ext->vaddr, ext->paddr);
++		dma_pool_free(dp->tx_ext_pool, ext, ext->paddr);
  }
  EXPORT_SYMBOL(ath12k_dp_tx_unmap);
  
@@ -133,7 +134,7 @@ This removes the per-frame extension skb and streaming DMA mapping.
  	spin_lock_bh(&dp->tx_desc_lock[pool_id]);
  	tx_desc->skb = NULL;
 -	tx_desc->skb_ext_desc = NULL;
-+	tx_desc->ext = (struct ath12k_tx_ext){};
++	tx_desc->ext = NULL;
  	list_move_tail(&tx_desc->list, &dp->tx_desc_free_list[pool_id]);
  	spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
  }
@@ -166,7 +167,7 @@ This removes the per-frame extension skb and streaming DMA mapping.
 +	params->ext = desc->ext;
  	desc->skb = NULL;
 -	desc->skb_ext_desc = NULL;
-+	desc->ext = (struct ath12k_tx_ext){};
++	desc->ext = NULL;
  	list_move_tail(&desc->list, &dp->tx_desc_free_list[pool_id]);
  out:
  	spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
@@ -206,7 +207,7 @@ This removes the per-frame extension skb and streaming DMA mapping.
  
  			skb_cb = ATH12K_SKB_CB(skb);
 -			ath12k_dp_tx_unmap(dp, skb, tx_desc_info->skb_ext_desc);
-+			ath12k_dp_tx_unmap(dp, skb, &tx_desc_info->ext);
++			ath12k_dp_tx_unmap(dp, skb, tx_desc_info->ext);
  
  			/* During unregister the hw and ar may already be gone. */
  			if (!test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags)) {
@@ -225,7 +226,7 @@ This removes the per-frame extension skb and streaming DMA mapping.
  	}
  
 +	dp->tx_ext_pool = dma_pool_create("ath12k-tx-ext", dp->dev,
-+					  ATH12K_TX_EXT_SIZE, 8, 4096);
++					  sizeof(struct ath12k_tx_ext), 8, 4096);
 +	if (!dp->tx_ext_pool) {
 +		ret = -ENOMEM;
 +		goto free;
@@ -281,7 +282,7 @@ This removes the per-frame extension skb and streaming DMA mapping.
  	struct hal_tcl_data_cmd *hal_tcl_desc;
  	struct hal_tx_msdu_ext_desc *msg;
 -	struct sk_buff *skb_ext_desc = NULL;
-+	struct ath12k_tx_ext ext = {};
++	struct ath12k_tx_ext *ext = NULL;
  	struct hal_srng *tcl_ring;
  	struct ieee80211_hdr *hdr = (void *)skb->data;
  	struct ath12k_vif *ahvif = arvif->ahvif;
@@ -293,19 +294,20 @@ This removes the per-frame extension skb and streaming DMA mapping.
  	bool sg = false;
  
  	if (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
-@@ -409,55 +396,46 @@
+@@ -409,55 +396,48 @@
  	skb_cb->paddr = ti.paddr;
  
  	if (msdu_ext_desc || sg) {
 -		skb_ext_desc = dev_alloc_skb(sizeof(struct hal_tx_msdu_ext_desc));
 -		if (!skb_ext_desc) {
++		dma_addr_t ext_dma;
++
 +		BUILD_BUG_ON(sizeof(*msg) +
 +			     ALIGN(sizeof(struct hal_tx_msdu_metadata),
 +				   HTT_META_DATA_ALIGNMENT) != ATH12K_TX_EXT_SIZE);
 +
-+		ext.vaddr = dma_pool_zalloc(dp->tx_ext_pool, GFP_ATOMIC,
-+					    &ext.paddr);
-+		if (!ext.vaddr) {
++		ext = dma_pool_zalloc(dp->tx_ext_pool, GFP_ATOMIC, &ext_dma);
++		if (!ext) {
  			ret = -ENOMEM;
  			goto fail_unmap_dma;
  		}
@@ -314,14 +316,15 @@ This removes the per-frame extension skb and streaming DMA mapping.
 -		memset(skb_ext_desc->data, 0, skb_ext_desc->len);
 -
 -		msg = (struct hal_tx_msdu_ext_desc *)skb_ext_desc->data;
-+		msg = ext.vaddr;
++		ext->paddr = ext_dma;
++		msg = (void *)ext->data;
  		/* SG Ethernet inherits encapsulation and crypto from the bank. */
  		ath12k_wifi7_hal_tx_cmd_ext_desc_setup(msg, &ti, !sg);
  
 -		while (sg && mapped_frags < skb_shinfo(skb)->nr_frags) {
 -			skb_frag_t *frag = &skb_shinfo(skb)->frags[mapped_frags];
-+		while (sg && ext.nr_frags < skb_shinfo(skb)->nr_frags) {
-+			skb_frag_t *frag = &skb_shinfo(skb)->frags[ext.nr_frags];
++		while (sg && ext->nr_frags < skb_shinfo(skb)->nr_frags) {
++			skb_frag_t *frag = &skb_shinfo(skb)->frags[ext->nr_frags];
  			unsigned int len = skb_frag_size(frag);
  			dma_addr_t addr;
  
@@ -334,8 +337,8 @@ This removes the per-frame extension skb and streaming DMA mapping.
  
 -			ATH12K_TX_EXT_CB(skb_ext_desc)->frags[mapped_frags++] = addr;
 -			ath12k_wifi7_hal_tx_ext_set_buffer(&msg->buf[mapped_frags],
-+			ext.frags[ext.nr_frags++] = addr;
-+			ath12k_wifi7_hal_tx_ext_set_buffer(&msg->buf[ext.nr_frags],
++			ext->frags[ext->nr_frags++] = addr;
++			ath12k_wifi7_hal_tx_ext_set_buffer(&msg->buf[ext->nr_frags],
  							   addr, len);
  		}
  
@@ -360,14 +363,14 @@ This removes the per-frame extension skb and streaming DMA mapping.
 -		}
 -
 -		ti.data_len = skb_ext_desc->len;
-+		ti.paddr = ext.paddr;
++		ti.paddr = ext->paddr;
  		ti.type = HAL_TCL_DESC_TYPE_EXT_DESC;
 -
 -		ATH12K_TX_EXT_CB(skb_ext_desc)->paddr = ti.paddr;
  	}
  
  	/* Keep the prepared packet and its DMA mappings across ring retries. */
-@@ -496,7 +474,7 @@
+@@ -496,7 +476,7 @@
  			goto tcl_ring_sel;
  		}
  
@@ -376,16 +379,16 @@ This removes the per-frame extension skb and streaming DMA mapping.
  	}
  
  	spin_lock_bh(&arvif->link_stats_lock);
-@@ -513,7 +491,7 @@
+@@ -513,7 +493,7 @@
  	dp->device_stats.tx_enqueued[ti.ring_id]++;
  	if (sg) {
  		dp->device_stats.tx_sg_enqueued[ti.ring_id]++;
 -		dp->device_stats.tx_sg_fragments[ti.ring_id] += mapped_frags;
-+		dp->device_stats.tx_sg_fragments[ti.ring_id] += ext.nr_frags;
++		dp->device_stats.tx_sg_fragments[ti.ring_id] += ext->nr_frags;
  	}
  
  	ath12k_wifi7_hal_tx_cmd_desc_setup(ab, hal_tcl_desc, &ti);
-@@ -523,7 +501,7 @@
+@@ -523,7 +503,7 @@
  	 */
  	spin_lock_bh(&dp->tx_desc_lock[pool_id]);
  	tx_desc->skb = skb;
@@ -394,7 +397,7 @@ This removes the per-frame extension skb and streaming DMA mapping.
  	tx_desc->mac_id = dp_link_vif->pdev_idx;
  	spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
  
-@@ -540,15 +518,8 @@
+@@ -540,15 +520,8 @@
  
  	return 0;
  
@@ -407,16 +410,16 @@ This removes the per-frame extension skb and streaming DMA mapping.
  fail_unmap_dma:
 -	ath12k_dp_tx_unmap_payload(dp, skb, skb_ext_desc, mapped_frags);
 -	kfree_skb(skb_ext_desc);
-+	ath12k_dp_tx_unmap(dp, skb, &ext);
++	ath12k_dp_tx_unmap(dp, skb, ext);
  
  fail_remove_tx_buf:
  	ath12k_dp_tx_release_txbuf(dp, tx_desc, pool_id);
-@@ -965,7 +936,7 @@
+@@ -965,7 +938,7 @@
  	if (skb_is_nonlinear(skb))
  		dp->device_stats.tx_completion[ring].sg_completed++;
  
 -	ath12k_dp_tx_unmap(dp, skb, params->skb_ext_desc);
-+	ath12k_dp_tx_unmap(dp, skb, &params->ext);
++	ath12k_dp_tx_unmap(dp, skb, params->ext);
  	dp->device_stats.tx_completion[ring].completed++;
  
  	if (!vif)

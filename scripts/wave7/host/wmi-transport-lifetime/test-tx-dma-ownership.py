@@ -29,14 +29,14 @@ def main():
     align = one(common, r'^static void ath12k_dp_tx_move_payload\(.*?^\}') + '\n' + one(common, r'^int ath12k_dp_tx_align_payload\(.*?^\}')
     assert function.count('ath12k_dp_tx_assign_buffer(') == 1
     assert function.count('dma_map_single(') == 1
-    assert function.index('skb_cb->paddr = ti.paddr;') < function.index('ext.vaddr = dma_pool_zalloc(')
-    assert function.index('ti.paddr = ext.paddr;') < function.index('tcl_ring_sel:')
+    assert function.index('skb_cb->paddr = ti.paddr;') < function.index('ext = dma_pool_zalloc(')
+    assert function.index('ti.paddr = ext->paddr;') < function.index('tcl_ring_sel:')
     assert function.index('tcl_ring_sel:') < function.index('tx_desc->skb = skb;')
     assert function.index('tx_desc->skb = skb;') < function.index('atomic_inc(&dp_pdev->num_tx_pending);')
     assert 'tx_desc->skb = NULL;' in common
-    assert 'ath12k_dp_tx_unmap(dp, skb, &tx_desc_info->ext);' in (root / 'dp.c').read_text()
+    assert 'ath12k_dp_tx_unmap(dp, skb, tx_desc_info->ext);' in (root / 'dp.c').read_text()
     retire = one(tx, r'^static void ath12k_wifi7_tx_retire\(.*?^\}')
-    assert 'ath12k_dp_tx_unmap(dp, skb, &params->ext);' in retire
+    assert 'ath12k_dp_tx_unmap(dp, skb, params->ext);' in retire
     unmap = one(common, r'^void ath12k_dp_tx_unmap\(.*?^\}')
     assert 'if (skb_cb->paddr_ext_desc)' not in tx + common
     # Compile actual control-flow fragments, with explicit fake device ownership.
@@ -52,7 +52,7 @@ typedef uint32_t u32;
 #define BIT(n) (1u << (n))
 #define DMA_TO_DEVICE 1
 struct ath12k_skb_cb { uintptr_t paddr; };
-struct ath12k_tx_ext { void *vaddr; uintptr_t paddr, frags[5]; unsigned nr_frags; };
+struct ath12k_tx_ext { unsigned char data[104]; uintptr_t paddr, frags[5]; unsigned nr_frags; };
 struct skb_shared_info { unsigned nr_frags, frags[5]; };
 struct sk_buff {
     struct ath12k_skb_cb cb;
@@ -117,7 +117,7 @@ static void dma_unmap_single(void *dev, uintptr_t addr, unsigned len, int dir)
 static void dma_unmap_page(void *dev, uintptr_t addr, unsigned len, int dir)
 { (void)dev; (void)addr; (void)len; (void)dir; assert(0); }
 static void dma_pool_free(void *pool, void *vaddr, uintptr_t addr)
-{ assert(pool && extension && vaddr == extension->vaddr && addr == extension->paddr); ++ext_frees; }
+{ assert(pool && extension && vaddr == extension && addr == extension->paddr); ++ext_frees; }
 static void ath12k_dp_tx_release_txbuf(struct ath12k_dp *dp, struct ath12k_tx_desc_info *desc, u8 pool)
 { assert(dp && desc && pool == 0); ++released; }
 static unsigned skb_headroom(struct sk_buff *s) { return s->data - s->base; }
@@ -152,14 +152,14 @@ static int submit(struct ath12k_dp *dp, struct ath12k_hal *hal, unsigned selecto
     static struct sk_buff data;
     data = (struct sk_buff){.len=1514, .addr=data_addr, .cb={data_addr}};
     struct sk_buff *skb = &data;
-    struct ath12k_tx_ext ext = {.vaddr=have_ext ? &ext : NULL, .paddr=ext_addr};
+    struct ath12k_tx_ext owner = {.paddr=ext_addr}, *ext = have_ext ? &owner : NULL;
     struct hal_tx_info ti = {0};
     struct dp_tx_ring *tx_ring;
     struct hal_srng *tcl_ring;
     struct hal_tcl_data_cmd *hal_tcl_desc;
     u8 pool_id = 0, hal_ring_id, ring_selector = selector % dp->hw_params->max_tx_ring, ring_map = 0;
     int ret = -ENOMEM;
-    payload = skb; extension = &ext;
+    payload = skb; extension = ext;
     switch (fail) {
     case 1: goto fail_remove_tx_buf; /* payload map failure */
     case 2: goto fail_unmap_dma; /* extension allocation failure */
