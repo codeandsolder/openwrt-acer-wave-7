@@ -47,10 +47,8 @@ def main():
     assert 'ieee80211_tx_aql_put(skb_cb->aql_owner);' in cleanup
     assert 'ath12k_tx_aql_complete(ath12k_ar_to_hw(ar), skb, false);' in cleanup
     util = (mac / 'util.c').read_text()
-    assert 'acs = atomic_xchg(&local->txq_wake_acs, 0);' in util
-    assert 'ieee80211_defer_txq_wake(local, BIT(IEEE80211_NUM_ACS) - 1);' in sta
-    defer = one((mac / 'ieee80211_i.h').read_text(), r'^static inline void\s+ieee80211_defer_txq_wake\(.*?^\}')
-    assert 'tasklet_kill(&local->txq_wake_tasklet);' in (mac / 'main.c').read_text()
+    assert 'for (ac = 0; ac < IEEE80211_NUM_ACS; ac++)\n\t\tieee80211_handle_wake_tx_queue_ac(local, ac, true);' in util
+    assert 'tasklet_kill(&local->aql_txq_tasklet);' in (mac / 'main.c').read_text()
     code = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -64,7 +62,6 @@ typedef uint16_t u16;
 typedef struct { int value; } atomic_t;
 typedef struct { unsigned value; } refcount_t;
 #define IEEE80211_NUM_ACS 4
-#define BIT(n) (1u<<(n))
 #define NL80211_EXT_FEATURE_AQL 1
 #define DEFERRED_AIRTIME_REPORT 1
 #define READ_ONCE(x) (x)
@@ -93,15 +90,10 @@ struct tasklet_struct { bool scheduled; };
 struct ieee80211_local {
     struct ieee80211_hw hw;
     struct ieee80211_ops *ops;
-    bool txq_wake_disabled;
-    struct tasklet_struct txq_wake_tasklet;
-    atomic_t txq_wake_acs;
+    bool aql_wake_disabled;
+    struct tasklet_struct aql_txq_tasklet;
     atomic_t aql_bc_pending_airtime,aql_total_pending_airtime,aql_ac_pending_airtime[4];
 };
-static unsigned rcu_depth;
-static void rcu_read_lock(void){rcu_depth++;}
-static void rcu_read_unlock(void){assert(rcu_depth);rcu_depth--;}
-static void atomic_or(unsigned v,atomic_t *a){a->value|=v;}
 static void tasklet_schedule(struct tasklet_struct *t){if(!t->scheduled){t->scheduled=true;++schedules;}}
 static struct ieee80211_local *hw_to_local(struct ieee80211_hw *h){return h->local;}
 static bool wiphy_ext_feature_isset(bool w,int f){assert(f==1);return w;}
@@ -110,7 +102,7 @@ static u16 ieee80211_info_get_tx_time_est(struct ieee80211_tx_info *i){return i-
 static void ieee80211_info_set_tx_time_est(struct ieee80211_tx_info *i,u16 n){i->estimate=n;}
 static u8 skb_get_queue_mapping(struct sk_buff *s){return s->ac;}
 static void ieee80211_free_txskb(struct ieee80211_hw *h,struct sk_buff *s){assert(h && !s->info.estimate);++statuses;}
-''' + defer + '\n' + owner + r'''
+''' + owner + r'''
 struct sta_info { struct ieee80211_sta sta; struct ieee80211_aql_owner *aql; };
 ''' + helpers + '\n' + retire + '\n' + free + r'''
 static struct ieee80211_aql_owner *new_owner(void)
@@ -159,7 +151,6 @@ int main(void)
             assert(l.aql_bc_pending_airtime.value==(multicast?(int)(idx*est):0));
         }
         assert(schedules-before==!!(est&&wake));
-        assert(l.txq_wake_acs.value==(est&&wake?15:0)&&!rcu_depth);
         if(!remove){
             assert(o->refs.value==1 && !o->pending[ac].value);
             assert(o->completed[ac].value==(!multicast&&deferred?(int)amount:0));
@@ -172,7 +163,7 @@ int main(void)
     for(unsigned custom=0;custom<2;++custom)
     for(unsigned disabled=0;disabled<2;++disabled){
         struct ieee80211_ops ops={.wake_tx_queue=custom?custom_wake:ieee80211_handle_wake_tx_queue};
-        struct ieee80211_local l={.ops=&ops,.txq_wake_disabled=disabled};
+        struct ieee80211_local l={.ops=&ops,.aql_wake_disabled=disabled};
         l.hw=(struct ieee80211_hw){.local=&l,.wiphy=true};
         struct sta_info a={.aql=new_owner()};
         struct sk_buff s={.info={40,false},.ac=1};
@@ -181,7 +172,6 @@ int main(void)
         unsigned before=schedules;
         ath12k_free_txskb(&l.hw,&s);
         assert(schedules-before==(!custom&&!disabled));
-        assert(l.txq_wake_acs.value==(!custom&&!disabled?15:0)&&!rcu_depth);
         ieee80211_tx_aql_put(a.aql);
         ++cases;
     }
