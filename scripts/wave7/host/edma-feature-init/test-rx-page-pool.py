@@ -21,7 +21,8 @@ def main():
     header = (args.ppe_source / "edma_rx.h").read_text()
     functions = "\n".join(extract(rx, name) for name in (
         "edma_rx_pool_skb", "edma_rx_release_dma", "edma_rx_segment_valid",
-        "edma_rx_drop_chain", "edma_rx_alloc_buffer_list"))
+        "edma_rx_drop_chain", "edma_rx_alloc_buffer_list",
+        "edma_rx_refill_retry", "edma_rx_napi_poll"))
     functions += "\n" + extract(cfg, "edma_cfg_rx_pool_create")
     definitions = "\n".join(re.search(r"^#define " + name + r"\s+[^\n]+", header, re.M)[0]
                             for name in ("EDMA_RX_SKB_HEADROOM", "EDMA_RX_POOL_HEADROOM",
@@ -38,6 +39,8 @@ def main():
     assert delete.index("napi_disable(") < delete.index("page_pool_disable_direct_recycling(") < delete.index("netif_napi_del(")
     add = extract(cfg, "edma_cfg_rx_napi_add")
     assert add.index("netif_napi_add_weight(") < add.index("page_pool_enable_direct_recycling(")
+    assert delete.index("timer_shutdown_sync(") < delete.index("netif_napi_del(")
+    assert add.index("timer_setup(") < add.index("page_pool_enable_direct_recycling(")
     reap = extract(rx, "edma_rx_reap")
     assert reap.index("next_skb = ", reap.index("/* Get the next Rx descriptor. */")) < reap.index("edma_rx_segment_valid(")
     assert "edma_rx_release_dma(rxdesc_ring->rxfill, skb, dma_addr, len)" in reap

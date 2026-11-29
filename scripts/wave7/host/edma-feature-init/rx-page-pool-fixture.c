@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include <assert.h>
 #include <errno.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,14 +27,20 @@ typedef uint64_t dma_addr_t;
 #define min(a,b) ((a)<(b)?(a):(b))
 #define IS_ERR(p) ((uintptr_t)(p) > UINTPTR_MAX - 4095)
 #define PTR_ERR(p) ((intptr_t)(p))
+#define READ_ONCE(v) (v)
+#define WRITE_ONCE(v,x) ((v)=(x))
+#define timer_container_of(var,timer,field) ((typeof(var))((char *)(timer)-offsetof(typeof(*var),field)))
 #define EDMA_BASE_OFFSET 0x1000
+#define EDMA_REG_RXDESC_INT_STAT(id) (0x100+(id)*4)
+#define EDMA_REG_RXDESC_INT_MASK(id) (0x200+(id)*4)
+#define EDMA_RXDESC_RING_INT_STATUS_MASK 1U
 #define EDMA_REG_RXFILL_PROD_IDX(id) (0x20+(id)*4)
 /* DEFINITIONS */
 
 struct device { int node; };
 struct regmap { unsigned unused; };
 struct ppe_device { struct device *dev; struct regmap *regmap; };
-struct { struct ppe_device *ppe_dev; } ctx, *edma_ctx=&ctx;
+struct { struct ppe_device *ppe_dev; struct { u32 intr_mask_rx; } intr_info; } ctx, *edma_ctx=&ctx;
 struct page { dma_addr_t dma; bool allocated; };
 struct page_pool { int unused; };
 struct sk_buff {
@@ -48,15 +55,21 @@ struct page_pool_params {
 };
 struct edma_rxfill_desc { dma_addr_t addr; struct sk_buff *skb; u32 len; };
 struct edma_rxfill_stats { unsigned alloc_failed, page_alloc_failed, syncp; };
+struct timer_list { unsigned long expires; };
+struct napi_struct { bool unused; };
 struct edma_rxfill_ring {
 	struct page_pool *pool;
 	u32 pool_size, skb_size, buf_len, alloc_size, count, refill_debt, prod_idx, ring_id;
+	struct timer_list refill_timer;
+	struct edma_rxdesc_ring *retry_rxdesc;
 	bool page_mode, shared;
 	int lock;
 	struct edma_rxfill_stats rxfill_stats;
 	struct edma_rxfill_desc *desc;
 };
 struct edma_rxdesc_ring {
+	struct napi_struct napi;
+	u32 ring_id;
 	struct edma_rxfill_ring *rxfill;
 	struct sk_buff *head, *last;
 	u32 data_offset;
@@ -72,6 +85,10 @@ static struct ppe_device ppe={.dev=&dev,.regmap=&regmap};
 static struct page_pool_params created;
 static unsigned allocs, page_puts, builds, napi_builds, frees, syncs, unmaps, writes, prod, synced;
 static unsigned limit, cases, locks;
+static unsigned irq_schedules, polls, completed, timers;
+static unsigned long jiffies;
+static bool complete_result;
+static struct edma_rxdesc_ring *scheduled;
 static bool fail_build, fail_pool, softirq;
 static dma_addr_t base;
 static void reset(void)
@@ -80,6 +97,8 @@ static void reset(void)
 	memset(skbs,0,sizeof(skbs));
 	allocs=page_puts=builds=napi_builds=frees=syncs=unmaps=writes=prod=synced=locks=0;
 	limit=EDMA_RX_RING_SIZE;
+	irq_schedules=polls=completed=timers=0;
+	complete_result=true;scheduled=NULL;jiffies=100;
 	fail_build=fail_pool=softirq=false;
 	base=0;
 	ctx.ppe_dev=&ppe;
@@ -167,6 +186,35 @@ static u32 get_order(u32 n)
 { u32 order=0;while ((PAGE_SIZE<<order)<n) order++;return order; }
 static struct page_pool *page_pool_create(const struct page_pool_params *p)
 { created=*p;return fail_pool?(void *)(intptr_t)-ENOMEM:&pool; }
+static void edma_rx_handle_irq(int irq, void *owner)
+{
+	assert(!irq && owner);
+	irq_schedules++;
+	scheduled=owner;
+}
+static void timer_reduce(struct timer_list *t,unsigned long expires)
+{
+	assert(expires==jiffies+1);
+	timers++;
+	t->expires=expires;
+}
+static void regmap_read(struct regmap *r,u32 reg,u32 *value)
+{
+	assert(r==&regmap && reg>=EDMA_BASE_OFFSET);
+	*value=0;
+}
+static int edma_rx_reap(struct edma_rxdesc_ring *r,int budget)
+{
+	assert(r && budget>0);
+	polls++;
+	return 0;
+}
+static bool napi_complete_done(struct napi_struct *napi,int work)
+{
+	assert(napi && work==0);
+	completed++;
+	return complete_result;
+}
 /* IMPLEMENTATION */
 
 int main(void)
@@ -257,6 +305,35 @@ int main(void)
 			struct edma_rxfill_desc *d=&desc[(start+i)&EDMA_RX_RING_SIZE_MASK];
 			assert(d->skb==&skbs[i] && d->len==1854 && d->addr==EDMA_RX_POOL_HEADROOM);
 		}
+		cases++;
+	}
+	/* A completely drained ring recovers even when reap returns zero.
+	 * Exercise the real NAPI and retry functions with no RX interrupts.
+	 */
+	for(unsigned shared=0;shared<2;shared++)
+	for(unsigned debt=0;debt<=EDMA_RX_RING_SIZE-1;debt+=1)
+	for(unsigned available=0;available<2;available++)
+	for(unsigned done=0;done<2;done++) {
+		reset();
+		ring=(struct edma_rxfill_ring){
+			.count=EDMA_RX_RING_SIZE,.pool=&pool,.buf_len=1854,
+			.pool_size=4096,.skb_size=2368,.desc=desc,
+			.shared=shared,.refill_debt=debt};
+		struct edma_rxdesc_ring rx={.rxfill=&ring};
+		ring.retry_rxdesc=&rx;
+		softirq=true;
+		complete_result=done;
+		limit=available?debt:0;
+		assert(!edma_rx_napi_poll(&rx.napi,0));
+		assert(!polls && !completed && !allocs && !timers && !writes);
+		assert(!edma_rx_napi_poll(&rx.napi,64));
+		assert(polls==1 && completed==1 && allocs==limit);
+		assert(ring.refill_debt==(available?0:debt));
+		assert(timers==(!available && debt));
+		assert(writes==((available && debt)?1U:0U)+done);
+		edma_rx_refill_retry(&ring.refill_timer);
+		assert(irq_schedules==(!available && debt));
+		assert(scheduled==((!available && debt)?&rx:NULL));
 		cases++;
 	}
 	ring.buf_len=1854;
