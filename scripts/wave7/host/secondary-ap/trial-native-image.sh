@@ -84,18 +84,28 @@ verify_artifacts(){
            $(jq -cS '.radio_sha256 | del(.["QCN6432/hw1.0/board.bin"], .["QCN6432/hw1.0/caldata_1.bin"])' "$rollback_manifest") ]] ||
             fail 'unrelated radio firmware changed'
         if [[ $(jq -er '.band_profile // "unprofiled"' "$candidate_manifest") == $(jq -er '.band_profile // "unprofiled"' "$rollback_manifest") ]]; then
-            # Same explicit RF profile: module-only trials must preserve the
-            # complete FIT, radio closure and all non-identity policy files.
-            [[ $(jq -er .fit_sha256 "$candidate_manifest") == $(jq -er .fit_sha256 "$rollback_manifest") &&
-               $(jq -er .kernel "$candidate_manifest") == $(jq -er .kernel "$rollback_manifest") &&
-               $(jq -cS .radio_sha256 "$candidate_manifest") == $(jq -cS .radio_sha256 "$rollback_manifest") &&
-               $(jq -cS '.policy_sha256 | del(.["etc/openwrt_version"], .["etc/wave7-role-profile"])' "$candidate_manifest") == \
-               $(jq -cS '.policy_sha256 | del(.["etc/openwrt_version"], .["etc/wave7-role-profile"])' "$rollback_manifest") ]] ||
-                fail 'same-profile trial changed FIT/radio/policy'
-            [[ $(jq -cS '.module_sha256 | keys' "$candidate_manifest") == "$(jq -cS '.module_sha256 | keys' "$rollback_manifest")" ]] || fail 'module inventory changed'
-            [[ $(jq -cS '.full_module_sha256 // null' "$candidate_manifest") == $(jq -cS '.full_module_sha256 // null' "$rollback_manifest") &&
-               $(jq -cS '.kernel_notes_sha256 // null' "$candidate_manifest") == $(jq -cS '.kernel_notes_sha256 // null' "$rollback_manifest") ]] ||
-                fail 'same-profile diagnostic kernel identity changed'
+            # A profiling kernel is a separate full-closure experiment.
+            # Verify its exact normal parent in either direction, including
+            # the real FIT payload and sealed config/module evidence.
+            if [[ $(jq -er .fit_sha256 "$candidate_manifest") != $(jq -er .fit_sha256 "$rollback_manifest") ]] &&
+               { jq -e 'has("kernel_notes_sha256")' "$candidate_manifest" >/dev/null ||
+                 jq -e 'has("kernel_notes_sha256")' "$rollback_manifest" >/dev/null; }; then
+                uv run --offline --no-project python -B "$(dirname "$(realpath "$0")")/../wmi-transport-lifetime/verify-profile-kernel-transition.py" "$base" "$parent" ||
+                    fail 'diagnostic kernel transition'
+            else
+                # Same explicit RF profile: module-only trials must preserve the
+                # complete FIT, radio closure and all non-identity policy files.
+                [[ $(jq -er .fit_sha256 "$candidate_manifest") == $(jq -er .fit_sha256 "$rollback_manifest") &&
+                   $(jq -er .kernel "$candidate_manifest") == $(jq -er .kernel "$rollback_manifest") &&
+                   $(jq -cS .radio_sha256 "$candidate_manifest") == $(jq -cS .radio_sha256 "$rollback_manifest") &&
+                   $(jq -cS '.policy_sha256 | del(.["etc/openwrt_version"], .["etc/wave7-role-profile"])' "$candidate_manifest") == \
+                   $(jq -cS '.policy_sha256 | del(.["etc/openwrt_version"], .["etc/wave7-role-profile"])' "$rollback_manifest") ]] ||
+                    fail 'same-profile trial changed FIT/radio/policy'
+                [[ $(jq -cS '.module_sha256 | keys' "$candidate_manifest") == "$(jq -cS '.module_sha256 | keys' "$rollback_manifest")" ]] || fail 'module inventory changed'
+                [[ $(jq -cS '.full_module_sha256 // null' "$candidate_manifest") == $(jq -cS '.full_module_sha256 // null' "$rollback_manifest") &&
+                   $(jq -cS '.kernel_notes_sha256 // null' "$candidate_manifest") == $(jq -cS '.kernel_notes_sha256 // null' "$rollback_manifest") ]] ||
+                    fail 'same-profile diagnostic kernel identity changed'
+            fi
         else
             [[ $(jq -cS .module_sha256 "$candidate_manifest") == $(jq -cS .module_sha256 "$rollback_manifest") &&
                $(jq -er .kernel "$candidate_manifest") == $(jq -er .kernel "$rollback_manifest") ]] ||

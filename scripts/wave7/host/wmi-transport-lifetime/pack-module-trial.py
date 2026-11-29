@@ -141,7 +141,7 @@ def main():
         check(meta['version']['revision'] == profile_spec['parent_rev'] and 'acer,wave7' in meta['supported_devices'], 'parent metadata')
         inherited_band = meta.get('wave7_trial_lab_band_profile')
         if inherited_band is not None:
-            check(not (policy_trial or band_trial or kernel_trial), 'profiled parent requires an isolated module trial')
+            check(not (policy_trial or band_trial), 'profiled parent requires an isolated module or diagnostic kernel trial')
             check(set(inherited_band) == {'name', 'before', 'after'} and
                   inherited_band['name'] in bands['PROFILES'] and
                   all(re.fullmatch(r'[a-f0-9]{64}', inherited_band[k]) for k in ('before', 'after')),
