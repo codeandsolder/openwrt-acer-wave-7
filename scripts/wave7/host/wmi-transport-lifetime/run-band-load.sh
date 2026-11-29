@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "BAND_LOAD_FAIL $*" >&2; exit 1; }
-[[ $# == 2 || $# == 3 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic | --pmu-diagnostic | --perf-diagnostic | --perf-irq-diagnostic]'
+[[ $# == 2 || $# == 3 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic[=rx4|tx0] | --pmu-diagnostic | --perf-diagnostic | --perf-irq-diagnostic]'
 run=$(realpath -e "$1")
 base=$(dirname "$(dirname "$run")")
 out=$(realpath -m "$2")
@@ -12,6 +12,7 @@ lab=/home/jan/firmware/wave7/trials
 resume=''
 rate_diagnostic=0
 irq_diagnostic=0
+irq_plan=spread
 single_link=0
 tso_payload=none
 profile_args=()
@@ -30,8 +31,9 @@ if [[ $# == 3 ]]; then
     elif [[ $3 == --tso-payload=on || $3 == --tso-payload=off ]]; then
         single_link=1
         tso_payload=${3#--tso-payload=}
-    elif [[ $3 == --irq-diagnostic ]]; then
+    elif [[ $3 == --irq-diagnostic || $3 == --irq-diagnostic=rx4 || $3 == --irq-diagnostic=tx0 ]]; then
         irq_diagnostic=1
+        if [[ $3 == *=* ]]; then irq_plan=${3#*=}; fi
     else
         resume=$(realpath -e "$3")
         [[ "$resume" == "$base"/harness-verification/* && "$resume" != "$out" ]] || fail 'resume matrix'
@@ -124,7 +126,7 @@ if (( single_link )); then
 fi
 if (( irq_diagnostic )); then
     ids=("single-$band")
-    rate_args=(--ap-irq-spread)
+    rate_args=("--ap-irq-plan=$irq_plan")
 fi
 if (( rate_diagnostic )); then
     ids=("single-$band")

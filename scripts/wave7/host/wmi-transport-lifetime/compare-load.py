@@ -55,35 +55,84 @@ def survey_geometry(lines):
     return result[0]
 
 
-def irq_profile(text, boot):
+def irq_plans():
+    result = {}
+    for line in Path(__file__).with_name('irq-plans.txt').read_text().splitlines():
+        name, *pairs = line.split()
+        plan = dict((int(group), cpu) for group, cpu in (p.split(':') for p in pairs))
+        require(name not in result and len(plan) == len(pairs) and
+                all(0 <= g < 12 and cpu in ('1', '2', '3') for g, cpu in plan.items()),
+                'invalid IRQ plan definition')
+        result[name] = plan
+    return result
+
+
+def irq_profile(text, boot, requested=None, group_irqs=None):
     """Attest the complete reversible IRQ profile, including boot and restore."""
     lines = text.splitlines()
-    require(len(lines) == 14, 'incomplete IRQ profile')
+    require(len(lines) >= 5 and (len(lines) - 2) % 3 == 0, 'incomplete IRQ profile')
+    n = (len(lines) - 2) // 3
     original, applied, restored = {}, {}, {}
-    plan = {3: '1', 4: '2', 5: '3', 8: '2'}
-    for line in lines[:4]:
+    for line in lines[:n]:
         m = re.fullmatch(r'IRQ_PROFILE_ORIGINAL irq=(\d+) group=(\d+) configured=0-3 effective=0', line)
         require(m is not None, 'invalid original IRQ affinity')
         irq, group = map(int, m.groups())
-        require(irq not in original and group in plan, 'unexpected IRQ group')
+        require(irq not in original and group not in original.values(), 'duplicate IRQ group')
+        require(group_irqs is None or group_irqs.get(group) == irq, 'IRQ group identity differs from load snapshot')
         original[irq] = group
-    require(set(original.values()) == set(plan), 'incomplete IRQ group coverage')
-    for line in lines[4:8]:
+    for line in lines[n:2*n]:
         m = re.fullmatch(r'IRQ_PROFILE_APPLIED irq=(\d+) cpu=([1-3])', line)
         require(m is not None, 'invalid applied IRQ affinity')
         irq, cpu = int(m[1]), m[2]
-        require(irq in original and irq not in applied and cpu == plan[original[irq]], 'incorrect applied IRQ affinity')
+        require(irq in original and irq not in applied, 'unexpected applied IRQ')
         applied[irq] = cpu
-    require(lines[8] == f'IRQ_PROFILE_READY boot={boot} seconds=335', 'IRQ profile boot mismatch')
-    for line in lines[9:13]:
+    require(applied.keys() == original.keys(), 'incomplete IRQ application')
+    plans = irq_plans()
+    actual = {original[irq]: cpu for irq, cpu in applied.items()}
+    require((requested in plans and actual == plans[requested]) if requested is not None
+            else actual in plans.values(), 'unrecognized or incorrect IRQ plan')
+    require(lines[2*n] == f'IRQ_PROFILE_READY boot={boot} seconds=335', 'IRQ profile boot mismatch')
+    for line in lines[2*n+1:3*n+1]:
         m = re.fullmatch(r'IRQ_PROFILE_RESTORE irq=(\d+) configured=0-3 effective=0', line)
         require(m is not None, 'invalid restored IRQ affinity')
         irq = int(m[1])
         require(irq in applied and irq not in restored, 'unexpected restored IRQ')
         restored[irq] = '0'
-    require(restored.keys() == applied.keys() and lines[13] == 'IRQ_PROFILE_END rc=0',
+    require(restored.keys() == applied.keys() and lines[-1] == 'IRQ_PROFILE_END rc=0',
             'IRQ restore not attested')
     return applied
+
+
+def irq_activity(delta, affinity):
+    """Report the actual IRQ distribution without equating IRQs to packets."""
+    groups, edma = {}, {}
+    for key, counts in delta.items():
+        name = key.rsplit(' ', 1)[-1]
+        irq = int(key.split(':', 1)[0])
+        entry = dict(irq=irq, per_cpu=list(counts), total=sum(counts))
+        if m := re.fullmatch(r'pci2_wlan_dp_(\d+)', name):
+            group = int(m[1])
+            require(group not in groups and group < 12, 'duplicate or invalid QCN6432 group')
+            groups[group] = entry
+        elif re.fullmatch(r'(?:rxdesc|txcmpl)_\d+', name):
+            require(name not in edma, 'duplicate EDMA IRQ name')
+            edma[name] = entry
+    require(set(groups) == set(range(12)) and
+            {v['irq'] for v in groups.values()} == affinity.keys(), 'QCN6432 IRQ/affinity inventory mismatch')
+    return dict(qcn6432=groups, edma=edma)
+
+
+def directional_balance(phases):
+    """Normalize simultaneous rates to each direction's own one-way rate."""
+    bidir = phases['bidirectional']['directions']
+    rates = {d: bidir[d]['mbps'] for d in ('uplink', 'downlink')}
+    total = sum(rates.values())
+    fractions = {d: rates[d] / phases[d]['directions'][d]['mbps'] for d in rates}
+    return dict(aggregate_mbps=total,
+                downlink_share=rates['downlink']/total if total else None,
+                fraction_of_one_way=fractions,
+                normalized_jain_index=sum(fractions.values())**2/(2*sum(x*x for x in fractions.values()))
+                if any(fractions.values()) else None)
 
 
 def read_run(path, band):
@@ -137,6 +186,7 @@ def read_run(path, band):
         identity['kernel_notes_sha256'] = manifest['kernel_notes_sha256']
     phases = {}
     intervals = {}
+    group_irqs = None
     for mode in load.MODES:
         pre = Path(f'{prefix}.load-{mode}-ap-before.txt').read_text()
         post = Path(f'{prefix}.load-{mode}-ap-after.txt').read_text()
@@ -151,6 +201,10 @@ def read_run(path, band):
         extra = d['extra']
         require('affinity' in extra, 'missing effective IRQ affinity')
         identity[f'affinity_{mode}'] = extra['affinity']
+        activity = irq_activity(d['irq_delta'], extra['affinity'])
+        current_irqs = {group: entry['irq'] for group, entry in activity['qcn6432'].items()}
+        require(group_irqs is None or current_irqs == group_irqs, 'QCN6432 IRQ groups changed between phases')
+        group_irqs = current_irqs
         identity[f'link_stats_{mode}'] = 'link_station' in extra
         identity[f'rx_error_stats_{mode}'] = 'rx_error_attribution' in extra
         identity[f'channel_survey_{mode}'] = 'channel_survey' in extra
@@ -177,7 +231,7 @@ def read_run(path, band):
                             tx_failed=station['tx failed'], tx_packets=station['tx packets'],
                             tx_failed_per_1000=1000 * station['tx failed'] / station['tx packets'] if station['tx packets'] else None,
                             tx_airtime_us=station['tx duration'], cpu=d['cpu'], cpu_cost=d['cpu_cost'],
-                            rates=d['station_rates'])
+                            rates=d['station_rates'], irq_activity=activity)
         if doorbells := doorbell_summary(d['tx_delta']):
             phases[mode]['tx_doorbells'] = doorbells
         if retirement := retirement_summary(d['tx_delta']):
@@ -196,6 +250,7 @@ def read_run(path, band):
             phases[mode]['htt_tx'] = extra['htt_tx']
         if 'channel_survey' in extra:
             phases[mode]['channel_survey'] = extra['channel_survey']
+    phases['bidirectional']['directional_balance'] = directional_balance(phases)
     pmu = Path(f'{prefix}.ap-pmu-profile.txt')
     if pmu.exists():
         require('kernel_notes_sha256' in manifest, 'PMU profile without diagnostic kernel')
@@ -217,11 +272,14 @@ def read_run(path, band):
         require(m, 'missing AQL profile state')
         identity['aql_enabled'] = int(m[1])
     irq = Path(f'{prefix}.ap-irq-profile.txt')
-    applied = irq_profile(irq.read_text(), boot) if irq.exists() else None
+    plan = Path(f'{prefix}.irq-plan.txt')
+    require(not plan.exists() or irq.exists(), 'requested IRQ plan without attestation')
+    applied = irq_profile(irq.read_text(), boot, plan.read_text().strip() if plan.exists() else None, group_irqs) if irq.exists() else None
     if applied is not None:
         for mode in load.MODES:
             affinity = identity[f'affinity_{mode}']
-            require(all(affinity.get(n) == cpu for n, cpu in applied.items()),
+            require(applied.keys() <= affinity.keys() and
+                    affinity == (dict.fromkeys(affinity, '0') | applied),
                     'measured affinity does not match applied IRQ profile')
     return dict(path=str(path), boot=boot, revision=state['rev'], image_sha256=manifest['image_sha256'],
                 identity=identity, phases=phases, irq_profile=applied)
@@ -300,17 +358,26 @@ def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=Fal
     elif compare_irq:
         require(a.get('boot') == b.get('boot') and a.get('image_sha256') == b.get('image_sha256'),
                 'IRQ contrast requires the same AP image and boot')
-        require(mismatches == sorted(['diagnostic_profiles', *(f'affinity_{mode}' for mode in load.MODES)]),
-                f'IRQ contrast has uncontrolled differences: {mismatches}')
-        require(a.get('irq_profile') is None and b.get('irq_profile'), 'missing IRQ experiment attestation')
+        pa, pb = a.get('irq_profile'), b.get('irq_profile')
+        require(pa != pb and (pa or pb), 'missing distinct IRQ experiment attestations')
+        expected = [f'affinity_{mode}' for mode in load.MODES]
+        if bool(pa) != bool(pb):
+            expected.append('diagnostic_profiles')
+        require(mismatches == sorted(expected), f'IRQ contrast has uncontrolled differences: {mismatches}')
         before, after = a['identity'], b['identity']
-        require(sorted(before['diagnostic_profiles'] + ['irq-profile.txt']) == after['diagnostic_profiles'],
+        for identity, profile in ((before, pa), (after, pb)):
+            require(('irq-profile.txt' in identity['diagnostic_profiles']) == bool(profile),
+                    'IRQ diagnostic profile mismatch')
+        require([p for p in before['diagnostic_profiles'] if p != 'irq-profile.txt'] ==
+                [p for p in after['diagnostic_profiles'] if p != 'irq-profile.txt'],
                 'unexpected diagnostic profile changes')
         for mode in load.MODES:
             original, applied = before[f'affinity_{mode}'], after[f'affinity_{mode}']
-            require(original.keys() == applied.keys() and all(v == '0' for v in original.values()),
-                    'unexpected baseline affinity')
-            require(applied == (original | b['irq_profile']), 'uncontrolled IRQ affinity changes')
+            require(original.keys() == applied.keys(), 'IRQ inventory changed')
+            zero = dict.fromkeys(original, '0')
+            require((pa or {}).keys() <= zero.keys() and (pb or {}).keys() <= zero.keys() and
+                    original == (zero | (pa or {})) and applied == (zero | (pb or {})),
+                    'uncontrolled IRQ affinity changes')
     else:
         require(not mismatches or describe_unmatched, f'unmatched experimental conditions: {mismatches}')
     changes = {}

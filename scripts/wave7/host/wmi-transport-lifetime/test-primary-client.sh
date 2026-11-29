@@ -26,7 +26,7 @@ dual_load=0
 dual_reconnect=0
 reconnect_count=1
 reconnect_datapath=0
-ap_irq_spread=0
+ap_irq_plan=none
 ap_aql=none
 ap_pmu=0
 ap_perf=0
@@ -77,7 +77,9 @@ for arg in "$@"; do
         --client-reconnect) dual_hold=1; dual_reconnect=1 ;;
         --client-reconnect-twice) dual_hold=1; dual_reconnect=1; reconnect_count=2 ;;
         --reconnect-datapath) reconnect_datapath=1 ;;
-        --ap-irq-spread) ap_irq_spread=1 ;;
+        --ap-irq-plan=spread|--ap-irq-plan=rx4|--ap-irq-plan=tx0)
+            [[ $ap_irq_plan == none ]] || fail 'one IRQ plan'
+            ap_irq_plan=${arg#--ap-irq-plan=} ;;
         --ap-pmu) ap_pmu=1 ;;
         --ap-perf) ap_perf=1 ;;
         --ap-load-series) ap_load_series=1 ;;
@@ -182,7 +184,7 @@ fi
 boundary_profiles=()
 if (( dhcp_boundaries )); then boundary_profiles+=(dhcp4); fi
 if (( icmp_boundaries )); then boundary_profiles+=(echo4); fi
-if (( ap_irq_spread && !dual_load )); then fail "IRQ profile requires isolated TCP load trial"; fi
+if [[ $ap_irq_plan != none ]] && (( !dual_load )); then fail "IRQ profile requires isolated TCP load trial"; fi
 if (( (ap_pmu || ap_perf) && !dual_load )); then fail "PMU profile requires isolated TCP load trial"; fi
 if (( ap_pmu && ap_perf )); then fail "PMU counters and sampling require separate trials"; fi
 if (( ap_perf && ${#bands[@]} != 1 )); then fail "perf sampling requires one band per trial"; fi
@@ -199,7 +201,7 @@ if (( ap_htt_tx_stats && !dual_load )); then fail "HTT TX stats require isolated
 if (( ap_reo_command_stats && !dual_load )); then fail "REO command stats require isolated TCP load trial"; fi
 if (( ap_tx_attempt_stats && !dual_load )); then fail "TX attempt stats require isolated TCP load trial"; fi
 if [[ $tso_payload != none ]]; then
-    (( dual_load && !ap_irq_spread && ${#bands[@]} == 1 )) || fail 'TSO witness requires single default-IRQ load'
+    [[ $ap_irq_plan == none ]] && (( dual_load && ${#bands[@]} == 1 )) || fail 'TSO witness requires single default-IRQ load'
     [[ $variant == upstream-prefix22-authorize-single-link-trace ]] || fail 'TSO witness requires one active link'
 fi
 if [[ -n $client_pm_profile ]] && (( !dual_load || dual_reconnect || dual_soak )); then
@@ -825,8 +827,12 @@ for band in "${bands[@]}"; do
     if (( dhcp_boundaries )); then
         probe_client_wire_clock > "$prefix.client-wire-clock-before.txt" || fail 'client/wire clock preflight'
     fi
-    if (( ap_irq_spread )); then
-        remote_stream "sh -s -- $boot 335" < "$(dirname "$helper")/ap-irq-profile.sh" \
+    if [[ $ap_irq_plan != none ]]; then
+        irq_pairs=$(awk -v plan="$ap_irq_plan" '$1 == plan {$1=""; print}' "$(dirname "$helper")/irq-plans.txt")
+        [[ $irq_pairs =~ ^([[:space:]]+([0-9]|1[01]):[1-3])+$ ]] ||
+            fail 'invalid sealed IRQ plan'
+        printf '%s\n' "$ap_irq_plan" > "$prefix.irq-plan.txt"
+        remote_stream "sh -s -- $boot 335 $irq_pairs" < "$(dirname "$helper")/ap-irq-profile.sh" \
             > "$prefix.ap-irq-profile.txt" 2>&1 &
         ap_irq_pid=$!
         deadline=$((SECONDS + 15))
@@ -1179,7 +1185,7 @@ for band in "${bands[@]}"; do
     fi
     wyse "tar -C $client_data -cf - $tag" > "$prefix.client.tar" 2>"$prefix.client-archive-error.txt" || :
     remote 'cat /proc/sys/kernel/random/boot_id; dmesg' > "$prefix.ap-after.txt" 2>&1 || :
-    if (( ap_irq_spread )); then
+    if [[ $ap_irq_plan != none ]]; then
         wait "$ap_irq_pid" || cases_failed=1
         ap_irq_pid=''
         rg -qx 'IRQ_PROFILE_END rc=0' "$prefix.ap-irq-profile.txt" || cases_failed=1

@@ -109,3 +109,93 @@ for key, value in [('firmware','B'), ('affinity_uplink', b['identity']['affinity
     else:
         raise AssertionError(f'IRQ contrast accepted {key} mismatch')
 print('COMPARE_IRQ_SELFTEST_PASS')
+
+# Compare two *different* named, independently restored IRQ profiles.
+# A fourth RX ring and TX completion ring 0 are separate variables.
+plans = m.irq_plans()
+assert plans['rx4'] == plans['spread'] | {6:'1'}
+assert plans['tx0'] == plans['spread'] | {0:'1'}
+
+def witness(name):
+    plan = plans[name]
+    return '\n'.join(
+        [f'IRQ_PROFILE_ORIGINAL irq={78+g} group={g} configured=0-3 effective=0' for g in plan]
+        + [f'IRQ_PROFILE_APPLIED irq={78+g} cpu={cpu}' for g,cpu in plan.items()]
+        + [f'IRQ_PROFILE_READY boot={boot} seconds=335']
+        + [f'IRQ_PROFILE_RESTORE irq={78+g} configured=0-3 effective=0' for g in reversed(plan)]
+        + ['IRQ_PROFILE_END rc=0'])
+
+def described(name):
+    profile = m.irq_profile(witness(name), boot, name)
+    result = copy.deepcopy(a)
+    result['irq_profile'] = profile
+    result['identity']['diagnostic_profiles'].insert(0, 'irq-profile.txt')
+    for mode in m.load.MODES:
+        result['identity'][f'affinity_{mode}'].update(profile)
+    return result
+
+for name in plans:
+    profile = m.irq_profile(witness(name), boot, name)
+    assert profile == {78+g:cpu for g,cpu in plans[name].items()}
+    assert m.irq_profile(witness(name), boot) == profile
+    for other in plans:
+        if other != name:
+            try: m.irq_profile(witness(name), boot, other)
+            except ValueError: pass
+            else: raise AssertionError('wrong requested plan accepted')
+    for damaged in (witness(name).replace('rc=0','rc=1'),
+                    witness(name).replace('effective=0','effective=1',1),
+                    witness(name).replace('seconds=335','seconds=334'),
+                    witness(name).replace(f'group={next(iter(plans[name]))}', 'group=12',1)):
+        try: m.irq_profile(damaged, boot, name)
+        except ValueError: pass
+        else: raise AssertionError('damaged profile accepted')
+
+spread = described('spread')
+for name in ('rx4','tx0'):
+    candidate = described(name)
+    assert m.compare(spread,candidate,compare_irq=True)['matched_except_irq']
+    assert m.compare(candidate,spread,compare_irq=True)['matched_except_irq']
+    assert m.compare(a,candidate,compare_irq=True)['matched_except_irq']
+    for mode in m.load.MODES:
+        bad = copy.deepcopy(candidate)
+        bad['identity'][f'affinity_{mode}'][89]='3'
+        try: m.compare(spread,bad,compare_irq=True)
+        except ValueError: pass
+        else: raise AssertionError('unattested fourth group accepted')
+    bad = copy.deepcopy(candidate)
+    bad['boot'] = 'another boot'
+    try: m.compare(spread,bad,compare_irq=True)
+    except ValueError: pass
+    else: raise AssertionError('cross-boot IRQ contrast accepted')
+print('COMPARE_IRQ_REFINEMENT_PASS plans=3')
+
+# Actual load IRQ records must identify all groups, even if they had zero
+# interrupts due to continuous NAPI polling. Names, not counts, attest mapping.
+irq_delta = {f'{78+g}:GICv2m-pMSI-soc@0:wifi {6+g} Edge pci2_wlan_dp_{g}': (g,0,0,0)
+             for g in range(12)}
+irq_delta['49:GIC-0 171 Level rxdesc_12'] = (10,0,0,0)
+affinity = {78+g:'0' for g in range(12)}
+activity = m.irq_activity(irq_delta,affinity)
+assert activity['qcn6432'][0]['total'] == 0
+assert activity['qcn6432'][6]['total'] == 6
+assert activity['edma']['rxdesc_12']['total'] == 10
+group_irqs = {g:78+g for g in range(12)}
+assert m.irq_profile(witness('rx4'),boot,'rx4',group_irqs)
+for bad in ({k:v for k,v in irq_delta.items() if not k.endswith('dp_6')},
+            irq_delta | {'99:GIC-0 100 Edge pci2_wlan_dp_6':(1,2,3,4)}):
+    try: m.irq_activity(bad,affinity)
+    except ValueError: pass
+    else: raise AssertionError('invalid IRQ inventory')
+try: m.irq_profile(witness('rx4'),boot,'rx4',group_irqs | {6:99})
+except ValueError: pass
+else: raise AssertionError('wrong group IRQ accepted')
+balance = m.directional_balance({
+    'uplink':{'directions':{'uplink':{'mbps':2000}}},
+    'downlink':{'directions':{'downlink':{'mbps':1000}}},
+    'bidirectional':{'directions':{'uplink':{'mbps':1000},'downlink':{'mbps':500}}},
+})
+assert balance == {'aggregate_mbps':1500,'downlink_share':1/3,
+                   'fraction_of_one_way':{'uplink':.5,'downlink':.5},
+                   'normalized_jain_index':1.0}
+print('IRQ_ACTIVITY_AND_BALANCE_PASS')

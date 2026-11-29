@@ -2,9 +2,22 @@
 # Bounded, reversible affinity-only experiment on the QCN6432 lab AP.
 # Resolve IRQs by the exact driver group names, not boot-specific numbers.
 set -eu
-[ "$#" -eq 2 ]
+[ "$#" -ge 3 ]
 boot=$1
 seconds=$2
+shift 2
+# The sealed host plan contains group:CPU pairs. Validate the entire
+# plan before the first affinity write, including duplicate groups.
+groups=''
+for pair in "$@"; do
+    case "$pair" in
+        [0-9]:[1-3]|1[01]:[1-3]) ;;
+        *) exit 2 ;;
+    esac
+    group=${pair%:*}
+    case " $groups " in *" $group "*) exit 2 ;; esac
+    groups="$groups $group"
+done
 [ "$seconds" = 335 ]
 [ "$(id -u)" = 0 ]
 [ "$(cat /proc/sys/kernel/random/boot_id)" = "$boot" ]
@@ -13,11 +26,10 @@ seconds=$2
 for p in 0 1 2; do
     [ "$(cat /sys/class/remoteproc/remoteproc$p/state)" = running ]
 done
-# Groups 3/4/5 service three data rings (3 also handles WBM/REO
-# exception/status); group 8 handles monitor traffic. Leave group 6,
-# Ethernet, CE and TX-completion affinity unchanged for this comparison.
+# The host supplies a named plan from irq-plans.txt. All changed groups
+# must start on CPU0, and every changed IRQ is restored to 0-3/CPU0.
 plan=''
-for pair in 3:1 4:2 5:3 8:2; do
+for pair in "$@"; do
     group=${pair%:*}
     cpu=${pair#*:}
     irq=$(awk -v name="pci2_wlan_dp_$group" '$NF == name {sub(/:$/, "", $1); print $1}' /proc/interrupts)
