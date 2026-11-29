@@ -1,0 +1,42 @@
+From: Wave7 development
+Subject: arm64: dts: qcom: ipq5332: describe direct-switch IRQs
+
+The IPQ5332 EAP105 QSDK board describes dedicated EDMA completion,
+RX descriptor and RX fill IRQs for rings 1 and 2. Add those same
+SoC-level interrupt lines with their native EDMA ring names.
+Resource admission is opt-in per board; no interrupt is requested here.
+
+---
+
+--- a/arch/arm64/boot/dts/qcom/ipq5332.dtsi
++++ b/arch/arm64/boot/dts/qcom/ipq5332.dtsi
+@@ -590,7 +590,13 @@
+ 					     <GIC_SPI 140 IRQ_TYPE_LEVEL_HIGH>,
+ 					     <GIC_SPI 141 IRQ_TYPE_LEVEL_HIGH>,
+ 					     <GIC_SPI 142 IRQ_TYPE_LEVEL_HIGH>,
+-					     <GIC_SPI 191 IRQ_TYPE_LEVEL_HIGH>;
++					     <GIC_SPI 191 IRQ_TYPE_LEVEL_HIGH>,
++					     <GIC_SPI 160 IRQ_TYPE_LEVEL_HIGH>,
++					     <GIC_SPI 128 IRQ_TYPE_LEVEL_HIGH>,
++					     <GIC_SPI 152 IRQ_TYPE_LEVEL_HIGH>,
++					     <GIC_SPI 161 IRQ_TYPE_LEVEL_HIGH>,
++					     <GIC_SPI 129 IRQ_TYPE_LEVEL_HIGH>,
++					     <GIC_SPI 153 IRQ_TYPE_LEVEL_HIGH>;
+ 				interrupt-names = "txcmpl_4",
+ 						  "txcmpl_5",
+ 						  "txcmpl_6",
+@@ -607,7 +613,13 @@
+ 						  "rxdesc_13",
+ 						  "rxdesc_14",
+ 						  "rxdesc_15",
+-						  "misc";
++						  "misc",
++						  "txcmpl_1",
++						  "rxdesc_1",
++						  "rxfill_1",
++						  "txcmpl_2",
++						  "rxdesc_2",
++						  "rxfill_2";
+ 			};
+ 		};
+ 

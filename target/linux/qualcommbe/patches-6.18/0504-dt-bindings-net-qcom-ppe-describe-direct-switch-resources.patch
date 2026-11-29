@@ -1,0 +1,60 @@
+From: Wave7 development
+Subject: dt-bindings: net: qcom: PPE: describe direct-switch resources
+
+Describe optional direct-switch node resources as six-cell rows and
+allow the IPQ5332 EDMA subset of interrupt lines. The other compatibles
+retain their existing interrupt count constraints.
+
+---
+
+--- a/Documentation/devicetree/bindings/net/qcom,ipq9574-ppe.yaml
++++ b/Documentation/devicetree/bindings/net/qcom,ipq9574-ppe.yaml
+@@ -162,11 +162,11 @@
+           - const: apb
+ 
+       interrupts:
+-        minItems: 49
++        minItems: 17
+         maxItems: 65
+ 
+       interrupt-names:
+-        minItems: 49
++        minItems: 17
+         maxItems: 65
+         items:
+           oneOf:
+@@ -180,6 +180,34 @@
+           Interrupts "rxdesc_[0-23]" are the Ethernet DMA RX Descriptor ring interrupts.
+           Interrupt "misc" is the Ethernet DMA miscellaneous error interrupt.
+           On IPQ5332, only "txcmpl_[0-23]" and "rxdesc_[0-15]" are supported.
++
++      qcom,ppeds-map:
++        $ref: /schemas/types.yaml#/definitions/uint32-matrix
++        description:
++          Optional direct-switch node resources. Each row reserves one RX fill,
++          TX completion, RX descriptor and TX descriptor ring and a contiguous
++          range of CPU-port unicast queues for the shared PPE/WLAN datapath.
++          Ring and queue resources must not overlap the ordinary EDMA rings or
++          queues, or another node. Each RX fill, TX completion and RX descriptor
++          ring requires its corresponding named interrupt. This property does
++          not enable hardware forwarding.
++        minItems: 1
++        maxItems: 4
++        items:
++          items:
++            - description: RX fill ring ID
++              maximum: 7
++            - description: TX completion ring ID
++              maximum: 31
++            - description: RX descriptor ring ID
++              maximum: 23
++            - description: TX descriptor ring ID
++              maximum: 31
++            - description: First unicast queue ID
++              maximum: 255
++            - description: Number of contiguous unicast queues
++              minimum: 1
++              maximum: 256
+ 
+     required:
+       - clocks

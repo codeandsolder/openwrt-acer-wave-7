@@ -584,6 +584,12 @@
 &qcom_ppe {
 	status = "okay";
 
+	/* Direct-switch resource description; forwarding remains inactive. */
+	ethernet-dma {
+		qcom,ppeds-map = <1 1 1 1 32 8>,
+				 <2 2 2 2 40 8>;
+	};
+
 	ethernet-ports {
 		#address-cells = <1>;
 		#size-cells = <0>;

@@ -1,0 +1,419 @@
+From: Wave7 development
+Subject: net: ethernet: qualcomm: PPE: admit direct-switch resources
+
+Keep a validated direct-switch resource map in the native EDMA owner.
+Reject conflicts with host rings, queues and interrupts, and publish the
+complete map only after admission. Expose read-only ring configuration
+for hardware validation; do not program any direct-switch datapath.
+
+---
+
+--- a/drivers/net/ethernet/qualcomm/ppe/Makefile
++++ b/drivers/net/ethernet/qualcomm/ppe/Makefile
+@@ -7,4 +7,4 @@
+ qcom-ppe-objs := ppe.o ppe_config.o ppe_debugfs.o ppe_port.o ppe_api.o
+ 
+ #EDMA
+-qcom-ppe-objs += edma.o edma_cfg_rx.o edma_cfg_tx.o edma_debugfs.o edma_port.o edma_rx.o edma_tx.o edma_ethtool.o
++qcom-ppe-objs += edma.o edma_ds.o edma_cfg_rx.o edma_cfg_tx.o edma_debugfs.o edma_port.o edma_rx.o edma_tx.o edma_ethtool.o
+--- a/drivers/net/ethernet/qualcomm/ppe/edma.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma.h
+@@ -5,6 +5,7 @@
+ #ifndef __EDMA_MAIN__
+ #define __EDMA_MAIN__
+ 
++#include "edma_ds.h"
+ #include "edma_rx.h"
+ #include "edma_tx.h"
+ #include "ppe_api.h"
+@@ -126,6 +127,8 @@
+  * @rx_page_mode: Page mode enabled or disabled
+  * @rx_buf_size: Rx buffer size for Jumbo MRU
+  * @tx_requeue_stop: Tx requeue stop enabled or disabled
++ * @ds_layout: Validated inactive PPE direct-switch resource map
++ * @ds_error: Direct-switch resource admission error, if any
+  */
+ struct edma_context {
+ 	struct net_device **netdev_arr;
+@@ -142,6 +145,8 @@
+ 	u32 rx_page_mode;
+ 	u32 rx_buf_size;
+ 	bool tx_requeue_stop;
++	struct edma_ds_layout ds_layout;
++	int ds_error;
+ };
+ 
+ /* Global EDMA context. */
+--- a/drivers/net/ethernet/qualcomm/ppe/edma.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma.c
+@@ -948,6 +948,10 @@
+ 		return ret;
+ 	}
+ 
++	edma_ctx->ds_error = edma_ds_resources_init(edma_ctx);
++	if (edma_ctx->ds_error)
++		dev_warn(dev, "PPE direct-switch resource map rejected: %d\n",
++			 edma_ctx->ds_error);
+ 	ret = edma_irq_register();
+ 	if (ret) {
+ 		dev_err(dev, "Error in irq registration\n");
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_ds.h
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __EDMA_DS_H__
++#define __EDMA_DS_H__
++
++#include <linux/types.h>
++
++#define EDMA_DS_MAX_NODES	4
++#define EDMA_DS_MAP_CELLS	6
++
++enum edma_ds_ring {
++	EDMA_DS_RXFILL,
++	EDMA_DS_TXCMPL,
++	EDMA_DS_RXDESC,
++	EDMA_DS_TXDESC,
++	EDMA_DS_RING_COUNT,
++};
++
++/* TXDESC does not have a dedicated interrupt. */
++#define EDMA_DS_IRQ_COUNT	EDMA_DS_TXDESC
++
++struct edma_ds_node {
++	u32 rings[EDMA_DS_RING_COUNT];
++	u32 queue_start;
++	u32 queue_count;
++	u32 irqs[EDMA_DS_IRQ_COUNT];
++};
++
++struct edma_ds_layout {
++	u32 count;
++	struct edma_ds_node nodes[EDMA_DS_MAX_NODES];
++};
++
++struct edma_context;
++struct edma_hw_info;
++struct edma_intr_info;
++struct seq_file;
++
++int edma_ds_validate(const struct edma_ds_layout *layout,
++		     const struct edma_hw_info *hw,
++		     u32 host_end, u32 queue_first, u32 queue_last);
++int edma_ds_validate_irqs(const struct edma_ds_layout *layout,
++			  const struct edma_hw_info *hw,
++			  const struct edma_intr_info *intr);
++int edma_ds_resources_init(struct edma_context *ctx);
++int edma_ds_resources_show(struct seq_file *m, void *unused);
++
++#endif
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
+@@ -0,0 +1,286 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Resource admission for PPE direct switching. No datapath is enabled here. */
++#include <linux/errno.h>
++#include <linux/irq.h>
++#include <linux/of.h>
++#include <linux/of_irq.h>
++#include <linux/regmap.h>
++#include <linux/seq_file.h>
++
++#include "edma.h"
++#include "ppe_regs.h"
++
++/* A direct-switch node must use rings outside the ordinary EDMA allocation
++ * and its own unicast queues outside the host CPU's priority/RSS range.
++ * Check the complete map before publishing it, not one node at a time.
++ */
++int edma_ds_validate(const struct edma_ds_layout *layout,
++		     const struct edma_hw_info *hw,
++		     u32 host_end, u32 queue_first, u32 queue_last)
++{
++	const struct edma_ring_info *rings[] = {
++		[EDMA_DS_RXFILL] = hw->rxfill,
++		[EDMA_DS_TXCMPL] = hw->txcmpl,
++		[EDMA_DS_RXDESC] = hw->rx,
++		[EDMA_DS_TXDESC] = hw->tx,
++	};
++	u32 i, j, r;
++
++	if (!layout->count || layout->count > EDMA_DS_MAX_NODES ||
++	    queue_first > queue_last)
++		return -EINVAL;
++
++	for (i = 0; i < layout->count; i++) {
++		const struct edma_ds_node *node = &layout->nodes[i];
++
++		if (node->queue_start < host_end ||
++		    node->queue_start < queue_first ||
++		    node->queue_start > queue_last ||
++		    !node->queue_count ||
++		    node->queue_count - 1 > queue_last - node->queue_start)
++			return -EINVAL;
++
++		for (r = 0; r < EDMA_DS_RING_COUNT; r++) {
++			const struct edma_ring_info *info = rings[r];
++			u32 id = node->rings[r];
++
++			if (id >= info->max_rings ||
++			    (id >= info->ring_start &&
++			     id - info->ring_start < info->num_rings))
++				return -EINVAL;
++		}
++
++		for (j = 0; j < i; j++) {
++			const struct edma_ds_node *prev = &layout->nodes[j];
++
++			for (r = 0; r < EDMA_DS_RING_COUNT; r++)
++				if (node->rings[r] == prev->rings[r])
++					return -EEXIST;
++
++			/* Both inclusive endpoints were checked above. */
++			if (node->queue_start <= prev->queue_start + prev->queue_count - 1 &&
++			    prev->queue_start <= node->queue_start + node->queue_count - 1)
++				return -EEXIST;
++		}
++	}
++
++	return 0;
++}
++
++int edma_ds_validate_irqs(const struct edma_ds_layout *layout,
++			  const struct edma_hw_info *hw,
++			  const struct edma_intr_info *intr)
++{
++	u32 i, r, j, s;
++
++	if (!layout->count || layout->count > EDMA_DS_MAX_NODES)
++		return -EINVAL;
++
++	for (i = 0; i < layout->count; i++) {
++		for (r = 0; r < EDMA_DS_IRQ_COUNT; r++) {
++			u32 irq = layout->nodes[i].irqs[r];
++
++			if (!irq || irq == intr->intr_misc)
++				return -EINVAL;
++			for (j = 0; j < hw->rx->num_rings; j++)
++				if (irq == intr->intr_rx[j])
++					return -EEXIST;
++			for (j = 0; j < hw->txcmpl->num_rings; j++)
++				if (irq == intr->intr_txcmpl[j])
++					return -EEXIST;
++			for (j = 0; j <= i; j++)
++				for (s = 0; s < (j == i ? r : EDMA_DS_IRQ_COUNT); s++)
++					if (irq == layout->nodes[j].irqs[s])
++						return -EEXIST;
++		}
++	}
++
++	return 0;
++}
++
++static const char * const edma_ds_ring_names[] = {
++	[EDMA_DS_RXFILL] = "rxfill",
++	[EDMA_DS_TXCMPL] = "txcmpl",
++	[EDMA_DS_RXDESC] = "rxdesc",
++	[EDMA_DS_TXDESC] = "txdesc",
++};
++
++int edma_ds_resources_init(struct edma_context *ctx)
++{
++	struct device *dev = ctx->ppe_dev->dev;
++	struct edma_ds_layout layout = {};
++	u32 cells[EDMA_DS_MAX_NODES * EDMA_DS_MAP_CELLS];
++	struct device_node *np;
++	int len, ret, first, last;
++	u32 i, r, host_end;
++
++	np = of_get_child_by_name(dev->of_node, "ethernet-dma");
++	if (!np)
++		return -ENODEV;
++
++	if (!of_property_present(np, "qcom,ppeds-map")) {
++		ret = 0;
++		goto out;
++	}
++
++	len = of_property_count_u32_elems(np, "qcom,ppeds-map");
++	if (len <= 0 || len % EDMA_DS_MAP_CELLS ||
++	    len > ARRAY_SIZE(cells)) {
++		ret = -EINVAL;
++		goto out;
++	}
++	ret = of_property_read_u32_array(np, "qcom,ppeds-map", cells, len);
++	if (ret)
++		goto out;
++
++	layout.count = len / EDMA_DS_MAP_CELLS;
++	for (i = 0; i < layout.count; i++) {
++		struct edma_ds_node *node = &layout.nodes[i];
++		const u32 *row = &cells[i * EDMA_DS_MAP_CELLS];
++
++		for (r = 0; r < EDMA_DS_RING_COUNT; r++)
++			node->rings[r] = row[r];
++		node->queue_start = row[4];
++		node->queue_count = row[5];
++	}
++
++	ret = ppe_edma_queue_resource_get(ctx->ppe_dev, PPE_RES_UCAST,
++					  &first, &last);
++	if (ret)
++		goto out;
++	if (first < 0 || last < first || last >= PPE_QUEUE_ID_MAX) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	/* Reserve every ordinary RX ring's priority range, even if a CPU
++	 * is currently offline. The host hash table can change at runtime.
++	 */
++	host_end = EDMA_RX_QUEUE_START + EDMA_MAX_PRI_PER_CORE *
++		   max_t(u32, ctx->hw_info->rx->num_rings, num_possible_cpus());
++	ret = edma_ds_validate(&layout, ctx->hw_info, host_end, first, last);
++	if (ret)
++		goto out;
++
++	for (i = 0; i < layout.count; i++) {
++		struct edma_ds_node *node = &layout.nodes[i];
++
++		for (r = 0; r < EDMA_DS_IRQ_COUNT; r++) {
++			char name[32];
++
++			snprintf(name, sizeof(name), "%s_%u",
++				 edma_ds_ring_names[r], node->rings[r]);
++			ret = of_irq_get_byname(np, name);
++			if (ret <= 0) {
++				ret = ret ?: -EINVAL;
++				goto out;
++			}
++			if (irq_get_trigger_type(ret) != IRQ_TYPE_LEVEL_HIGH) {
++				ret = -EINVAL;
++				goto out;
++			}
++			node->irqs[r] = ret;
++		}
++	}
++	ret = edma_ds_validate_irqs(&layout, ctx->hw_info, &ctx->intr_info);
++	if (ret)
++		goto out;
++
++	ctx->ds_layout = layout;
++	dev_info(dev, "PPE direct-switch resource map: %u nodes (inactive)\n",
++		 layout.count);
++out:
++	of_node_put(np);
++	return ret;
++}
++
++/* Read only the documented configuration registers of admitted rings.
++ * Report base presence rather than exposing the DMA addresses.
++ */
++static int edma_ds_ring_show(struct seq_file *m, struct regmap *map,
++			     enum edma_ds_ring type, u32 id)
++{
++	u32 base_reg, size_reg, prod_reg, cons_reg, ctrl_reg;
++	u32 base, size, prod, cons, ctrl;
++	int ret;
++
++	switch (type) {
++	case EDMA_DS_RXFILL:
++		base_reg = EDMA_REG_RXFILL_BA(id);
++		size_reg = EDMA_REG_RXFILL_RING_SIZE(id);
++		prod_reg = EDMA_REG_RXFILL_PROD_IDX(id);
++		cons_reg = EDMA_REG_RXFILL_CONS_IDX(id);
++		ctrl_reg = EDMA_REG_RXFILL_RING_EN(id);
++		break;
++	case EDMA_DS_TXCMPL:
++		base_reg = EDMA_REG_TXCMPL_BA(id);
++		size_reg = EDMA_REG_TXCMPL_RING_SIZE(id);
++		prod_reg = EDMA_REG_TXCMPL_PROD_IDX(id);
++		cons_reg = EDMA_REG_TXCMPL_CONS_IDX(id);
++		ctrl_reg = EDMA_REG_TXCMPL_CTRL(id);
++		break;
++	case EDMA_DS_RXDESC:
++		base_reg = EDMA_REG_RXDESC_BA(id);
++		size_reg = EDMA_REG_RXDESC_RING_SIZE(id);
++		prod_reg = EDMA_REG_RXDESC_PROD_IDX(id);
++		cons_reg = EDMA_REG_RXDESC_CONS_IDX(id);
++		ctrl_reg = EDMA_REG_RXDESC_CTRL(id);
++		break;
++	case EDMA_DS_TXDESC:
++		base_reg = EDMA_REG_TXDESC_BA(id);
++		size_reg = EDMA_REG_TXDESC_RING_SIZE(id);
++		prod_reg = EDMA_REG_TXDESC_PROD_IDX(id);
++		cons_reg = EDMA_REG_TXDESC_CONS_IDX(id);
++		ctrl_reg = EDMA_REG_TXDESC_CTRL(id);
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	ret = regmap_read(map, EDMA_BASE_OFFSET + base_reg, &base);
++	if (ret)
++		return ret;
++	ret = regmap_read(map, EDMA_BASE_OFFSET + size_reg, &size);
++	if (ret)
++		return ret;
++	ret = regmap_read(map, EDMA_BASE_OFFSET + prod_reg, &prod);
++	if (ret)
++		return ret;
++	ret = regmap_read(map, EDMA_BASE_OFFSET + cons_reg, &cons);
++	if (ret)
++		return ret;
++	ret = regmap_read(map, EDMA_BASE_OFFSET + ctrl_reg, &ctrl);
++	if (ret)
++		return ret;
++
++	seq_printf(m, "ring=%s id=%u base_set=%u size=%u prod=%u cons=%u ctrl=%#x\n",
++		   edma_ds_ring_names[type], id, !!base, size & 0xffff,
++		   prod & 0xffff, cons & 0xffff, ctrl);
++	return 0;
++}
++
++int edma_ds_resources_show(struct seq_file *m, void *unused)
++{
++	struct edma_context *ctx = m->private;
++	const struct edma_ds_layout *layout = &ctx->ds_layout;
++	u32 i, r;
++	int ret;
++
++	seq_printf(m, "status=%d nodes=%u\n", ctx->ds_error, layout->count);
++	for (i = 0; i < layout->count; i++) {
++		const struct edma_ds_node *node = &layout->nodes[i];
++
++		seq_printf(m, "node=%u queue_start=%u queue_count=%u\n",
++			   i, node->queue_start, node->queue_count);
++		for (r = 0; r < EDMA_DS_IRQ_COUNT; r++)
++			seq_printf(m, "irq=%s id=%u\n",
++				   edma_ds_ring_names[r], node->irqs[r]);
++		for (r = 0; r < EDMA_DS_RING_COUNT; r++) {
++			ret = edma_ds_ring_show(m, ctx->ppe_dev->regmap,
++						r, node->rings[r]);
++			if (ret)
++				return ret;
++		}
++	}
++	return 0;
++}
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_debugfs.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_debugfs.c
+@@ -16,6 +16,8 @@
+ #define EDMA_RX_RING_STATS_NODE_NAME    "EDMA_RX"
+ #define EDMA_TX_RING_STATS_NODE_NAME    "EDMA_TX"
+ #define EDMA_ERR_STATS_NODE_NAME        "EDMA_ERR"
++
++DEFINE_SHOW_ATTRIBUTE(edma_ds_resources);
+ 
+ static struct dentry *edma_dentry;
+ static struct dentry *stats_dentry;
+@@ -330,6 +332,9 @@
+ 		goto debugfs_dir_failed;
+ 	}
+ 
++	debugfs_create_file("ds_resources", 0400, edma_dentry, edma_ctx,
++			    &edma_ds_resources_fops);
++
+ 	stats_dentry = debugfs_create_dir("stats", edma_dentry);
+ 	if (!stats_dentry) {
+ 		pr_err("Unable to create debugfs stats directory in debugfs\n");
