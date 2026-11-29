@@ -4,7 +4,9 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "PROFILED_MODULE_AB_FAIL $*" >&2; exit 1; }
-[[ $# == 4 || ( $# == 5 && $5 == --tso ) ]] || fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT [--tso]'
+[[ $# == 4 || ( $# == 5 && $5 == --tso ) ||
+   ( $# == 6 && $5 == --resume-restore ) ]] ||
+    fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT [--tso | --resume-restore PRIOR_OUTPUT]'
 a_mode=--single-link
 b_mode=--single-link
 if [[ ${5:-} == --tso ]]; then
@@ -18,7 +20,16 @@ out=$(realpath -m "$4")
 lab=/home/jan/firmware/wave7/trials
 [[ "$candidate" == "$lab"/* && "$parent" == "$lab"/* && "$candidate" != "$parent" &&
    "$prev" == "$parent"/runs/native-* && "$out" == "$candidate"/harness-verification/* ]] || fail 'trial directory'
-[[ $(cat "$prev/status") == SOAK_PASS ]] || fail 'predecessor soak'
+resume=''
+if [[ ${5:-} == --resume-restore ]]; then
+    resume=$(realpath -e "$6")
+    [[ "$resume" == "$candidate"/harness-verification/* && "$resume" != "$out" &&
+       $(cat "$prev/status") == ROLLED_BACK ]] || fail 'restore resume provenance'
+    [[ $(sed -n 's/^RUN_DIR=//p' "$resume/restore-native.log" | tail -1) == "$prev" ]] ||
+        fail 'restore record differs from prior trial'
+else
+    [[ $(cat "$prev/status") == SOAK_PASS ]] || fail 'predecessor soak'
+fi
 h=$(dirname "$(realpath "$0")")
 t="$h/../secondary-ap/trial-native-image.sh"
 lock="$lab/20261120-secondary-ap-guard8/.lab-control.lock"
@@ -56,18 +67,38 @@ contrast(){
     uv run --offline --no-project python -B "$h/compare-load.py" --band "$band" "$(cat "$out/$a-dir.txt")" "$(cat "$out/$b-dir.txt")" > "$out/$mode.json" || return 1
     jq -e '.matched == true' "$out/$mode.json" >/dev/null
 }
-run_load "$prev" a-default "$a_mode"
-run_load "$prev" a-spread --irq-diagnostic
-bash "$t" --run-native "$candidate" "$parent" "$prev" | tee "$out/candidate-native.log"
-run=$(sed -n 's/^RUN_DIR=//p' "$out/candidate-native.log" | tail -1)
-[[ "$run" == "$candidate"/runs/native-* && $(cat "$run/status") == SOAK_PASS ]] || fail 'candidate soak'
-printf '%s\n' "$run" > "$out/candidate-run.txt"
-rc=0
-run_load "$run" b-default "$b_mode" || rc=1
-if (( ! rc )); then run_load "$run" b-spread --irq-diagnostic || rc=1; fi
-if (( ! rc )); then
-    contrast a-default b-default ab-default || rc=1
-    contrast a-spread b-spread ab-spread || rc=1
+if [[ -n "$resume" ]]; then
+    # Keep the original A/B run immutable. Revalidate every load and
+    # comparison before using it as evidence for the resumed A2 phase.
+    for tag in a-default a-spread b-default b-spread; do
+        case_path=$(realpath -e "$(cat "$resume/$tag-dir.txt")")
+        case "$tag" in a-*) source_dir=$parent ;; b-*) source_dir=$candidate ;; esac
+        [[ "$case_path" == "$source_dir"/runs/native-*/client-ab-* &&
+           $(cat "$case_path/status") == exit=0 ]] || fail 'resume load provenance'
+        printf '%s\n' "$case_path" > "$out/$tag-dir.txt"
+    done
+    printf '%s\n' "$resume" > "$out/resumed-from.txt"
+    contrast a-default b-default ab-default
+    contrast a-spread b-spread ab-spread
+    for mode in ab-default ab-spread; do
+        cmp "$out/$mode.json" "$resume/$mode.json" || fail 'resume contrast differs'
+    done
+    run=$prev
+    rc=0
+else
+    run_load "$prev" a-default "$a_mode"
+    run_load "$prev" a-spread --irq-diagnostic
+    bash "$t" --run-native "$candidate" "$parent" "$prev" | tee "$out/candidate-native.log"
+    run=$(sed -n 's/^RUN_DIR=//p' "$out/candidate-native.log" | tail -1)
+    [[ "$run" == "$candidate"/runs/native-* && $(cat "$run/status") == SOAK_PASS ]] || fail 'candidate soak'
+    printf '%s\n' "$run" > "$out/candidate-run.txt"
+    rc=0
+    run_load "$run" b-default "$b_mode" || rc=1
+    if (( ! rc )); then run_load "$run" b-spread --irq-diagnostic || rc=1; fi
+    if (( ! rc )); then
+        contrast a-default b-default ab-default || rc=1
+        contrast a-spread b-spread ab-spread || rc=1
+    fi
 fi
 # Restore through the same independent guarded supervisor, not an ad-hoc flash.
 bash "$t" --run-native "$parent" "$candidate" "$run" | tee "$out/restore-native.log"
