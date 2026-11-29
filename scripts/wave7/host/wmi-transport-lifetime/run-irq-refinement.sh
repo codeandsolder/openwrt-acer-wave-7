@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Same-boot spread/REO-all/spread/TX0/spread contrast, with pinned TCP tuples.
+# Same-boot single or combined IRQ contrasts with pinned TCP tuples.
 set -Eeuo pipefail
 umask 077
 fail(){ echo "IRQ_REFINEMENT_FAIL $*" >&2; exit 1; }
-[[ $# == 2 || $# == 3 ]] || fail 'usage: RUN OUTPUT [a|b]'
+[[ $# -ge 2 && $# -le 4 ]] || fail 'usage: RUN OUTPUT [a|b] [reo-all|tx0|both]'
 flow_plan=${3:-a}
 [[ $flow_plan == a || $flow_plan == b ]] || fail 'flow plan'
+refinement=${4:-both}
+case "$refinement" in reo-all|tx0|both) ;; *) fail 'IRQ contrast';; esac
 lab=/home/jan/firmware/wave7/trials
 run=$(realpath -e "$1")
 base=$(dirname "$(dirname "$run")")
@@ -37,15 +39,22 @@ contrast(){
     if (( $# )); then jq -e '.matched_except_irq == true' "$out/$name.json" >/dev/null
     else jq -e '.matched == true' "$out/$name.json" >/dev/null; fi
 }
+printf '%s\n' "$flow_plan $refinement" > "$out/contrast-plan.txt"
 run_load a --irq-diagnostic
-run_load b --irq-diagnostic=reo-all
-run_load a2 --irq-diagnostic
-contrast a b reo-all --compare-irq
-contrast a2 b reo-all-a2 --compare-irq
-contrast a a2 drift-reo-all
-run_load c --irq-diagnostic=tx0
-run_load a3 --irq-diagnostic
-contrast a2 c tx0 --compare-irq
-contrast a3 c tx0-a3 --compare-irq
-contrast a2 a3 drift-tx0
+if [[ $refinement != tx0 ]]; then
+    run_load b --irq-diagnostic=reo-all
+    run_load a2 --irq-diagnostic
+    contrast a b reo-all --compare-irq
+    contrast a2 b reo-all-a2 --compare-irq
+    contrast a a2 drift-reo-all
+fi
+if [[ $refinement != reo-all ]]; then
+    before=a
+    [[ $refinement != both ]] || before=a2
+    run_load c --irq-diagnostic=tx0
+    run_load a3 --irq-diagnostic
+    contrast "$before" c tx0 --compare-irq
+    contrast a3 c tx0-a3 --compare-irq
+    contrast "$before" a3 drift-tx0
+fi
 echo "IRQ_REFINEMENT_COMPLETE $(date -Is)"

@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "BAND_LOAD_FAIL $*" >&2; exit 1; }
-[[ $# -ge 2 && $# -le 4 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic[=reo2|tx0|reo-all] | --pmu-diagnostic | --perf-diagnostic | --perf-irq-diagnostic] [--flow-plan=a|--flow-plan=b]'
+[[ $# -ge 2 && $# -le 4 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic[=reo2|tx0|reo-all] | --pmu-diagnostic | --perf-diagnostic | --perf-irq-diagnostic[=reo2|tx0|reo-all]] [--flow-plan=a|--flow-plan=b]'
 run=$(realpath -e "$1")
 base=$(dirname "$(dirname "$run")")
 out=$(realpath -m "$2")
@@ -27,10 +27,13 @@ if [[ $# -ge 3 ]]; then
     elif [[ $3 == --pmu-diagnostic ]]; then
         single_link=1
         profile_args=(--ap-pmu)
-    elif [[ $3 == --perf-diagnostic || $3 == --perf-irq-diagnostic ]]; then
+    elif [[ $3 == --perf-diagnostic || $3 == --perf-irq-diagnostic || $3 == --perf-irq-diagnostic=reo2 || $3 == --perf-irq-diagnostic=tx0 || $3 == --perf-irq-diagnostic=reo-all ]]; then
         single_link=1
         profile_args=(--ap-perf)
-        if [[ $3 == --perf-irq-diagnostic ]]; then irq_diagnostic=1; fi
+        if [[ $3 == --perf-irq-diagnostic* ]]; then
+            irq_diagnostic=1
+            if [[ $3 == *=* ]]; then irq_plan=${3#*=}; fi
+        fi
     elif [[ $3 == --single-link ]]; then
         single_link=1
     elif [[ $3 == --tso-payload=on || $3 == --tso-payload=off ]]; then

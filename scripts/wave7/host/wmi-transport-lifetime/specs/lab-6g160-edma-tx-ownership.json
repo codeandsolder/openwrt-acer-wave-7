@@ -1,0 +1,16 @@
+{
+  "parent_sha": "608c95a0dffc3c77d8318b31f74803906f7451949b74cb7832cb17b63516eae3",
+  "parent_rev": "r0+39019-e140001f33-ap-dhcp-guard8",
+  "parent_builder": "e140001f3346db3336d3c468ad18f40ba2e97009",
+  "fit_sha": "59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e",
+  "kernel": "6.18.64",
+  "modules": {
+    "qcom-ppe.ko": [
+      "9ff9b4bc69774114733c8489d6aeb958227d058b2eeda19f11402cb49e87d6de",
+      "5f2888b1169515c19d61afa9faa145c684613c3da3309fa758a6e8fa4b1c6929"
+    ]
+  },
+  "patch_commit": "f2524de9f641b7c6e8d67cc5f8797264f02587a8",
+  "patch_key": "trial_edma_tx_ownership_commit",
+  "filename": "wave7-lab-6g160-edma-tx-ownership-sysupgrade.bin"
+}

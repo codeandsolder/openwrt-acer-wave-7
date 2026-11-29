@@ -4,25 +4,35 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "PROFILED_MODULE_AB_FAIL $*" >&2; exit 1; }
-[[ $# == 4 || ( $# == 5 && $5 == --tso ) ||
-   ( $# == 6 && $5 == --resume-restore ) ]] ||
-    fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT [--tso | --resume-restore PRIOR_OUTPUT]'
-a_mode=--single-link
-b_mode=--single-link
-if [[ ${5:-} == --tso ]]; then
-    a_mode=--tso-payload=off
-    b_mode=--tso-payload=on
-fi
+[[ $# -ge 4 ]] || fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT [--tso] [--irq-plan=spread|reo-all|reo2|tx0] [--flow-plan=a|b] [--resume-restore PRIOR_OUTPUT]'
 candidate=$(realpath -e "$1")
 parent=$(realpath -e "$2")
 prev=$(realpath -e "$3")
 out=$(realpath -m "$4")
+shift 4
+a_mode=--single-link
+b_mode=--single-link
+irq_plan=spread
+flow_plan=a
+resume=''
+while (( $# )); do
+    case "$1" in
+        --tso) a_mode=--tso-payload=off; b_mode=--tso-payload=on ;;
+        --irq-plan=spread|--irq-plan=reo-all|--irq-plan=reo2|--irq-plan=tx0) irq_plan=${1#*=} ;;
+        --flow-plan=a|--flow-plan=b) flow_plan=${1#*=} ;;
+        --resume-restore) (( $# >= 2 )) || fail 'missing resume output'; resume=$(realpath -e "$2"); shift ;;
+        *) fail "unknown option $1" ;;
+    esac
+    shift
+done
+irq_mode=--irq-diagnostic
+[[ $irq_plan == spread ]] || irq_mode="--irq-diagnostic=$irq_plan"
+plan=$(jq -cn --arg a "$a_mode" --arg b "$b_mode" --arg irq "$irq_plan" --arg flow "$flow_plan" '{a_mode:$a,b_mode:$b,irq_plan:$irq,flow_plan:$flow}')
 lab=/home/jan/firmware/wave7/trials
 [[ "$candidate" == "$lab"/* && "$parent" == "$lab"/* && "$candidate" != "$parent" &&
    "$prev" == "$parent"/runs/native-* && "$out" == "$candidate"/harness-verification/* ]] || fail 'trial directory'
-resume=''
-if [[ ${5:-} == --resume-restore ]]; then
-    resume=$(realpath -e "$6")
+if [[ -n $resume ]]; then
+    [[ $(cat "$resume/contrast-plan.json") == "$plan" ]] || fail 'resume contrast plan differs'
     [[ "$resume" == "$candidate"/harness-verification/* && "$resume" != "$out" &&
        $(cat "$prev/status") == ROLLED_BACK ]] || fail 'restore resume provenance'
     [[ $(sed -n 's/^RUN_DIR=//p' "$resume/restore-native.log" | tail -1) == "$prev" ]] ||
@@ -52,11 +62,12 @@ jq -en --slurpfile p "$parent/native-manifest.json" --slurpfile c "$candidate/na
 bash "$t" --verify-artifacts "$candidate" "$parent"
 mkdir -m 700 "$out"
 exec > >(tee "$out/wrapper.log") 2>&1
+printf '%s\n' "$plan" > "$out/contrast-plan.json"
 run_load(){
     local run=$1 tag=$2 mode=$3 base directory case_path
     base=$(dirname "$(dirname "$run")")
     directory="$base/harness-verification/${out##*/}-$tag"
-    bash "$h/run-band-load.sh" "$run" "$directory" "$mode" || return 1
+    bash "$h/run-band-load.sh" "$run" "$directory" "$mode" "--flow-plan=$flow_plan" || return 1
     rg -q '^BAND_LOAD_COMPLETE ' "$directory/wrapper.log" || return 1
     case_path=$(realpath -e "$(cat "$directory/single-$band-dir.txt")") || return 1
     [[ "$case_path" == "$run"/client-ab-* && $(cat "$case_path/status") == exit=0 ]] || return 1
@@ -87,14 +98,14 @@ if [[ -n "$resume" ]]; then
     rc=0
 else
     run_load "$prev" a-default "$a_mode"
-    run_load "$prev" a-spread --irq-diagnostic
+    run_load "$prev" a-spread "$irq_mode"
     bash "$t" --run-native "$candidate" "$parent" "$prev" | tee "$out/candidate-native.log"
     run=$(sed -n 's/^RUN_DIR=//p' "$out/candidate-native.log" | tail -1)
     [[ "$run" == "$candidate"/runs/native-* && $(cat "$run/status") == SOAK_PASS ]] || fail 'candidate soak'
     printf '%s\n' "$run" > "$out/candidate-run.txt"
     rc=0
     run_load "$run" b-default "$b_mode" || rc=1
-    if (( ! rc )); then run_load "$run" b-spread --irq-diagnostic || rc=1; fi
+    if (( ! rc )); then run_load "$run" b-spread "$irq_mode" || rc=1; fi
     if (( ! rc )); then
         contrast a-default b-default ab-default || rc=1
         contrast a-spread b-spread ab-spread || rc=1
@@ -107,7 +118,7 @@ restored=$(sed -n 's/^RUN_DIR=//p' "$out/restore-native.log" | tail -1)
 printf '%s\n' "$restored" > "$out/restored-run.txt"
 (( ! rc )) || fail 'candidate load/contrast failed; parent restored'
 run_load "$restored" a2-default "$a_mode"
-run_load "$restored" a2-spread --irq-diagnostic
+run_load "$restored" a2-spread "$irq_mode"
 contrast a-default a2-default drift-default
 contrast a-spread a2-spread drift-spread
 contrast a2-default b-default a2b-default
