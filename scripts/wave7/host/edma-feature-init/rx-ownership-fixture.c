@@ -17,16 +17,8 @@ typedef uint64_t dma_addr_t;
 #define MAX_SKB_FRAGS 17
 #define GFP_ATOMIC 0
 #define DMA_FROM_DEVICE 1
-#define PP_FLAG_DMA_MAP 1
-#define PP_FLAG_DMA_SYNC_DEV 2
-#define SKB_HEAD_ALIGN(x) (((x) + 63) / 64 * 64 + 320)
-#define SKB_WITH_OVERHEAD(x) ((x) - 320)
-#define SKB_TRUESIZE(x) ((x) + 320 + 256)
 #define likely(x) (x)
 #define unlikely(x) (x)
-#define min(a,b) ((a)<(b)?(a):(b))
-#define IS_ERR(p) ((uintptr_t)(p) > UINTPTR_MAX - 4095)
-#define PTR_ERR(p) ((intptr_t)(p))
 #define READ_ONCE(v) (v)
 #define WRITE_ONCE(v,x) ((v)=(x))
 #define timer_container_of(var,timer,field) ((typeof(var))((char *)(timer)-offsetof(typeof(*var),field)))
@@ -41,25 +33,21 @@ struct device { int node; };
 struct regmap { unsigned unused; };
 struct ppe_device { struct device *dev; struct regmap *regmap; };
 struct { struct ppe_device *ppe_dev; struct { u32 intr_mask_rx; } intr_info; } ctx, *edma_ctx=&ctx;
-struct page { dma_addr_t dma; bool allocated; };
-struct page_pool { int unused; };
+struct page { dma_addr_t dma; bool allocated, mapped; };
 struct sk_buff {
 	struct page *head;
-	u32 truesize, reserve, size;
-	bool recycle, freed;
+	u32 reserve, size;
+	void *data;
+	dma_addr_t dma;
+	bool mapped, freed;
 	struct { unsigned nr_frags; } sh;
-};
-struct page_pool_params {
-	u32 flags, pool_size, nid, dma_dir, offset, max_len, order;
-	struct device *dev;
 };
 struct edma_rxfill_desc { dma_addr_t addr; struct sk_buff *skb; u32 len; };
 struct edma_rxfill_stats { unsigned alloc_failed, page_alloc_failed, syncp; };
 struct timer_list { unsigned long expires; };
 struct napi_struct { bool unused; };
 struct edma_rxfill_ring {
-	struct page_pool *pool;
-	u32 pool_size, skb_size, buf_len, alloc_size, count, refill_debt, prod_idx, ring_id;
+	u32 buf_len, alloc_size, count, refill_debt, prod_idx, ring_id;
 	struct timer_list refill_timer;
 	struct edma_rxdesc_ring *retry_rxdesc;
 	bool page_mode, shared;
@@ -78,98 +66,92 @@ struct edma_rxdesc_ring {
 
 static struct page pages[EDMA_RX_RING_SIZE];
 static struct sk_buff skbs[EDMA_RX_RING_SIZE];
-static struct page_pool pool;
 static struct device dev;
 static struct regmap regmap;
 static struct ppe_device ppe={.dev=&dev,.regmap=&regmap};
-static struct page_pool_params created;
-static unsigned allocs, page_puts, builds, napi_builds, frees, syncs, unmaps, writes, prod, synced;
-static unsigned limit, cases, locks;
+static unsigned allocs, page_allocs, page_frees, frees, maps, unmaps, writes, prod;
+static unsigned limit, page_limit, map_limit, cases, locks;
 static unsigned irq_schedules, polls, completed, timers;
 static unsigned long jiffies;
 static bool complete_result;
 static struct edma_rxdesc_ring *scheduled;
-static bool fail_build, fail_pool, softirq;
-static dma_addr_t base;
+
 static void reset(void)
 {
 	memset(pages,0,sizeof(pages));
 	memset(skbs,0,sizeof(skbs));
-	allocs=page_puts=builds=napi_builds=frees=syncs=unmaps=writes=prod=synced=locks=0;
-	limit=EDMA_RX_RING_SIZE;
+	allocs=page_allocs=page_frees=frees=maps=unmaps=writes=prod=locks=0;
+	limit=page_limit=map_limit=EDMA_RX_RING_SIZE;
 	irq_schedules=polls=completed=timers=0;
 	complete_result=true;scheduled=NULL;jiffies=100;
-	fail_build=fail_pool=softirq=false;
-	base=0;
 	ctx.ppe_dev=&ppe;
 }
-static struct page *page_pool_dev_alloc_pages(struct page_pool *p)
+static struct sk_buff *dev_alloc_skb(u32 size)
 {
-	assert(p==&pool);
-	if (allocs>=limit) return NULL;
-	struct page *pg=&pages[allocs++];
-	pg->allocated=true;
-	pg->dma=base;
-	return pg;
-}
-static dma_addr_t page_pool_get_dma_addr(struct page *p) { return p->dma; }
-static void *page_address(struct page *p) { return p; }
-static struct sk_buff *build_skb(void *addr, u32 size)
-{
-	builds++;
-	if (fail_build) return NULL;
-	struct page *p=addr;
-	struct sk_buff *skb=&skbs[p-pages];
-	skb->head=p;
-	skb->size=size;
-	return skb;
-}
-static struct sk_buff *napi_build_skb(void *addr,u32 size)
-{
-	napi_builds++;
-	return build_skb(addr,size);
+    if(allocs>=limit)return NULL;
+    struct sk_buff *skb=&skbs[allocs++];
+    skb->size=size;
+    skb->data=skb;
+    return skb;
 }
 static void skb_reserve(struct sk_buff *s,u32 n) { s->reserve+=n; }
-static void skb_mark_for_recycle(struct sk_buff *s) { s->recycle=true; }
-static void page_pool_put_full_page(struct page_pool *p,struct page *pg,bool direct)
+static struct page *alloc_page(int gfp)
 {
-	assert(p==&pool && pg->allocated && !direct);
-	pg->allocated=false;
-	page_puts++;
+    assert(gfp==GFP_ATOMIC);
+    if(page_allocs>=page_limit)return NULL;
+    struct page *pg=&pages[page_allocs++];
+    pg->allocated=true;
+    return pg;
 }
-static struct page *virt_to_head_page(void *p) { return p; }
-static void page_pool_dma_sync_for_cpu(struct page_pool *p,struct page *pg,u32 off,u32 len)
+static dma_addr_t dma_map_single(struct device *d,void *data,u32 len,int dir)
 {
-	assert(p==&pool && pg->allocated && off==0);
-	syncs++;
-	synced=len;
+    struct sk_buff *skb=data;
+    assert(d==&dev&&dir==DMA_FROM_DEVICE&&len==skb->size-skb->reserve);
+    if(maps>=map_limit)return UINT64_MAX;
+    skb->mapped=true;
+    return skb->dma=maps++;
+}
+static dma_addr_t dma_map_page(struct device *d,struct page *pg,int off,u32 len,int dir)
+{
+    assert(d==&dev&&pg->allocated&&!off&&len==PAGE_SIZE&&dir==DMA_FROM_DEVICE);
+    if(maps>=map_limit)return UINT64_MAX;
+    pg->mapped=true;
+    return pg->dma=maps++;
+}
+static bool dma_mapping_error(struct device *d,dma_addr_t addr)
+{ assert(d==&dev);return addr==UINT64_MAX; }
+static void __free_page(struct page *pg)
+{ assert(pg->allocated&&!pg->mapped);pg->allocated=false;++page_frees; }
+static void skb_fill_page_desc(struct sk_buff *skb,int i,struct page *pg,int off,u32 size)
+{ assert(!i&&!off&&size==PAGE_SIZE&&pg->mapped);skb->head=pg; }
+static void dma_unmap_single(struct device *d,dma_addr_t a,u32 size,int dir)
+{
+    assert(d==&dev&&dir==DMA_FROM_DEVICE);
+    for(unsigned i=0;i<allocs;++i)if(skbs[i].mapped&&skbs[i].dma==a){
+        assert(size==skbs[i].size-skbs[i].reserve);
+        skbs[i].mapped=false;++unmaps;return;
+    }
+    assert(false);
 }
 static void dma_unmap_page(struct device *d,dma_addr_t a,u32 size,int dir)
 {
-	(void)a;
-	assert(d==&dev && size==PAGE_SIZE && dir==DMA_FROM_DEVICE);
-	unmaps++;
+    assert(d==&dev&&size==PAGE_SIZE&&dir==DMA_FROM_DEVICE);
+    for(unsigned i=0;i<page_allocs;++i)if(pages[i].mapped&&pages[i].dma==a){
+        pages[i].mapped=false;++unmaps;return;
+    }
+    assert(false);
 }
 static void dev_kfree_skb_any(struct sk_buff *s)
 {
-	if (!s) return;
-	assert(!s->freed);
-	s->freed=true;
-	frees++;
+    if(!s)return;
+    assert(!s->freed&&!s->mapped);
+    if(s->head)__free_page(s->head);
+    s->freed=true;++frees;
 }
-static struct sk_buff *dev_alloc_skb(u32 size) { (void)size; return NULL; }
-static struct page *alloc_page(int gfp) { (void)gfp; return NULL; }
-static dma_addr_t dma_map_page(struct device *d,struct page *p,int off,u32 len,int dir)
-{ (void)d;(void)p;(void)off;(void)len;(void)dir;return UINT64_MAX; }
-static bool dma_mapping_error(struct device *d,dma_addr_t addr) { (void)d;return addr==UINT64_MAX; }
-static void __free_page(struct page *p) { (void)p; }
-static void skb_fill_page_desc(struct sk_buff *s,int i,struct page *p,int off,u32 size)
-{ (void)s;(void)i;(void)p;(void)off;(void)size; }
 static void spin_lock_bh(int *l) { assert(!*l);*l=1;locks++; }
 static void spin_unlock_bh(int *l) { assert(*l);*l=0; }
 static void regmap_write(struct regmap *r,u32 reg,u32 value)
 { assert(r==&regmap && reg>=EDMA_BASE_OFFSET);writes++;prod=value; }
-static bool in_serving_softirq(void) { return softirq; }
 #define u64_stats_update_begin(x) ((void)(x))
 #define u64_stats_update_end(x) ((void)(x))
 #define skb_shinfo(s) (&(s)->sh)
@@ -181,11 +163,6 @@ static bool in_serving_softirq(void) { return softirq; }
 #define EDMA_RXFILL_ENDIAN_SET(d) ((void)(d))
 #define dsb(x) ((void)0)
 #define dev_dbg(...) ((void)0)
-static int dev_to_node(struct device *d) { return d->node; }
-static u32 get_order(u32 n)
-{ u32 order=0;while ((PAGE_SIZE<<order)<n) order++;return order; }
-static struct page_pool *page_pool_create(const struct page_pool_params *p)
-{ created=*p;return fail_pool?(void *)(intptr_t)-ENOMEM:&pool; }
 static void edma_rx_handle_irq(int irq, void *owner)
 {
 	assert(!irq && owner);
@@ -219,92 +196,36 @@ static bool napi_complete_done(struct napi_struct *napi,int work)
 
 int main(void)
 {
-	struct edma_rxfill_ring ring={.count=EDMA_RX_RING_SIZE,.pool=&pool,
-		.buf_len=1854,.alloc_size=1984,.pool_size=4096,.skb_size=2368};
-	/* Exact hardware DMA address range, including zero and crossing 4 GiB. */
-	for (u32 len=1;len<=65535;len++) {
-		ring.buf_len=len;
-		for(unsigned i=0;i<5;i++) {
-			reset();
-			dma_addr_t high=(dma_addr_t)U32_MAX-EDMA_RX_POOL_HEADROOM-len+1;
-			const dma_addr_t addresses[]={0,high,high+1,UINT64_C(1)<<32,UINT64_MAX};
-			base=addresses[i];
-			dma_addr_t addr=UINT64_MAX;
-			struct sk_buff *s=edma_rx_pool_skb(&ring,&addr,i&1);
-			assert(!!s==(i<2));
-			if(s) {
-				assert(addr==base+EDMA_RX_POOL_HEADROOM && s->recycle);
-				assert(s->reserve==EDMA_RX_POOL_HEADROOM && s->size==ring.skb_size);
-				assert(s->truesize==SKB_TRUESIZE(SKB_WITH_OVERHEAD(ring.pool_size)));
-				assert(napi_builds==(i&1) && page_puts==0);
-			} else assert(page_puts==1 && !builds && addr==UINT64_MAX);
-			cases++;
-		}
-	}
-	ring.buf_len=1854;
-	for(unsigned napi=0;napi<2;napi++) {
-		reset();limit=0;
-		dma_addr_t addr=123;
-		assert(!edma_rx_pool_skb(&ring,&addr,napi) && !page_puts && !builds && addr==123);
-		reset();fail_build=true;
-		assert(!edma_rx_pool_skb(&ring,&addr,napi) && page_puts==1 && builds==1 && addr==123);
-		cases+=2;
-	}
-	reset();
-	dma_addr_t addr;
-	struct sk_buff *s=edma_rx_pool_skb(&ring,&addr,false);
-	for(u32 received=0;received<=4096;received++) {
-		unsigned before=syncs;
-		edma_rx_release_dma(&ring,s,addr,received);
-		assert(syncs-before==!!received && !unmaps && !page_puts);
-		if(received) assert(synced==min(received,ring.buf_len));
-		cases++;
-	}
-	ring.pool=NULL;ring.page_mode=true;
-	edma_rx_release_dma(&ring,s,addr,0);
-	edma_rx_release_dma(&ring,s,addr,1500);
-	assert(unmaps==2);
-	cases+=2;
-	/* All buffer sizes supported by the 16-bit hardware field. */
-	ring.page_mode=false;
-	for(u32 len=1;len<=65535;len++) {
-		ring.buf_len=len;ring.alloc_size=len+EDMA_RX_SKB_HEADROOM+NET_IP_ALIGN;
-		assert(!edma_cfg_rx_pool_create(&ring));
-		assert(ring.pool==&pool && ring.skb_size==SKB_HEAD_ALIGN(NET_SKB_PAD+ring.alloc_size));
-		assert(created.offset==EDMA_RX_POOL_HEADROOM && created.max_len==len);
-		assert(created.flags==(PP_FLAG_DMA_MAP|PP_FLAG_DMA_SYNC_DEV) &&
-		       created.dma_dir==DMA_FROM_DEVICE && created.pool_size==ring.count);
-		assert(ring.pool_size==(PAGE_SIZE<<created.order) &&
-		       ring.skb_size<=ring.pool_size && (!created.order || ring.skb_size>ring.pool_size/2));
-		cases++;
-	}
-	fail_pool=true;
-	assert(edma_cfg_rx_pool_create(&ring)==-ENOMEM && !ring.pool);
-	ring.page_mode=true;
-	assert(!edma_cfg_rx_pool_create(&ring) && !ring.pool);
-	cases+=2;
+	struct edma_rxfill_ring ring={.count=EDMA_RX_RING_SIZE,.buf_len=1854,.alloc_size=1984};
 	/* Exercise ring producer publication and exact refill debt after every
 	 * partial allocation, including ring wrap and shared producer locking.
 	 */
 	static struct edma_rxfill_desc desc[EDMA_RX_RING_SIZE];
+	for(unsigned page=0;page<2;page++)
+	for(unsigned failure=0;failure<2+page;failure++)
 	for(unsigned shared=0;shared<2;shared++)
 	for(unsigned start=0;start<EDMA_RX_RING_SIZE;start+=31)
 	for(unsigned fail=0;fail<=32;fail++) {
 		reset();memset(desc,0,sizeof(desc));ring=(struct edma_rxfill_ring){
-			.count=EDMA_RX_RING_SIZE,.pool=&pool,.buf_len=1854,.pool_size=4096,
-			.skb_size=2368,.prod_idx=start,.desc=desc,.shared=shared};
-		limit=fail;softirq=true;
+			.count=EDMA_RX_RING_SIZE,.buf_len=page?PAGE_SIZE:1854,
+			.alloc_size=1984,.prod_idx=start,.desc=desc,.shared=shared,.page_mode=page};
+		if(failure==0)limit=fail;
+		else if(failure==1)map_limit=fail;
+		else page_limit=fail;
 		assert(edma_rx_alloc_buffer_list(&ring,32)==(int)fail);
 		assert(ring.refill_debt==32-fail && ring.prod_idx==((start+fail)&EDMA_RX_RING_SIZE_MASK));
 		assert(writes==!!fail && locks==shared);
-		limit=64;
+		limit=page_limit=map_limit=EDMA_RX_RING_SIZE;
 		assert(edma_rx_alloc_buffer_list(&ring,32)==(int)(64-fail));
 		assert(!ring.refill_debt && ring.prod_idx==((start+64)&EDMA_RX_RING_SIZE_MASK));
 		assert(writes==1+!!fail && prod==ring.prod_idx && locks==2*shared && !ring.lock);
 		for(unsigned i=0;i<64;i++) {
 			struct edma_rxfill_desc *d=&desc[(start+i)&EDMA_RX_RING_SIZE_MASK];
-			assert(d->skb==&skbs[i] && d->len==1854 && d->addr==EDMA_RX_POOL_HEADROOM);
+			assert(d->skb&&!d->skb->freed&&d->len==ring.buf_len&&d->addr==i);
+			edma_rx_release_dma(&ring,d->addr);
+			dev_kfree_skb_any(d->skb);
 		}
+		assert(maps==64&&unmaps==64&&frees==allocs&&page_frees==page_allocs);
 		cases++;
 	}
 	/* A completely drained ring recovers even when reap returns zero.
@@ -316,12 +237,11 @@ int main(void)
 	for(unsigned done=0;done<2;done++) {
 		reset();
 		ring=(struct edma_rxfill_ring){
-			.count=EDMA_RX_RING_SIZE,.pool=&pool,.buf_len=1854,
-			.pool_size=4096,.skb_size=2368,.desc=desc,
+			.count=EDMA_RX_RING_SIZE,.buf_len=1854,
+			.alloc_size=1984,.desc=desc,
 			.shared=shared,.refill_debt=debt};
 		struct edma_rxdesc_ring rx={.rxfill=&ring};
 		ring.retry_rxdesc=&rx;
-		softirq=true;
 		complete_result=done;
 		limit=available?debt:0;
 		assert(!edma_rx_napi_poll(&rx.napi,0));
@@ -359,5 +279,5 @@ int main(void)
 		       !rx.head && !rx.last && !rx.data_offset && rx.drop_chain==more);
 		cases++;
 	}
-	printf("EDMA_RX_PAGE_POOL_PASS cases=%u\n",cases);
+	printf("EDMA_RX_OWNERSHIP_PASS cases=%u\n",cases);
 }

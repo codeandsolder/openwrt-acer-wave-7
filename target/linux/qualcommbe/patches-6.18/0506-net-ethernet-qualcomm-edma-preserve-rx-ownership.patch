@@ -1,24 +1,15 @@
-Subject: [PATCH] net: ethernet: qualcomm: recycle EDMA linear RX buffers
+Subject: [PATCH] net: ethernet: qualcomm: preserve EDMA RX ownership and refill recovery
 
-Give each RXFILL ring a page pool with persistent DMA mappings. Preserve
-the hardware buffer length and skb geometry, and sync only received
-bytes. Keep the existing page-mode fragment layout. Bind direct recycling
-only to an exclusive NAPI consumer, carry failed refills to the next
-batch, and drain RXDESC before destroying the RXFILL pools. Validate
-segment lengths and preserve scattered-frame ownership across wraparound.
+Keep the original streaming DMA allocations. Validate lengths and scatter
+chains, preserve the first segment offset across ring reuse, assign RX
+checksum state to the surviving skb, and free each malformed chain once.
+Serialize shared refill producers, retain refill debt across allocation
+failure, and retry from NAPI even when an empty ring cannot interrupt.
+Shut down timers before their NAPI owners and only unmask on successful
+NAPI completion.
 
 ---
 
---- a/drivers/net/ethernet/qualcomm/Kconfig
-+++ b/drivers/net/ethernet/qualcomm/Kconfig
-@@ -67,6 +67,7 @@
- 	select REGMAP_MMIO
- 	select PHYLINK
- 	select PCS_QCOM_IPQ9574
-+	select PAGE_POOL
- 	help
- 	  This driver supports the Qualcomm Technologies, Inc. packet
- 	  process engine (PPE) available with IPQ SoC. The PPE includes
 --- a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c
 +++ b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c
 @@ -43,22 +43,6 @@
@@ -49,77 +40,16 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  
  		dma_addr = EDMA_RXFILL_BUFFER_ADDR_GET(rxfill_desc);
 -		edma_cfg_rx_unmap_buffer(dev, rxfill_ring, dma_addr);
-+		edma_rx_release_dma(rxfill_ring, skb, dma_addr, 0);
++		edma_rx_release_dma(rxfill_ring, dma_addr);
  		dev_kfree_skb_any(skb);
  	}
  
-@@ -467,19 +451,59 @@
- 			   rxfill_ring->desc, rxfill_ring->dma);
- 	rxfill_ring->desc = NULL;
- 	rxfill_ring->dma = (dma_addr_t)0;
-+	page_pool_destroy(rxfill_ring->pool);
-+	rxfill_ring->pool = NULL;
-+}
-+
-+static int edma_cfg_rx_pool_create(struct edma_rxfill_ring *ring)
-+{
-+	struct device *dev = edma_ctx->ppe_dev->dev;
-+	struct page_pool_params params = {
-+		.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
-+		.pool_size = ring->count,
-+		.nid = dev_to_node(dev),
-+		.dev = dev,
-+		.dma_dir = DMA_FROM_DEVICE,
-+		.offset = EDMA_RX_POOL_HEADROOM,
-+		.max_len = ring->buf_len,
-+	};
-+
-+	if (ring->page_mode)
-+		return 0;
-+
-+	ring->skb_size = SKB_HEAD_ALIGN(NET_SKB_PAD + ring->alloc_size);
-+	params.order = get_order(ring->skb_size);
-+	ring->pool_size = PAGE_SIZE << params.order;
-+	ring->pool = page_pool_create(&params);
-+	if (IS_ERR(ring->pool)) {
-+		int ret = PTR_ERR(ring->pool);
-+
-+		ring->pool = NULL;
-+		return ret;
-+	}
-+
-+	return 0;
- }
- 
- static int edma_cfg_rx_fill_ring_dma_alloc(struct edma_rxfill_ring *rxfill_ring)
- {
- 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
- 	struct device *dev = ppe_dev->dev;
-+	int ret;
-+
-+	ret = edma_cfg_rx_pool_create(rxfill_ring);
-+	if (ret)
-+		return ret;
- 
- 	rxfill_ring->desc = dma_alloc_coherent(dev, (sizeof(struct edma_rxfill_desc)
- 					       * rxfill_ring->count),
- 					       &rxfill_ring->dma,
- 					       GFP_KERNEL | __GFP_ZERO);
--	if (unlikely(!rxfill_ring->desc))
-+	if (unlikely(!rxfill_ring->desc)) {
-+		page_pool_destroy(rxfill_ring->pool);
-+		rxfill_ring->pool = NULL;
- 		return -ENOMEM;
-+	}
- 
- 	return 0;
- }
-@@ -544,13 +568,19 @@
+@@ -544,13 +528,19 @@
  		}
  
  		dma_addr = EDMA_RXDESC_BUFFER_ADDR_GET(rxdesc_pri);
 -		edma_cfg_rx_unmap_buffer(dev, rxdesc_ring->rxfill, dma_addr);
-+		edma_rx_release_dma(rxdesc_ring->rxfill, skb, dma_addr, 0);
++		edma_rx_release_dma(rxdesc_ring->rxfill, dma_addr);
  		dev_kfree_skb_any(skb);
  	}
  
@@ -135,7 +65,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  
  	/* Free Rxdesc ring descriptor */
  	dma_free_coherent(dev, (sizeof(struct edma_rxdesc_pri)
-@@ -573,6 +603,9 @@
+@@ -573,6 +563,9 @@
  	struct edma_ring_info *rxfill = hw_info->rxfill;
  	struct edma_ring_info *rx = hw_info->rx;
  	u32 ring_idx, alloc_size, buf_len;
@@ -145,7 +75,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  
  	/* Set buffer allocation size */
  	if (edma_ctx->rx_buf_size) {
-@@ -602,6 +635,8 @@
+@@ -602,6 +595,8 @@
  		rxfill_ring->alloc_size = alloc_size;
  		rxfill_ring->buf_len = buf_len;
  		rxfill_ring->page_mode = edma_ctx->rx_page_mode;
@@ -154,7 +84,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  
  		ret = edma_cfg_rx_fill_ring_dma_alloc(rxfill_ring);
  		if (ret) {
-@@ -670,7 +705,7 @@
+@@ -670,7 +665,7 @@
  	return -ENOMEM;
  }
  
@@ -163,7 +93,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  {
  	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
  	struct regmap *regmap = ppe_dev->regmap;
-@@ -683,7 +718,11 @@
+@@ -683,7 +678,11 @@
  	reg = EDMA_BASE_OFFSET + EDMA_REG_RXFILL_RING_SIZE(rxfill_ring->ring_id);
  	regmap_write(regmap, reg, ring_sz);
  
@@ -176,7 +106,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  }
  
  static void edma_cfg_rx_desc_ring_flow_control(u32 threshold_xoff, u32 threshold_xon)
-@@ -762,8 +801,10 @@
+@@ -762,8 +761,10 @@
  	edma_ctx->rx_rings = kzalloc((sizeof(*edma_ctx->rx_rings) *
  					 rx->num_rings),
  					 GFP_KERNEL);
@@ -188,7 +118,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  
  	pr_debug("RxDesc:%u rx (%u-%u) RxFill:%u (%u-%u)\n",
  		 rx->num_rings, rx->ring_start,
-@@ -771,7 +812,8 @@
+@@ -771,7 +772,8 @@
  		 rxfill->num_rings, rxfill->ring_start,
  		 (rxfill->ring_start + rxfill->num_rings - 1));
  
@@ -198,7 +128,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  		pr_err("Error in setting up Rx rings\n");
  		goto rx_rings_setup_fail;
  	}
-@@ -793,7 +835,7 @@
+@@ -793,7 +795,7 @@
  	kfree(edma_ctx->rxfill_rings);
  	edma_ctx->rxfill_rings = NULL;
  
@@ -207,12 +137,12 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  }
  
  /**
-@@ -808,13 +850,12 @@
+@@ -808,13 +810,12 @@
  	struct edma_ring_info *rx = hw_info->rx;
  	u32 i;
  
 -	/* Free RxFill ring descriptors */
-+	/* Returned RXDESC buffers still belong to their RXFILL pool. */
++	/* Drain returned descriptors before their owning fill rings. */
 +	for (i = 0; i < rx->num_rings; i++)
 +		edma_cfg_rx_desc_ring_cleanup(&edma_ctx->rx_rings[i]);
 +
@@ -225,7 +155,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  
  	kfree(edma_ctx->rxfill_rings);
  	kfree(edma_ctx->rx_rings);
-@@ -833,9 +874,13 @@
+@@ -833,9 +834,13 @@
  	struct edma_ring_info *rxfill = hw_info->rxfill;
  	struct edma_ring_info *rx = hw_info->rx;
  	u32 i;
@@ -242,82 +172,51 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  
  	for (i = 0; i < rx->num_rings; i++)
  		edma_cfg_rx_desc_ring_configure(&edma_ctx->rx_rings[i]);
-@@ -960,6 +1005,8 @@
- 			napi_disable(&rxdesc_ring->napi);
- 			rxdesc_ring->napi_enabled = false;
- 		}
-+		if (rxdesc_ring->rxfill->pool && !rxdesc_ring->rxfill->shared)
-+			page_pool_disable_direct_recycling(rxdesc_ring->rxfill->pool);
- 		netif_napi_del(&rxdesc_ring->napi);
- 		rxdesc_ring->napi_added = false;
- 	}
-@@ -990,6 +1037,9 @@
+@@ -946,7 +951,18 @@
+ {
+ 	struct edma_hw_info *hw_info = edma_ctx->hw_info;
+ 	struct edma_ring_info *rx = hw_info->rx;
++	struct edma_ring_info *rxfill = hw_info->rxfill;
+ 	u32 i;
++
++	/* Prevent callbacks or a final NAPI poll from rearming a timer
++	 * once its RXDESC owner is being removed.
++	 */
++	for (i = 0; i < rxfill->num_rings; i++) {
++		struct edma_rxfill_ring *ring = &edma_ctx->rxfill_rings[i];
++
++		if (ring->retry_rxdesc)
++			timer_shutdown_sync(&ring->refill_timer);
++	}
+ 
+ 	for (i = 0; i < rx->num_rings; i++) {
+ 		struct edma_rxdesc_ring *rxdesc_ring;
+@@ -990,6 +1006,11 @@
  
  		netif_napi_add_weight(edma_ctx->dummy_dev, &rxdesc_ring->napi,
  				      edma_rx_napi_poll, hw_info->napi_budget_rx);
-+		if (rxdesc_ring->rxfill->pool && !rxdesc_ring->rxfill->shared)
-+			page_pool_enable_direct_recycling(rxdesc_ring->rxfill->pool,
-+							  &rxdesc_ring->napi);
++		if (!rxdesc_ring->rxfill->retry_rxdesc) {
++			rxdesc_ring->rxfill->retry_rxdesc = rxdesc_ring;
++			timer_setup(&rxdesc_ring->rxfill->refill_timer,
++				    edma_rx_refill_retry, 0);
++		}
  		rxdesc_ring->napi_added = true;
  	}
  
 --- a/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
 +++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
-@@ -21,24 +21,77 @@
+@@ -21,24 +21,34 @@
  #include "ppe.h"
  #include "ppe_regs.h"
  
-+/* The pool owns the DMA mapping. The skb owns the page after build_skb;
-+ * the ordinary skb destructor returns the page, including on TX completion.
-+ */
-+static struct sk_buff *edma_rx_pool_skb(struct edma_rxfill_ring *ring,
-+					dma_addr_t *addr, bool napi)
-+{
-+	struct sk_buff *skb;
-+	struct page *page;
-+	dma_addr_t base;
-+
-+	page = page_pool_dev_alloc_pages(ring->pool);
-+	if (!page)
-+		return NULL;
-+
-+	base = page_pool_get_dma_addr(page);
-+	if (base > U32_MAX - EDMA_RX_POOL_HEADROOM ||
-+	    ring->buf_len - 1 > U32_MAX - base - EDMA_RX_POOL_HEADROOM)
-+		goto put_page;
-+
-+	if (napi)
-+		skb = napi_build_skb(page_address(page), ring->skb_size);
-+	else
-+		skb = build_skb(page_address(page), ring->skb_size);
-+	if (!skb)
-+		goto put_page;
-+
-+	skb_reserve(skb, EDMA_RX_POOL_HEADROOM);
-+	skb->truesize = SKB_TRUESIZE(SKB_WITH_OVERHEAD(ring->pool_size));
-+	skb_mark_for_recycle(skb);
-+	*addr = base + EDMA_RX_POOL_HEADROOM;
-+	return skb;
-+
-+put_page:
-+	page_pool_put_full_page(ring->pool, page, false);
-+	return NULL;
-+}
-+
-+void edma_rx_release_dma(struct edma_rxfill_ring *ring, struct sk_buff *skb,
-+			 dma_addr_t addr, u32 received)
++void edma_rx_release_dma(struct edma_rxfill_ring *ring, dma_addr_t addr)
 +{
 +	struct device *dev = edma_ctx->ppe_dev->dev;
 +
-+	if (ring->pool) {
-+		/* Do not unmap a page-pool mapping on receive or teardown. */
-+		if (received)
-+			page_pool_dma_sync_for_cpu(ring->pool,
-+						   virt_to_head_page(skb->head),
-+						   0, min(received, ring->buf_len));
-+	} else if (ring->page_mode) {
++	if (ring->page_mode)
 +		dma_unmap_page(dev, addr, PAGE_SIZE, DMA_FROM_DEVICE);
-+	}
++	else
++		dma_unmap_single(dev, addr, ring->buf_len, DMA_FROM_DEVICE);
 +}
 +
  static int edma_rx_alloc_buffer_list(struct edma_rxfill_ring *rxfill_ring, int alloc_count)
@@ -342,55 +241,41 @@ segment lengths and preserve scattered-frame ownership across wraparound.
 -	start_idx = prod_idx;
 -	dma_map_size = rx_alloc_size - EDMA_RX_SKB_HEADROOM - NET_IP_ALIGN;
 +	alloc_count += rxfill_ring->refill_debt;
-+	rxfill_ring->refill_debt = alloc_count;
++	WRITE_ONCE(rxfill_ring->refill_debt, alloc_count);
  
  	while (likely(alloc_count--)) {
  		dma_addr_t buff_addr;
-@@ -47,7 +100,11 @@
+@@ -47,7 +57,7 @@
  
  		rxfill_desc = EDMA_RXFILL_DESC(rxfill_ring, prod_idx);
  
 -		skb = dev_alloc_skb(rx_alloc_size);
-+		if (likely(!page_mode))
-+			skb = edma_rx_pool_skb(rxfill_ring, &buff_addr,
-+					       in_serving_softirq());
-+		else
-+			skb = dev_alloc_skb(rxfill_ring->alloc_size);
++		skb = dev_alloc_skb(rxfill_ring->alloc_size);
  		if (unlikely(!skb)) {
  			u64_stats_update_begin(&rxfill_stats->syncp);
  			++rxfill_stats->alloc_failed;
-@@ -55,17 +112,8 @@
- 			break;
- 		}
+@@ -58,7 +68,7 @@
+ 		skb_reserve(skb, EDMA_RX_SKB_HEADROOM + NET_IP_ALIGN);
  
--		skb_reserve(skb, EDMA_RX_SKB_HEADROOM + NET_IP_ALIGN);
--
--		if (likely(!page_mode)) {
+ 		if (likely(!page_mode)) {
 -			buff_addr = dma_map_single(dev, skb->data, dma_map_size, DMA_FROM_DEVICE);
--			if (dma_mapping_error(dev, buff_addr)) {
--				dev_dbg(dev, "edma_context:%pK Unable to dma for non page mode",
--					edma_ctx);
--				dev_kfree_skb_any(skb);
--				break;
--			}
--		} else {
-+		if (unlikely(page_mode)) {
-+			skb_reserve(skb, EDMA_RX_SKB_HEADROOM + NET_IP_ALIGN);
- 			pg = alloc_page(GFP_ATOMIC);
- 			if (unlikely(!pg)) {
- 				u64_stats_update_begin(&rxfill_stats->syncp);
-@@ -110,6 +158,10 @@
++			buff_addr = dma_map_single(dev, skb->data, buf_len, DMA_FROM_DEVICE);
+ 			if (dma_mapping_error(dev, buff_addr)) {
+ 				dev_dbg(dev, "edma_context:%pK Unable to dma for non page mode",
+ 					edma_ctx);
+@@ -110,6 +120,11 @@
  		rxfill_ring->prod_idx = prod_idx;
  	}
  
-+	rxfill_ring->refill_debt -= num_alloc;
++	WRITE_ONCE(rxfill_ring->refill_debt,
++		   rxfill_ring->refill_debt - num_alloc);
 +	if (rxfill_ring->shared)
 +		spin_unlock_bh(&rxfill_ring->lock);
 +
  	return num_alloc;
  }
  
-@@ -150,8 +202,7 @@
+@@ -150,8 +165,7 @@
  }
  
  static void edma_rx_process_last_segment(struct edma_rxdesc_ring *rxdesc_ring,
@@ -400,7 +285,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  {
  	bool page_mode = rxdesc_ring->rxfill->page_mode;
  	struct edma_port_pcpu_stats *pcpu_stats;
-@@ -159,45 +210,24 @@
+@@ -159,45 +173,24 @@
  	struct edma_port_priv *port_dev;
  	struct sk_buff *skb_head;
  	struct net_device *dev;
@@ -449,7 +334,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  
  		u64_stats_update_begin(&rx_stats->syncp);
  		rx_stats->rx_nr_frag_headroom_err++;
-@@ -205,6 +235,7 @@
+@@ -205,6 +198,7 @@
  
  		return;
  	}
@@ -457,7 +342,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  
  	u64_stats_update_begin(&rx_stats->syncp);
  	rx_stats->rx_pkts++;
-@@ -226,7 +257,7 @@
+@@ -226,7 +220,7 @@
  
  	rxdesc_ring->head = NULL;
  	rxdesc_ring->last = NULL;
@@ -466,7 +351,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  }
  
  static void edma_rx_handle_frag_list(struct edma_rxdesc_ring *rxdesc_ring,
-@@ -243,7 +274,7 @@
+@@ -243,7 +237,7 @@
  		skb_put(skb, pkt_length);
  		rxdesc_ring->head = skb;
  		rxdesc_ring->last = NULL;
@@ -475,7 +360,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  
  		return;
  	}
-@@ -270,7 +301,7 @@
+@@ -270,7 +264,7 @@
  	if (EDMA_RXDESC_MORE_BIT_GET(rxdesc_pri))
  		return;
  
@@ -484,7 +369,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  }
  
  static void edma_rx_handle_nr_frags(struct edma_rxdesc_ring *rxdesc_ring,
-@@ -285,12 +316,13 @@
+@@ -285,12 +279,13 @@
  		 edma_ctx, skb, pkt_length);
  
  	if (!(rxdesc_ring->head)) {
@@ -499,7 +384,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  
  		return;
  	}
-@@ -312,7 +344,7 @@
+@@ -312,7 +307,7 @@
  	if (EDMA_RXDESC_MORE_BIT_GET(rxdesc_pri))
  		return;
  
@@ -508,7 +393,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  }
  
  static bool edma_rx_handle_linear_packets(struct edma_rxdesc_ring *rxdesc_ring,
-@@ -342,18 +374,14 @@
+@@ -342,18 +337,14 @@
  	frag = &skb_shinfo(skb)->frags[0];
  	skb_add_rx_frag(skb, 0, skb_frag_page(frag), 0, pkt_length, PAGE_SIZE);
  
@@ -530,7 +415,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  	__skb_pull(skb, EDMA_RXDESC_DATA_OFFSET_GET(rxdesc_pri));
  
  	/* Check Rx checksum offload status. */
-@@ -385,7 +413,7 @@
+@@ -385,7 +376,7 @@
  	u32 src_info = EDMA_RXDESC_SRC_INFO_GET(rxdesc_pri);
  	struct edma_hw_info *hw_info = edma_ctx->hw_info;
  	struct net_device *ndev = NULL;
@@ -539,7 +424,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  
  	/* Check src_info. */
  	if (likely((src_info & EDMA_RXDESC_SRCINFO_TYPE_MASK)
-@@ -440,16 +468,32 @@
+@@ -440,16 +431,32 @@
  	return NULL;
  }
  
@@ -575,7 +460,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  	u32 work_to_do, work_done = 0;
  	struct sk_buff *next_skb;
  	u32 work_leftover, reg;
-@@ -472,7 +516,6 @@
+@@ -472,7 +479,6 @@
  		work_to_do = budget;
  
  	rxdesc_ring->work_leftover -= work_to_do;
@@ -583,7 +468,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  	next_rxdesc_pri = EDMA_RXDESC_PRI_DESC(rxdesc_ring, cons_idx);
  
  	/* Get opaque from RXDESC. */
-@@ -484,29 +527,33 @@
+@@ -484,29 +490,33 @@
  		struct net_device *ndev;
  		struct sk_buff *skb;
  		dma_addr_t dma_addr;
@@ -600,7 +485,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
 -		else
 -			dma_unmap_page(dev, dma_addr, PAGE_SIZE, DMA_FROM_DEVICE);
 +		len = EDMA_RXDESC_PACKET_LEN_GET(rxdesc_pri);
-+		edma_rx_release_dma(rxdesc_ring->rxfill, skb, dma_addr, len);
++		edma_rx_release_dma(rxdesc_ring->rxfill, dma_addr);
  
  		/* Update consumer index. */
  		cons_idx = (cons_idx + 1) & EDMA_RX_RING_SIZE_MASK;
@@ -625,7 +510,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  				goto next_rx_desc;
  			}
  
-@@ -516,9 +563,6 @@
+@@ -516,9 +526,6 @@
  
  			/* Handle linear packets. */
  			if (likely(!EDMA_RXDESC_MORE_BIT_GET(rxdesc_pri))) {
@@ -635,7 +520,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  				if (unlikely(!
  					     edma_rx_handle_linear_packets(rxdesc_ring,
  									   rxdesc_pri, skb)))
-@@ -527,8 +571,6 @@
+@@ -527,8 +534,6 @@
  				goto next_rx_desc;
  			}
  		}
@@ -644,51 +529,94 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  
  		/* Handle scatter frame processing for first/middle/last segments. */
  		page_mode ? edma_rx_handle_nr_frags(rxdesc_ring, rxdesc_pri, skb) :
+@@ -560,6 +565,17 @@
+ 	}
+ 
+ 	return work_done;
++}
++
++/* Only the NAPI consumer may refill at runtime. The timer merely schedules
++ * a mapped consumer, using the same interrupt masking as an actual RX IRQ.
++ */
++void edma_rx_refill_retry(struct timer_list *timer)
++{
++	struct edma_rxfill_ring *ring = timer_container_of(ring, timer, refill_timer);
++
++	if (READ_ONCE(ring->refill_debt))
++		edma_rx_handle_irq(0, ring->retry_rxdesc);
+ }
+ 
+ /**
+@@ -579,6 +595,13 @@
+ 	int work_done = 0;
+ 	u32 status, reg;
+ 
++	/* A zero-budget poll must not use RX APIs. */
++	if (!budget)
++		return 0;
++
++	if (unlikely(READ_ONCE(rxdesc_ring->rxfill->refill_debt)))
++		edma_rx_alloc_buffer_list(rxdesc_ring->rxfill, 0);
++
+ 	do {
+ 		work_done += edma_rx_reap(rxdesc_ring, budget - work_done);
+ 		if (likely(work_done >= budget))
+@@ -590,10 +613,16 @@
+ 		status = status & EDMA_RXDESC_RING_INT_STATUS_MASK;
+ 	} while (likely(status));
+ 
+-	napi_complete(napi);
+-
+-	reg = EDMA_BASE_OFFSET + EDMA_REG_RXDESC_INT_MASK(rxdesc_ring->ring_id);
+-	regmap_write(regmap, reg, edma_ctx->intr_info.intr_mask_rx);
++	/* If the ring is empty, there may never be another RX interrupt.
++	 * Retry after one timer tick rather than spinning NAPI on OOM.
++	 */
++	if (unlikely(READ_ONCE(rxdesc_ring->rxfill->refill_debt)))
++		timer_reduce(&rxdesc_ring->rxfill->refill_timer, jiffies + 1);
++
++	if (napi_complete_done(napi, work_done)) {
++		reg = EDMA_BASE_OFFSET + EDMA_REG_RXDESC_INT_MASK(rxdesc_ring->ring_id);
++		regmap_write(regmap, reg, edma_ctx->intr_info.intr_mask_rx);
++	}
+ 
+ 	return work_done;
+ }
 --- a/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
 +++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
 @@ -6,6 +6,7 @@
  #define __EDMA_RX__
  
  #include <linux/netdevice.h>
-+#include <net/page_pool/helpers.h>
++#include <linux/timer.h>
  
  #define EDMA_RXFILL_RING_PER_CORE_MAX	1
  #define EDMA_RXDESC_RING_PER_CORE_MAX	1
-@@ -14,6 +15,7 @@
- #define EDMA_RX_MAX_PROCESS		32
- 
- #define EDMA_RX_SKB_HEADROOM		128
-+#define EDMA_RX_POOL_HEADROOM		(NET_SKB_PAD + EDMA_RX_SKB_HEADROOM + NET_IP_ALIGN)
- #define EDMA_RX_QUEUE_START		0
- #define EDMA_RX_BUFFER_SIZE		1984
- #define EDMA_MAX_CORE			4
-@@ -233,6 +235,12 @@
+@@ -233,6 +234,11 @@
   * @dma: Descriptor ring physical address
   * @buf_len: Buffer length for rxfill descriptor
   * @page_mode: Page mode for Rx processing
-+ * @pool: RX linear-buffer page pool
-+ * @pool_size: Size of each pool allocation including skb shared info
-+ * @skb_size: Original skb allocation geometry within the pooled page
 + * @lock: Serializes allocation and publication for shared fill rings
 + * @shared: More than one RXDESC ring can refill this ring
 + * @refill_debt: Consumed buffers still awaiting replacement
++ * @refill_timer: Retry a starved RXFILL even without new RX interrupts
++ * @retry_rxdesc: Single NAPI owner used to retry this fill ring
   * @rx_fill_stats: Rx fill ring statistics
   */
  struct edma_rxfill_ring {
-@@ -244,6 +252,12 @@
+@@ -244,6 +250,11 @@
  	dma_addr_t dma;
  	u32 buf_len;
  	bool page_mode;
-+	struct page_pool *pool;
-+	u32 pool_size;
-+	u32 skb_size;
-+	spinlock_t lock; /* Protect shared RXFILL producer and pool */
++	spinlock_t lock; /* Protect shared RXFILL producer */
 +	bool shared;
 +	u32 refill_debt;
++	struct timer_list refill_timer;
++	struct edma_rxdesc_ring *retry_rxdesc;
  	struct edma_rxfill_stats rxfill_stats;
  };
  
-@@ -255,7 +269,7 @@
+@@ -255,7 +266,7 @@
   * @work_leftover: Leftover descriptors to be processed
   * @cons_idx: Ring consumer index
   * @pdesc: Primary descriptor ring virtual address
@@ -697,7 +625,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
   * @sdesc: Secondary descriptor ring virtual address
   * @rxdesc_stats: Rx descriptor ring statistics
   * @rxfill: RxFill ring used
-@@ -265,6 +279,7 @@
+@@ -265,6 +276,7 @@
   * @sdma: Secondary descriptor ring physical address
   * @head: Head of the skb list in case of scatter-gather frame
   * @last: Last skb of the skb list in case of scatter-gather frame
@@ -705,7 +633,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
   */
  struct edma_rxdesc_ring {
  	struct napi_struct napi;
-@@ -273,7 +288,7 @@
+@@ -273,7 +285,7 @@
  	u32 work_leftover;
  	u32 cons_idx;
  	struct edma_rxdesc_pri *pdesc;
@@ -714,7 +642,7 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  	struct edma_rxdesc_sec *sdesc;
  	struct edma_rxdesc_stats rxdesc_stats;
  	struct edma_rxfill_ring *rxfill;
-@@ -283,6 +298,7 @@
+@@ -283,6 +295,7 @@
  	dma_addr_t sdma;
  	struct sk_buff *head;
  	struct sk_buff *last;
@@ -722,12 +650,12 @@ segment lengths and preserve scattered-frame ownership across wraparound.
  };
  
  extern int edma_rx_napi_budget;
-@@ -290,6 +306,8 @@
+@@ -290,6 +303,8 @@
  extern int edma_rx_mitigation_pkt_cnt;
  
  irqreturn_t edma_rx_handle_irq(int irq, void *ctx);
-+void edma_rx_release_dma(struct edma_rxfill_ring *ring, struct sk_buff *skb,
-+			 dma_addr_t addr, u32 received);
++void edma_rx_release_dma(struct edma_rxfill_ring *ring, dma_addr_t addr);
  int edma_rx_alloc_buffer(struct edma_rxfill_ring *rxfill_ring, int alloc_count);
  int edma_rx_napi_poll(struct napi_struct *napi, int budget);
++void edma_rx_refill_retry(struct timer_list *timer);
  #endif
