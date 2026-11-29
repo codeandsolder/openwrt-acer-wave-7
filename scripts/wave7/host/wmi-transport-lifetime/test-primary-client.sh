@@ -29,6 +29,7 @@ reconnect_datapath=0
 ap_irq_spread=0
 ap_aql=none
 ap_pmu=0
+ap_perf=0
 ap_load_series=0
 ap_rx_error_stats=0
 ap_pmu_dir=""
@@ -78,6 +79,7 @@ for arg in "$@"; do
         --reconnect-datapath) reconnect_datapath=1 ;;
         --ap-irq-spread) ap_irq_spread=1 ;;
         --ap-pmu) ap_pmu=1 ;;
+        --ap-perf) ap_perf=1 ;;
         --ap-load-series) ap_load_series=1 ;;
         --ap-rx-error-stats) ap_rx_error_stats=1 ;;
         --ap-aql-on|--ap-aql-off)
@@ -181,7 +183,9 @@ boundary_profiles=()
 if (( dhcp_boundaries )); then boundary_profiles+=(dhcp4); fi
 if (( icmp_boundaries )); then boundary_profiles+=(echo4); fi
 if (( ap_irq_spread && !dual_load )); then fail "IRQ profile requires isolated TCP load trial"; fi
-if (( ap_pmu && !dual_load )); then fail "PMU profile requires isolated TCP load trial"; fi
+if (( (ap_pmu || ap_perf) && !dual_load )); then fail "PMU profile requires isolated TCP load trial"; fi
+if (( ap_pmu && ap_perf )); then fail "PMU counters and sampling require separate trials"; fi
+if (( ap_perf && ${#bands[@]} != 1 )); then fail "perf sampling requires one band per trial"; fi
 if (( ap_load_series && !dual_load )); then fail "load series requires isolated TCP load trial"; fi
 if (( ap_rx_error_stats && !dual_load )); then fail "RX error statistics require isolated TCP load trial"; fi
 if [[ $ap_aql != none ]] && (( !dual_load )); then fail "AQL profile requires isolated TCP load trial"; fi
@@ -243,6 +247,15 @@ if (( ap_pmu )); then
         fail 'PMU observer pin'
     pmu_notes=$(jq -er '.kernel_notes_sha256 | select(test("^[a-f0-9]{64}$"))' "$manifest") ||
         fail 'PMU requires attested diagnostic kernel'
+fi
+if (( ap_perf )); then
+    perf_binary="$(dirname "$helper")/perf-arm64"
+    [[ -f $perf_binary && ! -L $perf_binary ]] || fail 'missing immutable perf sampler'
+    perf_hash=$(sha256sum "$perf_binary" | cut -d' ' -f1)
+    [[ $(cat "$(dirname "$helper")/perf-arm64.sha256") == "$perf_hash  perf-arm64" ]] ||
+        fail 'perf sampler pin'
+    pmu_notes=$(jq -er '.kernel_notes_sha256 | select(test("^[a-f0-9]{64}$"))' "$manifest") ||
+        fail 'perf requires attested diagnostic kernel'
 fi
 if (( ${#boundary_profiles[@]} )); then
     boundary_dir=$(dirname "$helper")
@@ -718,7 +731,7 @@ cleanup(){
     if [[ -n $ap_pmu_pid ]]; then wait "$ap_pmu_pid" || rc=1; fi
     if [[ -n $ap_series_pid ]]; then wait "$ap_series_pid" || rc=1; fi
     if [[ -n $ap_pmu_dir ]]; then
-        remote "set -eu; [ \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot' ]; rm -f '$ap_pmu_dir/pmu'; rmdir '$ap_pmu_dir'" || rc=1
+        remote "set -eu; [ \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot' ]; cd '$ap_pmu_dir'; rm -f pmu perf perf.data perf.record.log perf.header perf.samples perf.decode.log kallsyms kallsyms-after ctl ack; cd /; rmdir '$ap_pmu_dir'" || rc=1
     fi
     if [[ -n $ap_link_tool ]]; then
         remote "set -eu; [ \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot' ]; rm -f '$ap_link_tool/iw'; rmdir '$ap_link_tool'" || rc=1
@@ -759,6 +772,14 @@ if (( ap_pmu )); then
     [[ $ap_pmu_dir =~ ^/tmp/wave7-pmu[.][a-zA-Z0-9]{6}$ ]] || fail 'PMU temporary path'
     remote_stream "set -eu; cat > '$ap_pmu_dir/pmu'; [ \"\$(sha256sum '$ap_pmu_dir/pmu' | cut -d' ' -f1)\" = '$pmu_hash' ]; chmod 700 '$ap_pmu_dir/pmu'" < "$pmu_binary"
     printf '%s  pmu-counter-arm64\n' "$pmu_hash" > "$out/pmu-counter.sha256"
+fi
+if (( ap_perf )); then
+    [[ $(remote 'sha256sum /sys/kernel/notes') == "$pmu_notes  /sys/kernel/notes" ]] ||
+        fail 'perf running kernel identity'
+    ap_pmu_dir=$(remote 'mktemp -d /tmp/wave7-pmu.XXXXXX')
+    [[ $ap_pmu_dir =~ ^/tmp/wave7-pmu[.][a-zA-Z0-9]{6}$ ]] || fail 'perf temporary path'
+    remote_stream "set -eu; cat > '$ap_pmu_dir/perf'; [ \"\$(sha256sum '$ap_pmu_dir/perf' | cut -d' ' -f1)\" = '$perf_hash' ]; chmod 700 '$ap_pmu_dir/perf'" < "$perf_binary"
+    printf '%s  perf-arm64\n' "$perf_hash" > "$out/perf-arm64.sha256"
 fi
 active=1
 wyse "sudo -n bash $client/client-module-stack.sh $variant --activate" > "$out/client-activate.txt" 2>&1
@@ -833,6 +854,17 @@ for band in "${bands[@]}"; do
         until [[ -s $prefix.ap-pmu-profile.txt ]] && rg -qx "PMU_READY boot=$boot cpus=4 seconds=335" "$prefix.ap-pmu-profile.txt"; do
             kill -0 "$ap_pmu_pid" 2>/dev/null || fail 'PMU observer failed'
             (( SECONDS < deadline )) || fail 'PMU observer readiness timeout'
+            sleep .25
+        done
+    fi
+    if (( ap_perf )); then
+        remote_stream "sh -s -- '$ap_pmu_dir' '$boot'" < "$(dirname "$helper")/ap-perf-profile.sh" \
+            > "$prefix.ap-perf-profile.txt" 2>&1 &
+        ap_pmu_pid=$!
+        deadline=$((SECONDS + 20))
+        until [[ -s $prefix.ap-perf-profile.txt ]] && rg -q "^PERF_READY boot=$boot uptime=[0-9]+[.][0-9]+ period=5000000$" "$prefix.ap-perf-profile.txt"; do
+            kill -0 "$ap_pmu_pid" 2>/dev/null || fail 'perf sampler failed'
+            (( SECONDS < deadline )) || fail 'perf sampler readiness timeout'
             sleep .25
         done
     fi
@@ -1161,6 +1193,15 @@ for band in "${bands[@]}"; do
         wait "$ap_pmu_pid" || cases_failed=1
         ap_pmu_pid=''
         rg -qx 'PMU_END rc=0' "$prefix.ap-pmu-profile.txt" || cases_failed=1
+    fi
+    if (( ap_perf )); then
+        wait "$ap_pmu_pid" || cases_failed=1
+        ap_pmu_pid=''
+        rg -qx 'PERF_END rc=0' "$prefix.ap-perf-profile.txt" || cases_failed=1
+        for file in perf.data perf.record.log perf.header perf.samples perf.decode.log kallsyms; do
+            remote "set -eu; [ \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot' ]; cat '$ap_pmu_dir/$file'" \
+                > "$prefix.$file" || cases_failed=1
+        done
     fi
     if ! guard; then
         echo "AP_FAULT_AFTER_BAND_$band"

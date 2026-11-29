@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "BAND_LOAD_FAIL $*" >&2; exit 1; }
-[[ $# == 2 || $# == 3 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic]'
+[[ $# == 2 || $# == 3 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic | --pmu-diagnostic | --perf-diagnostic | --perf-irq-diagnostic]'
 run=$(realpath -e "$1")
 base=$(dirname "$(dirname "$run")")
 out=$(realpath -m "$2")
@@ -14,9 +14,17 @@ rate_diagnostic=0
 irq_diagnostic=0
 single_link=0
 tso_payload=none
+profile_args=()
 if [[ $# == 3 ]]; then
     if [[ $3 == --rate-diagnostic ]]; then
         rate_diagnostic=1
+    elif [[ $3 == --pmu-diagnostic ]]; then
+        single_link=1
+        profile_args=(--ap-pmu)
+    elif [[ $3 == --perf-diagnostic || $3 == --perf-irq-diagnostic ]]; then
+        single_link=1
+        profile_args=(--ap-perf)
+        if [[ $3 == --perf-irq-diagnostic ]]; then irq_diagnostic=1; fi
     elif [[ $3 == --single-link ]]; then
         single_link=1
     elif [[ $3 == --tso-payload=on || $3 == --tso-payload=off ]]; then
@@ -170,7 +178,7 @@ for id in "${ids[@]}"; do
     echo "START $id $(date -Is)"
     attest "$out/$id-before.txt"
     rc=0
-    bash "$h/wmi-transport-lifetime/test-primary-client.sh" "$run" --band="$select_band" --client-load "$variant" --ap-rx-error-stats --ap-load-series --ap-link-stats --ap-channel-survey --ap-reo-command-stats --ap-tx-attempt-stats "${rate_args[@]}" | tee "$out/$id.log" || rc=$?
+    bash "$h/wmi-transport-lifetime/test-primary-client.sh" "$run" --band="$select_band" --client-load "$variant" --ap-rx-error-stats --ap-load-series --ap-link-stats --ap-channel-survey --ap-reo-command-stats --ap-tx-attempt-stats "${rate_args[@]}" "${profile_args[@]}" | tee "$out/$id.log" || rc=$?
     a=$(sed -n 's/^PRIMARY_CLIENT_TEST_DIR=//p' "$out/$id.log" | tail -1)
     [[ "$a" == "$run"/client-ab-* && -d "$a" ]] || fail 'missing client archive'
     printf '%s\n' "$a" > "$out/$id-dir.txt"

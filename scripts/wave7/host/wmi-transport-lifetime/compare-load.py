@@ -133,7 +133,10 @@ def read_run(path, band):
                     iperf_source=result['source'], active_link_mask=result['active_link_mask'], kernel_ap=state['kernel'], radio_ap=state['radio'])
     if profile is not None:
         identity['band_profile'] = profile
+    if 'kernel_notes_sha256' in manifest:
+        identity['kernel_notes_sha256'] = manifest['kernel_notes_sha256']
     phases = {}
+    intervals = {}
     for mode in load.MODES:
         pre = Path(f'{prefix}.load-{mode}-ap-before.txt').read_text()
         post = Path(f'{prefix}.load-{mode}-ap-after.txt').read_text()
@@ -144,6 +147,7 @@ def read_run(path, band):
                         'AP geometry changed from preflight')
         d = load.compare(pre, post)
         require(d['radio']['boot'] == boot, 'phase boot mismatch')
+        intervals[mode] = (d['radio']['start_s'], d['radio']['end_s'])
         extra = d['extra']
         require('affinity' in extra, 'missing effective IRQ affinity')
         identity[f'affinity_{mode}'] = extra['affinity']
@@ -192,6 +196,17 @@ def read_run(path, band):
             phases[mode]['htt_tx'] = extra['htt_tx']
         if 'channel_survey' in extra:
             phases[mode]['channel_survey'] = extra['channel_survey']
+    pmu = Path(f'{prefix}.ap-pmu-profile.txt')
+    if pmu.exists():
+        require('kernel_notes_sha256' in manifest, 'PMU profile without diagnostic kernel')
+        report = module('pmu-profile').parse(pmu.read_text(), boot, intervals)
+        for mode, profile in report['phases'].items():
+            phases[mode]['pmu_profile'] = profile
+    if Path(f'{prefix}.ap-perf-profile.txt').exists():
+        require('kernel_notes_sha256' in manifest and not pmu.exists(), 'invalid perf diagnostic profile')
+        report = module('perf-hotspots').read(prefix, boot, intervals)
+        for mode, profile in report['phases'].items():
+            phases[mode]['perf_hotspots'] = profile
     identity['diagnostic_profiles'] = sorted(n.split('.ap-', 1)[1] for n in names
         if n.startswith(f'band-{band}.ap-') and
         (n.endswith('-profile.txt') or n.endswith('-series.txt')))
