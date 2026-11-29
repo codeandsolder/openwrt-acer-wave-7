@@ -31,7 +31,7 @@ def main():
     parse = one(tx, r'^static void\nath12k_wifi7_dp_tx_status_parse\(.*?^\}')
     ext = one(tx, r'^static void\nath12k_wifi7_hal_tx_cmd_ext_desc_setup\(.*?^\}')
     ext_buf = one(tx, r'^static void\nath12k_wifi7_hal_tx_ext_set_buffer\(.*?^\}')
-    unmap = one(common, r'^void ath12k_dp_tx_unmap_payload\(.*?^\}') + '\n' + one(common, r'^void ath12k_dp_tx_unmap\(.*?^\}')
+    unmap = one(common, r'^void ath12k_dp_tx_unmap\(.*?^\}')
     ext_structs = one(desc, r'^struct hal_tx_msdu_ext_buffer \{.*?^\};') + '\n' + one(desc, r'^struct hal_tx_msdu_ext_desc \{.*?^\};')
     handler = one(tx, r'^static void\nath12k_wifi7_dp_tx_complete_record\(.*?^\}')
     assert handler.index('ath12k_wifi7_tx_completion_is_release(') < handler.index('desc_va =')
@@ -78,17 +78,16 @@ struct ath12k_link_vif { int link_stats_lock; struct { unsigned tx_completed; } 
 struct ath12k_vif { struct ath12k_link_vif *link[4]; };
 struct ieee80211_vif { struct ath12k_vif priv; };
 struct ath12k_skb_cb { uintptr_t paddr; struct ieee80211_vif *vif; u8 link_id; };
-struct ath12k_tx_ext_cb { uintptr_t paddr, frags[5]; };
+struct ath12k_tx_ext { void *vaddr; uintptr_t paddr, frags[5]; unsigned nr_frags; };
 struct skb_shared_info { unsigned nr_frags, frags[5]; };
-struct sk_buff { unsigned len; struct ath12k_skb_cb cb; struct ath12k_tx_ext_cb ext_cb; struct skb_shared_info shinfo; };
-#define ATH12K_TX_EXT_CB(s) (&(s)->ext_cb)
+struct sk_buff { unsigned len; struct ath12k_skb_cb cb; struct skb_shared_info shinfo; };
 #define skb_shinfo(s) (&(s)->shinfo)
 #define skb_headlen(s) ((s)->len)
 #define skb_frag_size(f) (*(f))
 #define skb_is_nonlinear(s) ((s)->shinfo.nr_frags != 0)
 struct list_head { unsigned id; };
-struct ath12k_tx_desc_info { struct list_head list; struct sk_buff *skb,*skb_ext_desc; u8 mac_id,pool_id; };
-struct ath12k_tx_desc_params { struct sk_buff *skb,*skb_ext_desc; };
+struct ath12k_tx_desc_info { struct list_head list; struct sk_buff *skb; struct ath12k_tx_ext ext; u8 mac_id,pool_id; };
+struct ath12k_tx_desc_params { struct sk_buff *skb; struct ath12k_tx_ext ext; };
 struct ath12k_pdev_dp { struct ath12k_dp *dp; };
 struct ath12k_tx_completion_stats {
     unsigned tx_wbm_rel_source[HAL_WBM_REL_SRC_MODULE_MAX];
@@ -101,7 +100,7 @@ struct ath12k_dp {
     int tx_desc_lock[4];
     struct list_head tx_desc_free_list[4];
     struct ath12k_pdev_dp *dp_pdevs[3];
-    void *dev, *hw_params;
+    void *dev, *hw_params, *tx_ext_pool;
     struct {
         struct ath12k_tx_completion_stats tx_completion[4];
     } device_stats;
@@ -110,9 +109,10 @@ struct hal_tx_info { uint64_t paddr; unsigned data_len,encap_type,encrypt_type; 
 ''' + ext_structs + r'''
 struct hal_wbm_completion_ring_tx {u32 info0,info1,info2,info3; struct {u32 info0;} rate_stats;};
 struct hal_tx_status {enum hal_wbm_rel_src_module buf_rel_source; unsigned status,ppdu_id,peer_id,ack_rssi,flags,pkt_type,mcs,sgi,bw,tones,ofdma,try_cnt,attempt_class;};
-static unsigned moves,unmaps,ext_unmaps,ext_frees;
+static unsigned moves,unmaps,ext_frees;
 static bool in_rcu;
-static struct sk_buff *payload,*extension;
+static struct sk_buff *payload;
+static struct ath12k_tx_ext *extension;
 static void spin_lock_bh(int *lock) {assert(!*lock);*lock=1;}
 static void spin_unlock_bh(int *lock) {assert(*lock);*lock=0;}
 static int ath12k_hw_mac_id_to_pdev_id(void *hw,unsigned mac) {(void)hw;return mac==255?-1:(int)mac;}
@@ -120,10 +120,10 @@ static struct ath12k_pdev_dp *ath12k_dp_to_pdev_dp(struct ath12k_dp *dp,int id)
 {assert(in_rcu);return dp->dp_pdevs[id];}
 static void list_move_tail(struct list_head *node,struct list_head *head) {node->id=head->id;++moves;}
 static void dma_unmap_single(void *dev,uintptr_t addr,unsigned len,int dir)
-{assert(dev && dir==DMA_TO_DEVICE && in_rcu); if(len==payload->len){assert(addr==payload->cb.paddr);++unmaps;}else{assert(extension && len==extension->len && addr==extension->ext_cb.paddr);++ext_unmaps;}}
+{assert(dev && dir==DMA_TO_DEVICE && in_rcu); assert(len==payload->len && addr==payload->cb.paddr);++unmaps;}
 static void dma_unmap_page(void *dev, uintptr_t addr, unsigned len, int dir)
 { (void)dev; (void)addr; (void)len; (void)dir; assert(0); }
-static void dev_kfree_skb_any(struct sk_buff *s) {if(s){assert(s==extension);++ext_frees;}}
+static void dma_pool_free(void *pool,void *vaddr,uintptr_t addr) {assert(pool && extension && vaddr==extension->vaddr && addr==extension->paddr);++ext_frees;}
 #define ATH12K_SKB_CB(s) (&(s)->cb)
 #define rcu_dereference(p) (assert(in_rcu),(p))
 static struct ath12k_vif *ath12k_vif_to_ahvif(struct ieee80211_vif *vif) {return &vif->priv;}
@@ -131,7 +131,7 @@ static struct ath12k_vif *ath12k_vif_to_ahvif(struct ieee80211_vif *vif) {return
 int main(void)
 {
     struct ath12k_base ab={0};
-    struct ath12k_dp dp={.ab=&ab,.dev=&dp};
+    struct ath12k_dp dp={.ab=&ab,.dev=&dp,.tx_ext_pool=&dp};
     struct ath12k_pdev_dp radios[3];
     unsigned cases=0;
     for(unsigned i=0;i<4;i++)dp.tx_desc_free_list[i].id=i+10;
@@ -163,7 +163,7 @@ int main(void)
     for(unsigned published=0;published<2;published++)
     for(unsigned ext=0;ext<2;ext++){
         struct sk_buff data={.len=1514},extra={.len=32};
-        struct ath12k_tx_desc_info desc={.list={99},.skb=published?&data:NULL,.skb_ext_desc=published&&ext?&extra:NULL,.mac_id=mac,.pool_id=pool};
+        struct ath12k_tx_desc_info desc={.list={99},.skb=published?&data:NULL,.ext={.vaddr=published&&ext?&extra:NULL},.mac_id=mac,.pool_id=pool};
         struct ath12k_tx_desc_params out={0};
         for(unsigned i=0;i<3;i++)dp.dp_pdevs[i]=(mask&BIT(i))?&radios[i]:NULL;
         moves=0;in_rcu=true;
@@ -171,11 +171,11 @@ int main(void)
         assert(ath12k_dp_tx_take_completed(&dp,&desc,&out)==(success?&radios[mac]:NULL));
         assert(moves==success);
         if(success){
-            assert(out.skb==&data && out.skb_ext_desc==(ext?&extra:NULL));
-            assert(!desc.skb && !desc.skb_ext_desc && desc.list.id==pool+10);
+            assert(out.skb==&data && out.ext.vaddr==(ext?&extra:NULL));
+            assert(!desc.skb && !desc.ext.vaddr && desc.list.id==pool+10);
             assert(!ath12k_dp_tx_take_completed(&dp,&desc,&out) && moves==1);
         }else{
-            assert(desc.skb==(published?&data:NULL) && desc.skb_ext_desc==(published&&ext?&extra:NULL) && desc.list.id==99);
+            assert(desc.skb==(published?&data:NULL) && desc.ext.vaddr==(published&&ext?&extra:NULL) && desc.list.id==99);
             assert(!out.skb);
         }
         assert(!dp.tx_desc_lock[pool]);in_rcu=false;
@@ -189,12 +189,12 @@ int main(void)
         struct ath12k_link_vif link={0};
         struct ieee80211_vif vif={0};
         vif.priv.link[2]=link_present?&link:NULL;
-        struct sk_buff data={.len=1514,.cb={.paddr=zero?0:0x1000,.vif=vif_present?&vif:NULL,.link_id=2}},extra={.len=32,.ext_cb={.paddr=zero?0x2000:0}};
-        struct ath12k_tx_desc_params out={&data,ext?&extra:NULL};
+        struct sk_buff data={.len=1514,.cb={.paddr=zero?0:0x1000,.vif=vif_present?&vif:NULL,.link_id=2}},extra={.len=32};
+        struct ath12k_tx_desc_params out={.skb=&data,.ext={.vaddr=ext?&extra:NULL,.paddr=zero?0x2000:0}};
         memset(&dp.device_stats,0,sizeof(dp.device_stats));
-        payload=&data;extension=&extra;unmaps=ext_unmaps=ext_frees=0;in_rcu=true;
+        payload=&data;extension=&out.ext;unmaps=ext_frees=0;in_rcu=true;
         ath12k_wifi7_tx_retire(&radios[0],&out,ring);
-        assert(unmaps==1 && ext_unmaps==ext && ext_frees==ext);
+        assert(unmaps==1 && ext_frees==ext);
         assert(link.link_stats.tx_completed==(vif_present&&link_present));
         for(unsigned i=0;i<4;i++)assert(dp.device_stats.tx_completion[i].completed==(i==ring));
         in_rcu=false;++cases;

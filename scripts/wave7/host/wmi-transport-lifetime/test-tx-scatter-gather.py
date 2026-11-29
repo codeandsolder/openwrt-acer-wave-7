@@ -23,26 +23,31 @@ def main():
     tx = (root / 'wifi7/dp_tx.c').read_text()
     common = (root / 'dp_tx.c').read_text()
     desc = (root / 'wifi7/hal_desc.h').read_text()
-    core = (root / 'core.h').read_text()
+    core = (root / 'dp.h').read_text()
     defines = '\n'.join(re.findall(r'^#define HAL_TX_MSDU_EXT_INFO[01]_[^\n]+', desc, re.M))
     defines += '\n' + one(core, r'^#define ATH12K_TX_EXT_MAX_FRAGS [0-9]+$')
     structs = '\n'.join(one(desc, rf'^struct {name} \{{.*?^\}};') for name in
                         ('hal_tx_msdu_ext_buffer', 'hal_tx_msdu_ext_desc'))
-    ext_cb = one(core, r'^struct ath12k_tx_ext_cb \{.*?^\};')
+    ext_cb = one(core, r'^struct ath12k_tx_ext \{.*?^\};')
+    defines += '\n' + one(core, r'^#define ATH12K_TX_EXT_SIZE [0-9]+$')
     helpers = '\n'.join(one(tx, rf'^static (?:void|bool)\s+{name}\(.*?^\}}') for name in
                         ('ath12k_wifi7_hal_tx_ext_set_buffer',
                          'ath12k_wifi7_hal_tx_cmd_ext_desc_setup',
                          'ath12k_wifi7_tx_sg_eligible'))
     helpers += '\n' + '\n'.join(one(common, rf'^void {name}\(.*?^\}}') for name in
-                                  ('ath12k_dp_tx_unmap_payload', 'ath12k_dp_tx_unmap'))
-    map_loop = one(tx, r'^\t\twhile \(sg && mapped_frags < skb_shinfo\(skb\)->nr_frags\) \{.*?^\t\t\}')
+                                  ('ath12k_dp_tx_unmap',))
+    prepare = one(tx, r'^\tif \(msdu_ext_desc \|\| sg\) \{.*?^\t\}')
+    metadata = one(tx, r'^static void\s+ath12k_wifi7_dp_prepare_htt_metadata\(.*?^\}')
+    defines += '\n' + '\n'.join(re.findall(r'^#define HAL_TX_MSDU_METADATA_INFO0_[^\n]+', desc, re.M))
+    structs += '\n' + one(desc, r'^struct hal_tx_msdu_metadata \{.*?^\} __packed;')
     submit = one(tx, r'^int ath12k_wifi7_dp_tx\(.*?^\}')
     assert submit.index('skb_linearize(skb)') < submit.index('ath12k_dp_tx_assign_buffer(')
-    assert submit.index('skb_frag_dma_map(') < submit.index('ti.paddr = dma_map_single(dp->dev, skb_ext_desc->data,')
-    assert submit.index('ATH12K_TX_EXT_CB(skb_ext_desc)->paddr = ti.paddr;') < submit.index('tcl_ring_sel:')
-    assert submit.index('ath12k_dp_tx_unmap_payload(dp, skb, skb_ext_desc, mapped_frags);') < submit.index('kfree_skb(skb_ext_desc);')
-    assert 'ath12k_dp_tx_unmap(dp, skb, tx_desc_info->skb_ext_desc);' in (root / 'dp.c').read_text()
-    assert 'ath12k_dp_tx_unmap(dp, skb, params->skb_ext_desc);' in tx
+    assert submit.index('dma_pool_zalloc(') < submit.index('skb_frag_dma_map(') < submit.index('tcl_ring_sel:')
+    assert submit.index('ti.paddr = ext.paddr;') < submit.index('tcl_ring_sel:')
+    assert submit.index('tx_desc->ext = ext;') < submit.index('atomic_inc(&dp_pdev->num_tx_pending);')
+    assert 'ath12k_dp_tx_unmap(dp, skb, &ext);' in submit
+    assert 'ath12k_dp_tx_unmap(dp, skb, &tx_desc_info->ext);' in (root / 'dp.c').read_text()
+    assert 'ath12k_dp_tx_unmap(dp, skb, &params->ext);' in tx
     code = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -61,6 +66,11 @@ typedef uint64_t dma_addr_t;
 #define DMA_TO_DEVICE 1
 #define U16_MAX UINT16_MAX
 #define ETH_HLEN 14
+#define __packed __attribute__((packed))
+#define ALIGN(x,a) (((x)+(a)-1)&~((a)-1))
+#define HTT_META_DATA_ALIGNMENT 8
+#define GFP_ATOMIC 1
+#define HAL_TCL_DESC_TYPE_EXT_DESC 1
 #define ATH12K_FLAG_RAW_MODE 0
 #define ATH12K_SKB_HW_80211_ENCAP BIT(1)
 #define HAL_TCL_ENCAP_TYPE_ETHERNET 2
@@ -75,21 +85,30 @@ struct sk_buff {
     bool frag_list;
     struct skb_shared_info shinfo;
     struct ath12k_skb_cb cb;
-    struct ath12k_tx_ext_cb ext_cb;
 };
 #define skb_shinfo(s) (&(s)->shinfo)
 #define skb_headlen(s) ((s)->headlen)
 #define skb_has_frag_list(s) ((s)->frag_list)
 #define skb_frag_size(f) ((f)->len)
 #define ATH12K_SKB_CB(s) (&(s)->cb)
-#define ATH12K_TX_EXT_CB(s) (&(s)->ext_cb)
 struct ath12k_hw_params { bool supports_tx_sg; unsigned iova_mask; };
 struct ath12k_base { unsigned dev_flags; };
-struct ath12k_dp { struct ath12k_hw_params *hw_params; struct ath12k_base *ab; void *dev; };
+struct ath12k_dp { struct ath12k_hw_params *hw_params; struct ath12k_base *ab; void *dev, *tx_ext_pool; };
 struct ath12k_dp_vif { unsigned tx_encap_type; };
-struct hal_tx_info { dma_addr_t paddr; unsigned data_len, encap_type, encrypt_type; };
-static struct sk_buff *payload, *extension;
-static unsigned maps, fail_at, page_unmaps, head_unmaps, ext_unmaps, frees;
+struct hal_tx_info { dma_addr_t paddr; unsigned data_len, encap_type, encrypt_type, type; };
+static struct sk_buff *payload;
+static unsigned maps, fail_at, page_unmaps, head_unmaps, frees, allocations;
+static bool pool_ok;
+static dma_addr_t pool_dma;
+static union { struct hal_tx_msdu_ext_desc desc; unsigned char bytes[ATH12K_TX_EXT_SIZE]; } block;
+static void *dma_pool_zalloc(void *pool,int flags,dma_addr_t *addr){
+    assert(pool&&flags==GFP_ATOMIC);allocations++;
+    if(!pool_ok)return NULL;
+    *addr=pool_dma;memset(&block,0,sizeof(block));return &block;
+}
+static void dma_pool_free(void *pool,void *vaddr,dma_addr_t addr){
+    assert(pool&&vaddr==&block&&addr==pool_dma&&!frees);frees++;
+}
 static dma_addr_t skb_frag_dma_map(void *dev, skb_frag_t *frag,unsigned off,unsigned len,int dir) {
     assert(dev&&dir==DMA_TO_DEVICE&&!off&&len==frag->len);
     assert(frag==&payload->shinfo.frags[maps]);
@@ -103,24 +122,23 @@ static void dma_unmap_page(void *dev,dma_addr_t addr,unsigned len,int dir) {
 }
 static void dma_unmap_single(void *dev,dma_addr_t addr,unsigned len,int dir) {
     assert(dev&&dir==DMA_TO_DEVICE&&!frees);
-    if(len==payload->headlen){assert(addr==payload->cb.paddr);++head_unmaps;}
-    else {assert(extension&&len==extension->len&&addr==extension->ext_cb.paddr);++ext_unmaps;}
+    assert(len==payload->headlen&&addr==payload->cb.paddr);++head_unmaps;
 }
-static void dev_kfree_skb_any(struct sk_buff *s){if(s){assert(s==extension);++frees;}}
-''' + helpers + r'''
-static int map_and_retire(struct ath12k_dp *dp,struct sk_buff *skb,struct sk_buff *skb_ext_desc,
-                          struct hal_tx_msdu_ext_desc *msg,bool sg,bool ext_map_ok,bool ring_ok)
+''' + helpers + '\n' + metadata + r'''
+static int map_and_retire(struct ath12k_dp *dp,struct sk_buff *skb,
+                          bool sg,bool add_htt_metadata,bool ring_ok)
 {
-    unsigned mapped_frags=0;
+    struct ath12k_tx_ext ext={0};
+    struct hal_tx_info ti={.paddr=skb->cb.paddr,.data_len=skb->headlen,.encap_type=2,.encrypt_type=7};
+    struct hal_tx_msdu_ext_desc *msg;
+    bool msdu_ext_desc=!sg;
     int ret=0;
-''' + map_loop + r'''
-    if(!ext_map_ok){ret=-ENOMEM;goto fail_free_ext_skb;}
-    if(!ring_ok){dma_unmap_single(dp->dev,ATH12K_TX_EXT_CB(skb_ext_desc)->paddr,skb_ext_desc->len,DMA_TO_DEVICE);ret=-ENOMEM;goto fail_free_ext_skb;}
-    ath12k_dp_tx_unmap(dp,skb,skb_ext_desc);
-    return 0;
-fail_free_ext_skb:
-    ath12k_dp_tx_unmap_payload(dp,skb,skb_ext_desc,mapped_frags);
-    dev_kfree_skb_any(skb_ext_desc);
+''' + prepare + r'''
+    assert(ti.paddr==pool_dma&&ti.type==HAL_TCL_DESC_TYPE_EXT_DESC);
+    assert(ti.data_len==sizeof(*msg)+(add_htt_metadata?32:0));
+    if(!ring_ok){ret=-ENOMEM;goto fail_unmap_dma;}
+fail_unmap_dma:
+    ath12k_dp_tx_unmap(dp,skb,&ext);
     return ret;
 }
 int main(void)
@@ -130,7 +148,7 @@ int main(void)
     _Static_assert(sizeof(struct hal_tx_msdu_ext_buffer)==8,"stride");
     struct ath12k_hw_params hw={0};
     struct ath12k_base ab={0};
-    struct ath12k_dp dp={.hw_params=&hw,.ab=&ab,.dev=&dp};
+    struct ath12k_dp dp={.hw_params=&hw,.ab=&ab,.dev=&dp,.tx_ext_pool=&dp};
     struct ath12k_dp_vif vif={0};
     unsigned eligibility=0,mapping=0,encoding=0;
     for(unsigned flags=0;flags<64;flags++)
@@ -165,23 +183,41 @@ int main(void)
     for(unsigned ext_ok=0;ext_ok<2;ext_ok++)
     for(unsigned ring_ok=0;ring_ok<2;ring_ok++){
         struct sk_buff data={.headlen=64,.cb={.paddr=zero==0?0:0x1000},.shinfo={.nr_frags=nr}};
-        struct sk_buff ext={.len=72,.ext_cb={.paddr=zero==nr+1?0:0x2000}};
+        pool_dma=zero==nr+1?0:0x2000;
         for(unsigned i=0;i<nr;i++){
             data.shinfo.frags[i]=(skb_frag_t){.len=1514+i,.addr=zero==i+1?0:((uint64_t)(0x80+i)<<32)|(0x3000+i*4096)};
         }
-        struct hal_tx_msdu_ext_desc d={0};
-        payload=&data;extension=&ext;maps=page_unmaps=head_unmaps=ext_unmaps=frees=0;fail_at=fail;
+        payload=&data;maps=page_unmaps=head_unmaps=frees=allocations=0;fail_at=fail;pool_ok=ext_ok;
+        memset(&block,0,sizeof(block));
         bool success=fail==nr&&ext_ok&&ring_ok;
-        assert((map_and_retire(&dp,&data,&ext,&d,true,ext_ok,ring_ok)==0)==success);
-        assert(maps==(fail<nr?fail+1:nr)&&page_unmaps==fail&&head_unmaps==1&&frees==1);
-        assert(ext_unmaps==(fail==nr&&ext_ok));
-        for(unsigned i=0;i<fail;i++){
+        assert((map_and_retire(&dp,&data,true,false,ring_ok)==0)==success);
+        assert(allocations==1&&maps==(ext_ok?(fail<nr?fail+1:nr):0)&&page_unmaps==(ext_ok?fail:0)&&head_unmaps==1&&frees==ext_ok);
+        for(unsigned i=0;i<(ext_ok?fail:0);i++){
             skb_frag_t *f=&data.shinfo.frags[i];
-            assert(d.buf[i+1].info0==lower_32_bits(f->addr));
-            assert(d.buf[i+1].info1==(upper_32_bits(f->addr)|(f->len<<16)));
+            assert(block.desc.buf[i+1].info0==lower_32_bits(f->addr));
+            assert(block.desc.buf[i+1].info1==(upper_32_bits(f->addr)|(f->len<<16)));
         }
-        for(unsigned i=fail;i<5;i++)assert(!d.buf[i+1].info0&&!d.buf[i+1].info1);
+        for(unsigned i=ext_ok?fail:0;i<5;i++)assert(!block.desc.buf[i+1].info0&&!block.desc.buf[i+1].info1);
         ++mapping;
+    }
+    for(unsigned meta=0;meta<2;meta++)
+    for(unsigned alloc=0;alloc<2;alloc++)
+    for(unsigned ring=0;ring<2;ring++)
+    for(unsigned zero=0;zero<2;zero++){
+        struct sk_buff data={.headlen=64,.cb={.paddr=zero?0:0x1000}};
+        pool_dma=zero?0x2000:0;pool_ok=alloc;
+        payload=&data;maps=page_unmaps=head_unmaps=frees=allocations=0;
+        memset(&block,0,sizeof(block));
+        assert((map_and_retire(&dp,&data,false,meta,ring)==0)==(alloc&&ring));
+        assert(allocations==1&&maps==0&&page_unmaps==0&&head_unmaps==1&&frees==alloc);
+        if(alloc){
+            assert(block.desc.buf[0].info0==lower_32_bits(data.cb.paddr));
+            assert(block.desc.buf[0].info1==(64u<<16|0x3d00));
+            struct hal_tx_msdu_metadata *m=(void *)(block.bytes+72);
+            assert(m->info0==(meta?HAL_TX_MSDU_METADATA_INFO0_ENCRYPT_FLAG|HAL_TX_MSDU_METADATA_INFO0_HOST_TX_DESC_POOL:0));
+            for(unsigned i=76;i<104;i++)assert(!block.bytes[i]);
+        }
+        mapping++;
     }
     printf("TX_SG_PASS eligibility=%u encoding=%u mapping=%u\n",eligibility,encoding,mapping);
 }

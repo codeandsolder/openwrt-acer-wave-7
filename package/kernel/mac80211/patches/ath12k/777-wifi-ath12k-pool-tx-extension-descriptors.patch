@@ -1,0 +1,422 @@
+Subject: [PATCH] wifi: ath12k: pool TX extension descriptors
+
+Allocate coherent, 8-byte aligned extension descriptors that cannot cross
+a 4 KiB DMA boundary. Store explicit mapping ownership in the TX descriptor
+and retire it once on completion or unwind. Both SG and HTT metadata
+use the same allocation; the metadata remains at the original offset.
+This removes the per-frame extension skb and streaming DMA mapping.
+
+---
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -134,20 +134,6 @@
+ 	u8 link_id;
+ };
+ 
+-#define ATH12K_TX_EXT_MAX_FRAGS 5
+-
+-/* Extension skbs are private to the driver, not mac80211 TX skbs. */
+-struct ath12k_tx_ext_cb {
+-	dma_addr_t paddr;
+-	dma_addr_t frags[ATH12K_TX_EXT_MAX_FRAGS];
+-};
+-
+-static inline struct ath12k_tx_ext_cb *ATH12K_TX_EXT_CB(struct sk_buff *skb)
+-{
+-	BUILD_BUG_ON(sizeof(struct ath12k_tx_ext_cb) > sizeof(skb->cb));
+-	return (void *)skb->cb;
+-}
+-
+ struct ath12k_skb_rxcb {
+ 	dma_addr_t paddr;
+ 	bool is_first_msdu;
+--- a/drivers/net/wireless/ath/ath12k/dp.h
++++ b/drivers/net/wireless/ath/ath12k/dp.h
+@@ -340,10 +340,23 @@
+ 	   reserved	: 4;
+ };
+ 
++/* Six 8-byte buffer records, six control dwords, and optional aligned
++ * 28-byte HTT metadata. The pool must not cross a 4 KiB DMA boundary.
++ */
++#define ATH12K_TX_EXT_MAX_FRAGS 5
++#define ATH12K_TX_EXT_SIZE 104
++
++struct ath12k_tx_ext {
++	void *vaddr;
++	dma_addr_t paddr;
++	dma_addr_t frags[ATH12K_TX_EXT_MAX_FRAGS];
++	unsigned int nr_frags;
++};
++
+ struct ath12k_tx_desc_info {
+ 	struct list_head list;
+ 	struct sk_buff *skb;
+-	struct sk_buff *skb_ext_desc;
++	struct ath12k_tx_ext ext;
+ 	u32 desc_id; /* Cookie */
+ 	u8 mac_id;
+ 	u8 pool_id;
+@@ -351,7 +364,7 @@
+ 
+ struct ath12k_tx_desc_params {
+ 	struct sk_buff *skb;
+-	struct sk_buff *skb_ext_desc;
++	struct ath12k_tx_ext ext;
+ };
+ 
+ struct ath12k_spt_info {
+@@ -583,6 +596,7 @@
+ 	u32 rx_ppt_base;
+ 	struct ath12k_rx_desc_info **rxbaddr;
+ 	struct ath12k_tx_desc_info **txbaddr;
++	struct dma_pool *tx_ext_pool;
+ 	struct list_head rx_desc_free_list;
+ 	/* protects the free desc list */
+ 	spinlock_t rx_desc_lock;
+--- a/drivers/net/wireless/ath/ath12k/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_tx.c
+@@ -3,6 +3,8 @@
+  * Copyright (c) 2018-2021 The Linux Foundation. All rights reserved.
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
++
++#include <linux/dmapool.h>
+ 
+ #include "core.h"
+ #include "dp_tx.h"
+@@ -82,33 +84,24 @@
+ }
+ EXPORT_SYMBOL(ath12k_dp_tx_get_encrypt_type);
+ 
+-/* The skb and its fragment layout are immutable from mapping to retirement.
+- * nr_frags is the number of successful page mappings, not an address sentinel.
++/* Retire exactly the mappings acquired by this descriptor owner.
++ * The skb layout remains immutable until the last DMA access.
+  */
+-void ath12k_dp_tx_unmap_payload(struct ath12k_dp *dp, struct sk_buff *skb,
+-				struct sk_buff *ext, unsigned int nr_frags)
++void ath12k_dp_tx_unmap(struct ath12k_dp *dp, struct sk_buff *skb,
++			struct ath12k_tx_ext *ext)
+ {
+ 	unsigned int i;
+ 
+-	for (i = 0; i < nr_frags; i++)
+-		dma_unmap_page(dp->dev, ATH12K_TX_EXT_CB(ext)->frags[i],
++	for (i = 0; i < ext->nr_frags; i++)
++		dma_unmap_page(dp->dev, ext->frags[i],
+ 			       skb_frag_size(&skb_shinfo(skb)->frags[i]),
+ 			       DMA_TO_DEVICE);
+ 
+ 	dma_unmap_single(dp->dev, ATH12K_SKB_CB(skb)->paddr,
+ 			 skb_headlen(skb), DMA_TO_DEVICE);
+-}
+-EXPORT_SYMBOL(ath12k_dp_tx_unmap_payload);
+-
+-void ath12k_dp_tx_unmap(struct ath12k_dp *dp, struct sk_buff *skb,
+-			struct sk_buff *ext)
+-{
+-	if (ext)
+-		dma_unmap_single(dp->dev, ATH12K_TX_EXT_CB(ext)->paddr,
+-				 ext->len, DMA_TO_DEVICE);
+-
+-	ath12k_dp_tx_unmap_payload(dp, skb, ext, skb_shinfo(skb)->nr_frags);
+-	dev_kfree_skb_any(ext);
++
++	if (ext->vaddr)
++		dma_pool_free(dp->tx_ext_pool, ext->vaddr, ext->paddr);
+ }
+ EXPORT_SYMBOL(ath12k_dp_tx_unmap);
+ 
+@@ -118,7 +111,7 @@
+ {
+ 	spin_lock_bh(&dp->tx_desc_lock[pool_id]);
+ 	tx_desc->skb = NULL;
+-	tx_desc->skb_ext_desc = NULL;
++	tx_desc->ext = (struct ath12k_tx_ext){};
+ 	list_move_tail(&tx_desc->list, &dp->tx_desc_free_list[pool_id]);
+ 	spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
+ }
+@@ -145,20 +138,6 @@
+ 	return desc;
+ }
+ EXPORT_SYMBOL(ath12k_dp_tx_assign_buffer);
+-
+-void *ath12k_dp_metadata_align_skb(struct sk_buff *skb, u8 tail_len)
+-{
+-	struct sk_buff *tail;
+-	void *metadata;
+-
+-	if (unlikely(skb_cow_data(skb, tail_len, &tail) < 0))
+-		return NULL;
+-
+-	metadata = pskb_put(skb, tail, tail_len);
+-	memset(metadata, 0, tail_len);
+-	return metadata;
+-}
+-EXPORT_SYMBOL(ath12k_dp_metadata_align_skb);
+ 
+ static void ath12k_dp_tx_move_payload(struct sk_buff *skb,
+ 				      unsigned long delta,
+@@ -241,9 +220,9 @@
+ 		goto out; /* Device teardown still owns this descriptor. */
+ 
+ 	params->skb = desc->skb;
+-	params->skb_ext_desc = desc->skb_ext_desc;
++	params->ext = desc->ext;
+ 	desc->skb = NULL;
+-	desc->skb_ext_desc = NULL;
++	desc->ext = (struct ath12k_tx_ext){};
+ 	list_move_tail(&desc->list, &dp->tx_desc_free_list[pool_id]);
+ out:
+ 	spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
+--- a/drivers/net/wireless/ath/ath12k/dp_tx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_tx.h
+@@ -14,16 +14,13 @@
+ 	s8 ack_rssi;
+ };
+ 
+-void ath12k_dp_tx_unmap_payload(struct ath12k_dp *dp, struct sk_buff *skb,
+-				struct sk_buff *ext, unsigned int nr_frags);
+ void ath12k_dp_tx_unmap(struct ath12k_dp *dp, struct sk_buff *skb,
+-			struct sk_buff *ext);
++			struct ath12k_tx_ext *ext);
+ void ath12k_dp_tx_put_bank_profile(struct ath12k_dp *dp, u8 bank_id);
+ enum hal_tcl_encap_type
+ ath12k_dp_tx_get_encap_type(struct ath12k_base *ab, struct sk_buff *skb);
+ void ath12k_dp_tx_encap_nwifi(struct sk_buff *skb);
+ u8 ath12k_dp_tx_get_tid(struct sk_buff *skb);
+-void *ath12k_dp_metadata_align_skb(struct sk_buff *skb, u8 tail_len);
+ int ath12k_dp_tx_align_payload(struct ath12k_dp *dp, struct sk_buff *skb);
+ void ath12k_dp_tx_release_txbuf(struct ath12k_dp *dp,
+ 				struct ath12k_tx_desc_info *tx_desc,
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -3,6 +3,8 @@
+  * Copyright (c) 2018-2021 The Linux Foundation. All rights reserved.
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
++
++#include <linux/dmapool.h>
+ 
+ #include "core.h"
+ #include "dp_rx.h"
+@@ -1093,7 +1095,7 @@
+ 				continue;
+ 
+ 			skb_cb = ATH12K_SKB_CB(skb);
+-			ath12k_dp_tx_unmap(dp, skb, tx_desc_info->skb_ext_desc);
++			ath12k_dp_tx_unmap(dp, skb, &tx_desc_info->ext);
+ 
+ 			/* During unregister the hw and ar may already be gone. */
+ 			if (!test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags)) {
+@@ -1131,6 +1133,9 @@
+ 		kfree(dp->txbaddr);
+ 		dp->txbaddr = NULL;
+ 	}
++
++	dma_pool_destroy(dp->tx_ext_pool);
++	dp->tx_ext_pool = NULL;
+ 
+ 	/* unmap SPT pages */
+ 	for (i = 0; i < dp->num_spt_pages; i++) {
+@@ -1446,6 +1451,13 @@
+ 		return -ENOMEM;
+ 	}
+ 
++	dp->tx_ext_pool = dma_pool_create("ath12k-tx-ext", dp->dev,
++					  ATH12K_TX_EXT_SIZE, 8, 4096);
++	if (!dp->tx_ext_pool) {
++		ret = -ENOMEM;
++		goto free;
++	}
++
+ 	dp->rx_ppt_base = ab->device_id * ATH12K_NUM_RX_SPT_PAGES(ab);
+ 
+ 	for (i = 0; i < dp->num_spt_pages; i++) {
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+@@ -3,6 +3,8 @@
+  * Copyright (c) 2019-2021 The Linux Foundation. All rights reserved.
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
++
++#include <linux/dmapool.h>
+ 
+ #include "../core.h"
+ #include "../debug.h"
+@@ -68,27 +70,13 @@
+ 
+ #define HTT_META_DATA_ALIGNMENT 0x8
+ 
+-/* Preparing HTT Metadata when utilized with ext MSDU */
+-static int ath12k_wifi7_dp_prepare_htt_metadata(struct sk_buff *skb)
+-{
+-	struct hal_tx_msdu_metadata *desc_ext;
+-	u8 htt_desc_size;
+-	/* Size rounded of multiple of 8 bytes */
+-	u8 htt_desc_size_aligned;
+-
+-	htt_desc_size = sizeof(struct hal_tx_msdu_metadata);
+-	htt_desc_size_aligned = ALIGN(htt_desc_size, HTT_META_DATA_ALIGNMENT);
+-
+-	desc_ext = ath12k_dp_metadata_align_skb(skb, htt_desc_size_aligned);
+-	if (!desc_ext)
+-		return -ENOMEM;
+-
++static void
++ath12k_wifi7_dp_prepare_htt_metadata(struct hal_tx_msdu_metadata *desc_ext)
++{
+ 	desc_ext->info0 = le32_encode_bits(1, HAL_TX_MSDU_METADATA_INFO0_ENCRYPT_FLAG) |
+ 			  le32_encode_bits(0, HAL_TX_MSDU_METADATA_INFO0_ENCRYPT_TYPE) |
+ 			  le32_encode_bits(1,
+ 					   HAL_TX_MSDU_METADATA_INFO0_HOST_TX_DESC_POOL);
+-
+-	return 0;
+ }
+ 
+ static void
+@@ -178,7 +166,7 @@
+ 	struct ath12k_skb_cb *skb_cb = ATH12K_SKB_CB(skb);
+ 	struct hal_tcl_data_cmd *hal_tcl_desc;
+ 	struct hal_tx_msdu_ext_desc *msg;
+-	struct sk_buff *skb_ext_desc = NULL;
++	struct ath12k_tx_ext ext = {};
+ 	struct hal_srng *tcl_ring;
+ 	struct ieee80211_hdr *hdr = (void *)skb->data;
+ 	struct ath12k_vif *ahvif = arvif->ahvif;
+@@ -195,7 +183,6 @@
+ 	u32 iova_mask = dp->hw_params->iova_mask;
+ 	bool is_diff_encap = false;
+ 	bool is_null_frame = false;
+-	unsigned int mapped_frags = 0;
+ 	bool sg = false;
+ 
+ 	if (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
+@@ -409,55 +396,46 @@
+ 	skb_cb->paddr = ti.paddr;
+ 
+ 	if (msdu_ext_desc || sg) {
+-		skb_ext_desc = dev_alloc_skb(sizeof(struct hal_tx_msdu_ext_desc));
+-		if (!skb_ext_desc) {
++		BUILD_BUG_ON(sizeof(*msg) +
++			     ALIGN(sizeof(struct hal_tx_msdu_metadata),
++				   HTT_META_DATA_ALIGNMENT) != ATH12K_TX_EXT_SIZE);
++
++		ext.vaddr = dma_pool_zalloc(dp->tx_ext_pool, GFP_ATOMIC,
++					    &ext.paddr);
++		if (!ext.vaddr) {
+ 			ret = -ENOMEM;
+ 			goto fail_unmap_dma;
+ 		}
+ 
+-		skb_put(skb_ext_desc, sizeof(struct hal_tx_msdu_ext_desc));
+-		memset(skb_ext_desc->data, 0, skb_ext_desc->len);
+-
+-		msg = (struct hal_tx_msdu_ext_desc *)skb_ext_desc->data;
++		msg = ext.vaddr;
+ 		/* SG Ethernet inherits encapsulation and crypto from the bank. */
+ 		ath12k_wifi7_hal_tx_cmd_ext_desc_setup(msg, &ti, !sg);
+ 
+-		while (sg && mapped_frags < skb_shinfo(skb)->nr_frags) {
+-			skb_frag_t *frag = &skb_shinfo(skb)->frags[mapped_frags];
++		while (sg && ext.nr_frags < skb_shinfo(skb)->nr_frags) {
++			skb_frag_t *frag = &skb_shinfo(skb)->frags[ext.nr_frags];
+ 			unsigned int len = skb_frag_size(frag);
+ 			dma_addr_t addr;
+ 
+ 			addr = skb_frag_dma_map(dp->dev, frag, 0, len, DMA_TO_DEVICE);
+ 			if (dma_mapping_error(dp->dev, addr)) {
+ 				ret = -ENOMEM;
+-				goto fail_free_ext_skb;
++				goto fail_unmap_dma;
+ 			}
+ 
+-			ATH12K_TX_EXT_CB(skb_ext_desc)->frags[mapped_frags++] = addr;
+-			ath12k_wifi7_hal_tx_ext_set_buffer(&msg->buf[mapped_frags],
++			ext.frags[ext.nr_frags++] = addr;
++			ath12k_wifi7_hal_tx_ext_set_buffer(&msg->buf[ext.nr_frags],
+ 							   addr, len);
+ 		}
+ 
++		ti.data_len = sizeof(*msg);
+ 		if (add_htt_metadata) {
+-			ret = ath12k_wifi7_dp_prepare_htt_metadata(skb_ext_desc);
+-			if (ret < 0) {
+-				ath12k_dbg(ab, ATH12K_DBG_DP_TX,
+-					   "Failed to add HTT meta data, dropping packet\n");
+-				goto fail_free_ext_skb;
+-			}
++			ath12k_wifi7_dp_prepare_htt_metadata((void *)(msg + 1));
++			ti.data_len += ALIGN(sizeof(struct hal_tx_msdu_metadata),
++					     HTT_META_DATA_ALIGNMENT);
+ 		}
+ 
+-		ti.paddr = dma_map_single(dp->dev, skb_ext_desc->data,
+-					  skb_ext_desc->len, DMA_TO_DEVICE);
+-		if (dma_mapping_error(dp->dev, ti.paddr)) {
+-			ret = -ENOMEM;
+-			goto fail_free_ext_skb;
+-		}
+-
+-		ti.data_len = skb_ext_desc->len;
++		ti.paddr = ext.paddr;
+ 		ti.type = HAL_TCL_DESC_TYPE_EXT_DESC;
+-
+-		ATH12K_TX_EXT_CB(skb_ext_desc)->paddr = ti.paddr;
+ 	}
+ 
+ 	/* Keep the prepared packet and its DMA mappings across ring retries. */
+@@ -496,7 +474,7 @@
+ 			goto tcl_ring_sel;
+ 		}
+ 
+-		goto fail_unmap_dma_ext;
++		goto fail_unmap_dma;
+ 	}
+ 
+ 	spin_lock_bh(&arvif->link_stats_lock);
+@@ -513,7 +491,7 @@
+ 	dp->device_stats.tx_enqueued[ti.ring_id]++;
+ 	if (sg) {
+ 		dp->device_stats.tx_sg_enqueued[ti.ring_id]++;
+-		dp->device_stats.tx_sg_fragments[ti.ring_id] += mapped_frags;
++		dp->device_stats.tx_sg_fragments[ti.ring_id] += ext.nr_frags;
+ 	}
+ 
+ 	ath12k_wifi7_hal_tx_cmd_desc_setup(ab, hal_tcl_desc, &ti);
+@@ -523,7 +501,7 @@
+ 	 */
+ 	spin_lock_bh(&dp->tx_desc_lock[pool_id]);
+ 	tx_desc->skb = skb;
+-	tx_desc->skb_ext_desc = skb_ext_desc;
++	tx_desc->ext = ext;
+ 	tx_desc->mac_id = dp_link_vif->pdev_idx;
+ 	spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
+ 
+@@ -540,15 +518,8 @@
+ 
+ 	return 0;
+ 
+-fail_unmap_dma_ext:
+-	if (skb_ext_desc)
+-		dma_unmap_single(dp->dev, ATH12K_TX_EXT_CB(skb_ext_desc)->paddr,
+-				 skb_ext_desc->len,
+-				 DMA_TO_DEVICE);
+-fail_free_ext_skb:
+ fail_unmap_dma:
+-	ath12k_dp_tx_unmap_payload(dp, skb, skb_ext_desc, mapped_frags);
+-	kfree_skb(skb_ext_desc);
++	ath12k_dp_tx_unmap(dp, skb, &ext);
+ 
+ fail_remove_tx_buf:
+ 	ath12k_dp_tx_release_txbuf(dp, tx_desc, pool_id);
+@@ -965,7 +936,7 @@
+ 	if (skb_is_nonlinear(skb))
+ 		dp->device_stats.tx_completion[ring].sg_completed++;
+ 
+-	ath12k_dp_tx_unmap(dp, skb, params->skb_ext_desc);
++	ath12k_dp_tx_unmap(dp, skb, &params->ext);
+ 	dp->device_stats.tx_completion[ring].completed++;
+ 
+ 	if (!vif)

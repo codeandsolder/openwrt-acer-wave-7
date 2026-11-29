@@ -25,19 +25,19 @@ def main():
     function = one(tx, r'^int ath12k_wifi7_dp_tx\(.*?^\}')
     ring = one(function, r'^tcl_ring_sel:.*?(?=^\tspin_lock_bh\(&arvif->link_stats_lock\);)')
     publish = one(tx, r'^static void ath12k_wifi7_tx_publish\(.*?^\}')
-    unwind = one(function, r'^fail_unmap_dma_ext:.*?^\}')
+    unwind = one(function, r'^fail_unmap_dma:.*?^\}')
     align = one(common, r'^static void ath12k_dp_tx_move_payload\(.*?^\}') + '\n' + one(common, r'^int ath12k_dp_tx_align_payload\(.*?^\}')
     assert function.count('ath12k_dp_tx_assign_buffer(') == 1
-    assert function.count('dma_map_single(') == 2
-    assert function.index('skb_cb->paddr = ti.paddr;') < function.index('ti.paddr = dma_map_single(dp->dev, skb_ext_desc->data,')
-    assert function.index('ATH12K_TX_EXT_CB(skb_ext_desc)->paddr = ti.paddr;') < function.index('tcl_ring_sel:')
+    assert function.count('dma_map_single(') == 1
+    assert function.index('skb_cb->paddr = ti.paddr;') < function.index('ext.vaddr = dma_pool_zalloc(')
+    assert function.index('ti.paddr = ext.paddr;') < function.index('tcl_ring_sel:')
     assert function.index('tcl_ring_sel:') < function.index('tx_desc->skb = skb;')
     assert function.index('tx_desc->skb = skb;') < function.index('atomic_inc(&dp_pdev->num_tx_pending);')
     assert 'tx_desc->skb = NULL;' in common
-    assert 'ath12k_dp_tx_unmap(dp, skb, tx_desc_info->skb_ext_desc);' in (root / 'dp.c').read_text()
+    assert 'ath12k_dp_tx_unmap(dp, skb, &tx_desc_info->ext);' in (root / 'dp.c').read_text()
     retire = one(tx, r'^static void ath12k_wifi7_tx_retire\(.*?^\}')
-    assert 'ath12k_dp_tx_unmap(dp, skb, params->skb_ext_desc);' in retire
-    unmap = one(common, r'^void ath12k_dp_tx_unmap_payload\(.*?^\}')
+    assert 'ath12k_dp_tx_unmap(dp, skb, &params->ext);' in retire
+    unmap = one(common, r'^void ath12k_dp_tx_unmap\(.*?^\}')
     assert 'if (skb_cb->paddr_ext_desc)' not in tx + common
     # Compile actual control-flow fragments, with explicit fake device ownership.
     code = r'''
@@ -52,11 +52,10 @@ typedef uint32_t u32;
 #define BIT(n) (1u << (n))
 #define DMA_TO_DEVICE 1
 struct ath12k_skb_cb { uintptr_t paddr; };
-struct ath12k_tx_ext_cb { uintptr_t paddr, frags[5]; };
+struct ath12k_tx_ext { void *vaddr; uintptr_t paddr, frags[5]; unsigned nr_frags; };
 struct skb_shared_info { unsigned nr_frags, frags[5]; };
 struct sk_buff {
     struct ath12k_skb_cb cb;
-    struct ath12k_tx_ext_cb ext_cb;
     struct skb_shared_info shinfo;
     unsigned char *data, *base;
     unsigned len, capacity;
@@ -65,7 +64,6 @@ struct sk_buff {
     uintptr_t addr;
 };
 #define ATH12K_SKB_CB(s) (&(s)->cb)
-#define ATH12K_TX_EXT_CB(s) (&(s)->ext_cb)
 #define skb_shinfo(s) (&(s)->shinfo)
 #define skb_headlen(s) ((s)->len)
 #define skb_frag_size(f) (*(f))
@@ -80,7 +78,7 @@ struct ath12k_base { int unused; };
 struct ath12k_dp {
     struct ath12k_hw_params *hw_params;
     struct ath12k_base *ab;
-    void *dev;
+    void *dev, *tx_ext_pool;
     struct dp_tx_ring tx_ring[8];
     struct { struct { unsigned desc_na[8]; } tx_err; unsigned tx_doorbells[8]; } device_stats;
 };
@@ -88,12 +86,13 @@ struct ath12k_tx_desc_info { unsigned unused; };
 struct hal_tcl_data_cmd { int unused; };
 struct ath12k_link_vif { int link_stats_lock; struct { unsigned tx_dropped; } link_stats; };
 struct hal_tx_info { unsigned ring_id, rbm_id; };
-static unsigned available, tried, released, data_unmaps, ext_unmaps, ext_frees;
+static unsigned available, tried, released, data_unmaps, ext_frees;
 static unsigned char aligned[2048] __attribute__((aligned(128)));
 static unsigned char copied[2048] __attribute__((aligned(128)));
 static bool cow_fail;
 static unsigned cows;
-static struct sk_buff *payload, *extension;
+static struct sk_buff *payload;
+static struct ath12k_tx_ext *extension;
 static void spin_lock_bh(int *lock) { assert(!*lock); *lock = 1; }
 static void spin_unlock_bh(int *lock) { assert(*lock); *lock = 0; }
 static void ath12k_hal_srng_access_begin(struct ath12k_base *ab, struct hal_srng *ring)
@@ -113,13 +112,12 @@ static struct hal_tcl_data_cmd *ath12k_hal_srng_src_get_next_entry(struct ath12k
 static void dma_unmap_single(void *dev, uintptr_t addr, unsigned len, int dir)
 {
     assert(dev && dir == DMA_TO_DEVICE);
-    if (addr == payload->addr && len == payload->len) ++data_unmaps;
-    else { assert(extension && addr == extension->addr && len == extension->len); ++ext_unmaps; }
+    assert(addr == payload->addr && len == payload->len); ++data_unmaps;
 }
 static void dma_unmap_page(void *dev, uintptr_t addr, unsigned len, int dir)
 { (void)dev; (void)addr; (void)len; (void)dir; assert(0); }
-static void kfree_skb(struct sk_buff *skb)
-{ if (skb) { assert(skb == extension); ++ext_frees; } }
+static void dma_pool_free(void *pool, void *vaddr, uintptr_t addr)
+{ assert(pool && extension && vaddr == extension->vaddr && addr == extension->paddr); ++ext_frees; }
 static void ath12k_dp_tx_release_txbuf(struct ath12k_dp *dp, struct ath12k_tx_desc_info *desc, u8 pool)
 { assert(dp && desc && pool == 0); ++released; }
 static unsigned skb_headroom(struct sk_buff *s) { return s->data - s->base; }
@@ -144,29 +142,28 @@ static int skb_cow(struct sk_buff *s, unsigned headroom)
 }
 ''' + unmap + '\n' + align + r'''
 static int submit(struct ath12k_dp *dp, struct ath12k_hal *hal, unsigned selector,
-                  bool ext, unsigned fail, uintptr_t data_addr, uintptr_t ext_addr)
+                  bool have_ext, unsigned fail, uintptr_t data_addr, uintptr_t ext_addr)
 {
     static struct ath12k_base base;
     struct ath12k_base *ab = &base;
     dp->ab = ab;
     struct ath12k_link_vif av = {0}, *arvif = &av;
     struct ath12k_tx_desc_info desc = {0}, *tx_desc = &desc;
-    static struct sk_buff data, extra;
+    static struct sk_buff data;
     data = (struct sk_buff){.len=1514, .addr=data_addr, .cb={data_addr}};
-    extra = (struct sk_buff){.len=56, .addr=ext_addr, .ext_cb={.paddr=ext_addr}};
-    struct sk_buff *skb = &data, *skb_ext_desc = ext ? &extra : NULL;
-    unsigned mapped_frags = 0;
+    struct sk_buff *skb = &data;
+    struct ath12k_tx_ext ext = {.vaddr=have_ext ? &ext : NULL, .paddr=ext_addr};
     struct hal_tx_info ti = {0};
     struct dp_tx_ring *tx_ring;
     struct hal_srng *tcl_ring;
     struct hal_tcl_data_cmd *hal_tcl_desc;
     u8 pool_id = 0, hal_ring_id, ring_selector = selector % dp->hw_params->max_tx_ring, ring_map = 0;
     int ret = -ENOMEM;
-    payload = skb; extension = skb_ext_desc;
+    payload = skb; extension = &ext;
     switch (fail) {
     case 1: goto fail_remove_tx_buf; /* payload map failure */
     case 2: goto fail_unmap_dma; /* extension allocation failure */
-    case 3: goto fail_free_ext_skb; /* extension preparation or map failure */
+    case 3: goto fail_unmap_dma; /* extension fragment map failure */
     default: break;
     }
 ''' + ring + r'''
@@ -179,7 +176,7 @@ int main(void)
 {
     unsigned cases = 0, align_cases = 0;
     struct ath12k_hw_params hw = {0};
-    struct ath12k_dp dp = {.hw_params=&hw, .dev=&dp};
+    struct ath12k_dp dp = {.hw_params=&hw, .dev=&dp, .tx_ext_pool=&dp};
     struct ath12k_hal hal = {0};
     for (unsigned i=0; i<8; ++i) {
         dp.tx_ring[i].tcl_data_ring.ring_id = i;
@@ -192,20 +189,20 @@ int main(void)
     for (unsigned ext=0; ext<2; ++ext)
     for (unsigned z=0; z<2; ++z) {
         hw.max_tx_ring=n; hw.tcl_ring_retry=retry; available=avail;
-        tried=released=data_unmaps=ext_unmaps=ext_frees=0;
+        tried=released=data_unmaps=ext_frees=0;
         bool success = retry ? avail != 0 : (avail & BIT(sel % n)) != 0;
         int ret = submit(&dp, &hal, sel, ext, 0, z ? 0 : 0x1000, z ? 0x2000 : 0);
         assert((ret==0)==success);
         assert(released==!success && data_unmaps==!success);
-        assert(ext_unmaps==(ext && !success) && ext_frees==ext_unmaps);
+        assert(ext_frees==(ext && !success));
         if (!success) assert(tried == (retry ? BIT(n)-1 : BIT(sel % n)));
         ++cases;
     }
     for (unsigned fail=1; fail<=3; ++fail)
     for (unsigned z=0; z<2; ++z) {
-        tried=released=data_unmaps=ext_unmaps=ext_frees=0;
+        tried=released=data_unmaps=ext_frees=0;
         assert(submit(&dp,&hal,0,fail==3,fail,z?0:0x1000,z?0x2000:0)==-ENOMEM);
-        assert(!tried && released==1 && data_unmaps==(fail!=1) && !ext_unmaps && ext_frees==(fail==3));
+        assert(!tried && released==1 && data_unmaps==(fail!=1) && ext_frees==(fail==3));
         ++cases;
     }
     for (unsigned mask=1; mask<=127; mask=(mask<<1)|1)
