@@ -1,0 +1,16 @@
+Subject: Enable TSO only for the guarded hardware experiment
+
+Not part of the production OpenWrt patch series.
+
+---
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -35,7 +35,7 @@
+ MODULE_PARM_DESC(ftm_mode, "Boots up in factory test mode");
+ EXPORT_SYMBOL(ath12k_ftm_mode);
+ 
+-bool ath12k_tx_tso;
++bool ath12k_tx_tso = true;
+ module_param_named(tx_tso, ath12k_tx_tso, bool, 0444);
+ MODULE_PARM_DESC(tx_tso, "Enable experimental Ethernet TX segmentation offload");
+ EXPORT_SYMBOL(ath12k_tx_tso);

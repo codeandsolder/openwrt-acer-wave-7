@@ -1,0 +1,24 @@
+{
+  "parent_sha": "74d86f2a499c3f274a16a3c753c2e80ad53d5727daaa954aaad51116e6e2b404",
+  "parent_rev": "r0+39019-4318e38406-ap-dhcp-guard8",
+  "parent_builder": "4318e384069b0856c519309fe796a09a146c1753",
+  "fit_sha": "59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e",
+  "kernel": "6.18.64",
+  "modules": {
+    "ath12k.ko": [
+      "cf9d44f07ac01ee4a2b3a48a69864badc3462d3005fa35d31ea4d9c94bc2ffa8",
+      "223d5b7b5f2f6d4569368947f9cb6f88c7973e9554d8dcf7a5aa215897eea4ea"
+    ],
+    "ath12k_wifi7.ko": [
+      "916fd3d694445dc6e7d42c2a69071aa8516e1e81565fb267c19415acb3d06193",
+      "cc9adfec4dbee4a992f99b8b9f669cb5dadcec0402008400b00c79e982144b60"
+    ],
+    "mac80211.ko": [
+      "171f70806375c8279fc00fe738b16b1afa17d35e54e71d76d05cd4fcd9c7b4e4",
+      "c2aafdcc2e0d887ad6e2a36f1a9588a143563d008357a03dbefa57dd2751069a"
+    ]
+  },
+  "patch_commit": "2a4968050d3f02773fe7b2820150b401f473e1a0",
+  "patch_key": "trial_tso_disabled_commit",
+  "filename": "wave7-lab-6g160-tso-disabled-sysupgrade.bin"
+}
