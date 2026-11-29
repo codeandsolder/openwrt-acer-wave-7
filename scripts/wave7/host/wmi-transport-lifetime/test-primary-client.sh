@@ -77,7 +77,7 @@ for arg in "$@"; do
         --client-reconnect) dual_hold=1; dual_reconnect=1 ;;
         --client-reconnect-twice) dual_hold=1; dual_reconnect=1; reconnect_count=2 ;;
         --reconnect-datapath) reconnect_datapath=1 ;;
-        --ap-irq-plan=spread|--ap-irq-plan=rx4|--ap-irq-plan=tx0)
+        --ap-irq-plan=spread|--ap-irq-plan=reo2|--ap-irq-plan=tx0)
             [[ $ap_irq_plan == none ]] || fail 'one IRQ plan'
             ap_irq_plan=${arg#--ap-irq-plan=} ;;
         --ap-pmu) ap_pmu=1 ;;

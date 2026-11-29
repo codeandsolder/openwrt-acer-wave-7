@@ -111,9 +111,9 @@ for key, value in [('firmware','B'), ('affinity_uplink', b['identity']['affinity
 print('COMPARE_IRQ_SELFTEST_PASS')
 
 # Compare two *different* named, independently restored IRQ profiles.
-# A fourth RX ring and TX completion ring 0 are separate variables.
+# REO ring 2 and TX completion ring 0 are separate variables.
 plans = m.irq_plans()
-assert plans['rx4'] == plans['spread'] | {6:'1'}
+assert plans['reo2'] == plans['spread'] | {6:'1'}
 assert plans['tx0'] == plans['spread'] | {0:'1'}
 
 def witness(name):
@@ -152,7 +152,7 @@ for name in plans:
         else: raise AssertionError('damaged profile accepted')
 
 spread = described('spread')
-for name in ('rx4','tx0'):
+for name in ('reo2','tx0'):
     candidate = described(name)
     assert m.compare(spread,candidate,compare_irq=True)['matched_except_irq']
     assert m.compare(candidate,spread,compare_irq=True)['matched_except_irq']
@@ -181,13 +181,13 @@ assert activity['qcn6432'][0]['total'] == 0
 assert activity['qcn6432'][6]['total'] == 6
 assert activity['edma']['rxdesc_12']['total'] == 10
 group_irqs = {g:78+g for g in range(12)}
-assert m.irq_profile(witness('rx4'),boot,'rx4',group_irqs)
+assert m.irq_profile(witness('reo2'),boot,'reo2',group_irqs)
 for bad in ({k:v for k,v in irq_delta.items() if not k.endswith('dp_6')},
             irq_delta | {'99:GIC-0 100 Edge pci2_wlan_dp_6':(1,2,3,4)}):
     try: m.irq_activity(bad,affinity)
     except ValueError: pass
     else: raise AssertionError('invalid IRQ inventory')
-try: m.irq_profile(witness('rx4'),boot,'rx4',group_irqs | {6:99})
+try: m.irq_profile(witness('reo2'),boot,'reo2',group_irqs | {6:99})
 except ValueError: pass
 else: raise AssertionError('wrong group IRQ accepted')
 balance = m.directional_balance({

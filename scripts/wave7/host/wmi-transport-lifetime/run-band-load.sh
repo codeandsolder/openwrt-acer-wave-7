@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "BAND_LOAD_FAIL $*" >&2; exit 1; }
-[[ $# == 2 || $# == 3 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic[=rx4|tx0] | --pmu-diagnostic | --perf-diagnostic | --perf-irq-diagnostic]'
+[[ $# == 2 || $# == 3 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic[=reo2|tx0] | --pmu-diagnostic | --perf-diagnostic | --perf-irq-diagnostic]'
 run=$(realpath -e "$1")
 base=$(dirname "$(dirname "$run")")
 out=$(realpath -m "$2")
@@ -31,7 +31,7 @@ if [[ $# == 3 ]]; then
     elif [[ $3 == --tso-payload=on || $3 == --tso-payload=off ]]; then
         single_link=1
         tso_payload=${3#--tso-payload=}
-    elif [[ $3 == --irq-diagnostic || $3 == --irq-diagnostic=rx4 || $3 == --irq-diagnostic=tx0 ]]; then
+    elif [[ $3 == --irq-diagnostic || $3 == --irq-diagnostic=reo2 || $3 == --irq-diagnostic=tx0 ]]; then
         irq_diagnostic=1
         if [[ $3 == *=* ]]; then irq_plan=${3#*=}; fi
     else

@@ -36,11 +36,11 @@ contrast(){
     else jq -e '.matched == true' "$out/$name.json" >/dev/null; fi
 }
 run_load a --irq-diagnostic
-run_load b --irq-diagnostic=rx4
+run_load b --irq-diagnostic=reo2
 run_load a2 --irq-diagnostic
-contrast a b rx4 --compare-irq
-contrast a2 b rx4-a2 --compare-irq
-contrast a a2 drift-rx4
+contrast a b reo2 --compare-irq
+contrast a2 b reo2-a2 --compare-irq
+contrast a a2 drift-reo2
 run_load c --irq-diagnostic=tx0
 run_load a3 --irq-diagnostic
 contrast a2 c tx0 --compare-irq
