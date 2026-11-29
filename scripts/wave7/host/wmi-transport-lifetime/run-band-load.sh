@@ -50,6 +50,29 @@ remote(){
         -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=yes \
         -o "UserKnownHostsFile=$run/known_hosts" root@192.168.76.1 "$@"
 }
+# Refuse to measure a stale boot or a partially replaced module closure.
+# The same check applies to baseline, candidate and restored loads.
+attest_module_closure(){
+    local manifest="$base/native-manifest.json" boot kernel names expect actual root path
+    boot=$(sed -n 's/^boot=//p' "$run/last-state.txt")
+    kernel=$(jq -er .kernel "$manifest")
+    [[ $boot =~ ^[0-9a-f-]{36}$ && $kernel =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || fail 'module closure identity'
+    jq -e '.module_sha256 | type == "object" and has("qcom-ppe.ko") and
+        has("ath12k.ko") and has("ath12k_wifi7.ko") and
+        all(keys[]; test("^[a-zA-Z0-9_-]+[.]ko$")) and
+        all(.[]; type == "string" and test("^[a-f0-9]{64}$"))' "$manifest" >/dev/null ||
+        fail 'module closure schema'
+    names=$(jq -r '.module_sha256 | keys | join(" ")' "$manifest")
+    expect=$(jq -r '.module_sha256 | to_entries | sort_by(.key)[] | "\(.value)  \(.key)"' "$manifest")
+    for root in /rom /; do
+        path="${root%/}/lib/modules/$kernel"
+        actual=$(remote "set -e; test \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot'; cd '$path'; sha256sum $names; test \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot'") ||
+            fail 'module closure read'
+        [[ "$actual" == "$expect" ]] || fail 'module closure digest mismatch'
+        printf '%s\n' "$actual" > "$out/module-closure-${root//\//_}.sha256"
+    done
+}
+attest_module_closure
 attest(){
     remote 'set -e
       iw dev ap-mld0 info
