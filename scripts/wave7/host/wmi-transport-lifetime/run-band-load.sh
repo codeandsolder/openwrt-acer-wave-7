@@ -13,11 +13,15 @@ resume=''
 rate_diagnostic=0
 irq_diagnostic=0
 single_link=0
+tso_payload=none
 if [[ $# == 3 ]]; then
     if [[ $3 == --rate-diagnostic ]]; then
         rate_diagnostic=1
     elif [[ $3 == --single-link ]]; then
         single_link=1
+    elif [[ $3 == --tso-payload=on || $3 == --tso-payload=off ]]; then
+        single_link=1
+        tso_payload=${3#--tso-payload=}
     elif [[ $3 == --irq-diagnostic ]]; then
         irq_diagnostic=1
     else
@@ -69,6 +73,7 @@ remote_sha=$(ssh -o BatchMode=yes acer "ssh -o BatchMode=yes wyse-eth 'sha256sum
 [[ "$remote_sha" == "$local_sha" ]] || fail 'client helper digest'
 ids=("single-$band" "dual-$band" dual-24)
 rate_args=()
+if [[ $tso_payload != none ]]; then rate_args=("--tso-payload=$tso_payload"); fi
 if (( single_link )); then
     ids=("single-$band")
 fi
@@ -137,6 +142,19 @@ for id in "${ids[@]}"; do
     attest "$out/$id-after.txt"
     if [[ $rc != 0 ]]; then echo "UNQUALIFIED $id rc=$rc"; failed+=("$id"); continue; fi
     uv run --offline --no-project python -B "$h/wmi-transport-lifetime/compare-load.py" --band "$select_band" --describe-run "$a" > "$out/$id-qualified.json"
+    if [[ $tso_payload != none ]]; then
+        for family in 4 6; do
+            jq -e --arg mode "$tso_payload" '.qualified == true and .mode == $mode' "$a/band-$select_band.tso-v$family.qualified.json" >/dev/null ||
+                fail 'missing qualified TSO payload witness'
+        done
+        if [[ $tso_payload == on ]]; then
+            jq -e '.phases.downlink.tx_tso["ahb-soc@0:wifi"].total | .batches > 0 and .segments > .batches and .completed > 0' "$out/$id-qualified.json" >/dev/null ||
+                fail 'no multi-segment TSO during downlink load'
+        else
+            jq -e 'all(.phases[]; (.tx_tso | length) == 2 and all(.tx_tso[].total; .batches == 0 and .segments == 0 and .completed == 0))' "$out/$id-qualified.json" >/dev/null ||
+                fail 'TSO-disabled load counter mismatch'
+        fi
+    fi
     echo "QUALIFIED $id $(date -Is)"
     if (( rate_diagnostic )); then
         jq -e 'all(.phases[]; .htt_rate.qualified == true and .htt_tx.qualified == true) and

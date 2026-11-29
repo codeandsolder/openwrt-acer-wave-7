@@ -4,7 +4,13 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "PROFILED_MODULE_AB_FAIL $*" >&2; exit 1; }
-[[ $# == 4 ]] || fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT'
+[[ $# == 4 || ( $# == 5 && $5 == --tso ) ]] || fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT [--tso]'
+a_mode=--single-link
+b_mode=--single-link
+if [[ ${5:-} == --tso ]]; then
+    a_mode=--tso-payload=off
+    b_mode=--tso-payload=on
+fi
 candidate=$(realpath -e "$1")
 parent=$(realpath -e "$2")
 prev=$(realpath -e "$3")
@@ -41,14 +47,14 @@ contrast(){
     uv run --offline --no-project python -B "$h/compare-load.py" --band "$band" "$(cat "$out/$a-dir.txt")" "$(cat "$out/$b-dir.txt")" > "$out/$mode.json" || return 1
     jq -e '.matched == true' "$out/$mode.json" >/dev/null
 }
-run_load "$prev" a-default --single-link
+run_load "$prev" a-default "$a_mode"
 run_load "$prev" a-spread --irq-diagnostic
 bash "$t" --run-native "$candidate" "$parent" "$prev" | tee "$out/candidate-native.log"
 run=$(sed -n 's/^RUN_DIR=//p' "$out/candidate-native.log" | tail -1)
 [[ "$run" == "$candidate"/runs/native-* && $(cat "$run/status") == SOAK_PASS ]] || fail 'candidate soak'
 printf '%s\n' "$run" > "$out/candidate-run.txt"
 rc=0
-run_load "$run" b-default --single-link || rc=1
+run_load "$run" b-default "$b_mode" || rc=1
 if (( ! rc )); then run_load "$run" b-spread --irq-diagnostic || rc=1; fi
 if (( ! rc )); then
     contrast a-default b-default ab-default || rc=1
@@ -60,7 +66,7 @@ restored=$(sed -n 's/^RUN_DIR=//p' "$out/restore-native.log" | tail -1)
 [[ "$restored" == "$parent"/runs/native-* && $(cat "$restored/status") == SOAK_PASS ]] || fail 'parent restoration'
 printf '%s\n' "$restored" > "$out/restored-run.txt"
 (( ! rc )) || fail 'candidate load/contrast failed; parent restored'
-run_load "$restored" a2-default --single-link
+run_load "$restored" a2-default "$a_mode"
 run_load "$restored" a2-spread --irq-diagnostic
 contrast a-default a2-default drift-default
 contrast a-spread a2-spread drift-spread

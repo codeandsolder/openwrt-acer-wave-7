@@ -40,6 +40,7 @@ ap_htt_mlo_stats=0
 ap_htt_rate_stats=0
 ap_reo_command_stats=0
 ap_tx_attempt_stats=0
+tso_payload=none
 client_pm_profile=""
 client_stall_observe=0
 ap_link_tool=""
@@ -69,6 +70,9 @@ for arg in "$@"; do
         --client-dual-hold) dual_hold=1 ;;
         --client-dual-soak) dual_hold=1; dual_soak=1 ;;
         --client-load) dual_hold=1; dual_load=1 ;;
+        --tso-payload=off|--tso-payload=on)
+            [[ $tso_payload == none ]] || fail 'one TSO payload profile'
+            tso_payload=${arg#--tso-payload=} ;;
         --client-reconnect) dual_hold=1; dual_reconnect=1 ;;
         --client-reconnect-twice) dual_hold=1; dual_reconnect=1; reconnect_count=2 ;;
         --reconnect-datapath) reconnect_datapath=1 ;;
@@ -190,6 +194,10 @@ if (( ap_channel_survey && !dual_load )); then fail "channel survey requires iso
 if (( ap_htt_tx_stats && !dual_load )); then fail "HTT TX stats require isolated TCP load trial"; fi
 if (( ap_reo_command_stats && !dual_load )); then fail "REO command stats require isolated TCP load trial"; fi
 if (( ap_tx_attempt_stats && !dual_load )); then fail "TX attempt stats require isolated TCP load trial"; fi
+if [[ $tso_payload != none ]]; then
+    (( dual_load && !ap_irq_spread && ${#bands[@]} == 1 )) || fail 'TSO witness requires single default-IRQ load'
+    [[ $variant == upstream-prefix22-authorize-single-link-trace ]] || fail 'TSO witness requires one active link'
+fi
 if [[ -n $client_pm_profile ]] && (( !dual_load || dual_reconnect || dual_soak )); then
     fail 'client PM profile requires isolated TCP load trial'
 fi
@@ -218,6 +226,13 @@ fi
 helper=$(dirname "$(realpath "$0")")/ap-control-trace.sh
 delta_helper=$(dirname "$helper")/rx-counter-delta.py
 [[ -r $helper && -r $delta_helper ]] || fail 'missing AP evidence helper'
+if [[ $tso_payload != none ]]; then
+    tso_peer="$(dirname "$helper")/tso-payload-peer"
+    [[ -f $tso_peer && ! -L $tso_peer ]] || fail 'missing TSO payload peer'
+    tso_peer_sha=$(sha256sum "$tso_peer" | cut -d' ' -f1)
+    [[ $(cat "$(dirname "$helper")/specs/tso-payload-peer-x86_64.sha256") == "$tso_peer_sha  tso-payload-peer" ]] ||
+        fail 'TSO peer digest'
+fi
 if (( ap_pmu )); then
     pmu_dir=$(dirname "$helper")
     pmu_binary="$pmu_dir/pmu-counter-arm64"
@@ -583,6 +598,46 @@ snapshot_load(){
         echo ==== END
         cat /proc/sys/kernel/random/boot_id"
     printf '%s\n' "$script" | remote_stream 'sh -s'
+}
+tso_payload_case(){
+    local family=$1 source=$2 target=$3 expected_radio=$4
+    local stem="$prefix.tso-v$family" peer_cmd peer_pid rc=0 deadline
+    local witness="$(dirname "$helper")/tso-payload-witness.py"
+    local body='set -eu; [ "$(cat /proc/sys/kernel/random/boot_id)" = "$1" ]; umask 077; d=$(mktemp -d /tmp/wave7-tso.XXXXXXXX); trap "rm -f -- \"$d/peer\"; rmdir -- \"$d\"" EXIT; cat > "$d/peer"; [ "$(sha256sum "$d/peer" | cut -d " " -f 1)" = "$2" ]; chmod 700 "$d/peer"; timeout --signal=TERM --kill-after=2s 25s "$d/peer" "$3" "$4" "$5" "$6" "$7"; [ "$(cat /proc/sys/kernel/random/boot_id)" = "$1" ]'
+    ip "-$family" route get "$target" from "$source" oif enp4s0f4u2u4 > "$stem.route.txt" ||
+        return 1
+    rg -q 'dev enp4s0f4u2u4 ' "$stem.route.txt" || return 1
+    printf -v peer_cmd 'sh -c %q sh %q %q %q %q %q %q %q' "$body" "$client_boot" "$tso_peer_sha" "$target" 52232 "$source" 1048699 5
+    wyse_stream "$peer_cmd" < "$tso_peer" > "$stem.peer.txt" 2>"$stem.peer-errors.txt" &
+    peer_pid=$!
+    deadline=$((SECONDS + 8))
+    until rg -qx READY "$stem.peer.txt"; do
+        if ! kill -0 "$peer_pid" 2>/dev/null || (( SECONDS >= deadline )); then
+            wait "$peer_pid" || :
+            return 1
+        fi
+        sleep .1
+    done
+    snapshot_load before > "$stem.ap-before.txt" || rc=1
+    if (( !rc )); then
+        timeout --signal=TERM --kill-after=2s 18s uv run --offline --no-project python -B "$witness" client "$source" "$target" enp4s0f4u2u4 > "$stem.client.json" 2>"$stem.client-errors.txt" || rc=1
+    fi
+    wait "$peer_pid" || rc=1
+    snapshot_load after > "$stem.ap-after.txt" || rc=1
+    (( !rc )) || return 1
+    uv run --offline --no-project python -B "$witness" attest "$tso_payload" "$stem.ap-before.txt" "$stem.ap-after.txt" "$stem.peer.txt" "$stem.client.json" "$expected_radio" > "$stem.qualified.json" 2>"$stem.attest-errors.txt"
+}
+run_tso_payload(){
+    local target=$1 expected_radio v6 enabled
+    enabled=$(remote 'cat /sys/module/ath12k/parameters/tx_tso') || return 1
+    [[ "$tso_payload:$enabled" == off:N || "$tso_payload:$enabled" == on:Y ]] || return 1
+    printf '%s\n' "$enabled" > "$prefix.tso-module-param.txt"
+    v6=$(wyse "ip -6 -o addr show dev wlp2s0 | awk '\$3==\"inet6\" && \$4 ~ /^fd76:7:/ && \$0 !~ /tentative|dadfailed/ {split(\$4,a,\"/\"); print a[1]; exit}'") || return 1
+    [[ $v6 =~ ^fd76:7:[0-9a-f:]+$ ]] || return 1
+    if [[ $band == 24 ]]; then expected_radio=ahb-c000000.wifi; else expected_radio=ahb-soc@0:wifi; fi
+    tso_payload_case 4 192.168.76.2 "$target" "$expected_radio" || return 1
+    tso_payload_case 6 fd76:7::2 "$v6" "$expected_radio" || return 1
+    echo TSO_PAYLOAD_QUALIFIED
 }
 guard || fail 'router no longer healthy'
 systemctl is-active --quiet wave7-lab-upstream-guard8.service || fail 'lab upstream'
@@ -953,6 +1008,9 @@ for band in "${bands[@]}"; do
                 ! rg -q 'dev enp4s0f4u2u4 ' "$prefix.load-$direction-route.txt"; then
                 cases_failed=1
                 break
+            fi
+            if [[ $tso_payload != none && $direction == uplink ]]; then
+                run_tso_payload "$target" > "$prefix.tso-witness.log" 2>&1 || { cases_failed=1; break; }
             fi
             if (( ap_load_series )) && [[ $direction == uplink ]]; then
                 series="$prefix.ap-load-series.txt"
