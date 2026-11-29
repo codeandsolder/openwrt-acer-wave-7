@@ -238,6 +238,8 @@ def read_run(path, band):
             phases[mode]['tx_retirement'] = retirement
         if tso := tso_summary(d['tx_delta']):
             phases[mode]['tx_tso'] = tso
+        if 'monitor_refill' in extra:
+            phases[mode]['monitor_refill'] = extra['monitor_refill']
         if 'tx_attempt' in extra:
             phases[mode]['tx_attempt'] = extra['tx_attempt']
         if 'reo_command' in extra:

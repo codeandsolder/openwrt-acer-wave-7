@@ -226,6 +226,45 @@ def rx_error_delta(before, after):
     return result
 
 
+MON_REFILL_COUNTERS = {"credits", "posted", "batches", "deferred"}
+
+
+def parse_monitor_refill(radio):
+    result = {}
+    for path, lines in radio.items():
+        dev = path.split("/")[-2]
+        counters = {}
+        for line in lines:
+            if not line.startswith("mon_refill_"):
+                continue
+            m = re.fullmatch(r"mon_refill_(\w+): (\d+)", line)
+            require(m and m[1] in MON_REFILL_COUNTERS | {"pending"} and
+                    m[1] not in counters and int(m[2]) < 2**32,
+                    "invalid or duplicate monitor refill counter")
+            counters[m[1]] = int(m[2])
+        if counters:
+            require(counters.keys() == MON_REFILL_COUNTERS | {"pending"},
+                    "incomplete monitor refill counters")
+            require(dev not in result, "duplicate monitor refill radio")
+            result[dev] = counters
+    require(not result or len(result) == len(radio), "incomplete per-radio monitor refill counters")
+    return result
+
+
+def monitor_refill_delta(before, after):
+    require(before.keys() == after.keys(), "monitor refill radio identities changed")
+    result = {}
+    for dev, counters in before.items():
+        later = after[dev]
+        delta = subtract({k: counters[k] for k in MON_REFILL_COUNTERS},
+                         {k: later[k] for k in MON_REFILL_COUNTERS})
+        result[dev] = dict(counters=delta,
+                           pending_before=counters["pending"], pending_after=later["pending"],
+                           buffers_per_publication=delta["posted"] / delta["batches"]
+                           if delta["batches"] else None)
+    return result
+
+
 def parse_tx_matrices(radio):
     tx = {}
     for k, lines in radio.items():
@@ -309,6 +348,8 @@ def parse(text):
     rx_text = "\n".join(header + [line for k, v in radio.items() for line in ["===" + k, *v]])
     tx = parse_tx_matrices(radio)
     extra = {}
+    if mon := parse_monitor_refill(radio):
+        extra["monitor_refill"] = mon
     if "CHANNEL_SURVEY" in sections_:
         extra["channel_survey"] = survey.describe_snapshot(sections_["CHANNEL_SURVEY"])
     if any(k.startswith("REO_CMD ") for k in sections_):
@@ -456,6 +497,9 @@ def compare(before, after):
         extra["htt_mlo"] = htt_mlo.compare(a["extra"]["htt_mlo"], b["extra"]["htt_mlo"],
                                            a["extra"]["htt_tx"], b["extra"]["htt_tx"],
                                            extra["htt_tx"])
+    if "monitor_refill" in a["extra"]:
+        extra["monitor_refill"] = monitor_refill_delta(a["extra"]["monitor_refill"],
+                                                      b["extra"]["monitor_refill"])
     if "rx_error_attribution" in a["extra"]:
         extra["rx_error_attribution"] = rx_error_delta(a["extra"]["rx_error_attribution"],
                                                        b["extra"]["rx_error_attribution"])

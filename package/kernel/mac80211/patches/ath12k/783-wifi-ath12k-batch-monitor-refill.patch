@@ -1,0 +1,444 @@
+Subject: [PATCH] wifi: ath12k: batch monitor buffer refill by retired ownership
+
+Bound monitor destination work by descriptors rather than completed PPDUs.
+Keep existing PPDU continuation state across polls and replace only buffers
+whose IDR ownership was actually retired. Publish replacements once per
+batch outside the destination SRNG lock, without allocating when no source
+credits are available. Retain refill debt across temporary allocation or
+credit failures and retry until it drains, with synchronous teardown
+cancellation. Prime the usable source ring and reserve alignment headroom
+rather than pulling an empty skb. Expose refill publication and debt
+counts.
+
+---
+
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -16,6 +16,7 @@
+ #include "core.h"
+ #include "dp_tx.h"
+ #include "dp_rx.h"
++#include "dp_mon.h"
+ #include "debug.h"
+ #include "debugfs.h"
+ #include "fw.h"
+@@ -735,6 +736,7 @@
+ static void ath12k_core_stop(struct ath12k_base *ab)
+ {
+ 	ath12k_dp_rx_reo_stop(ath12k_ab_to_dp(ab));
++	ath12k_dp_mon_buf_stop(ab, &ath12k_ab_to_dp(ab)->rxdma_mon_buf_ring);
+ 	ath12k_wmi_tx_close(ab);
+ 	ath12k_link_sta_rhash_tbl_destroy(ab);
+ 
+@@ -1057,6 +1059,7 @@
+ err_reo_cleanup:
+ 	ath12k_dp_rx_pdev_reo_cleanup(ab);
+ err_hif_stop:
++	ath12k_dp_mon_buf_stop(ab, &ath12k_ab_to_dp(ab)->rxdma_mon_buf_ring);
+ 	ath12k_wmi_tx_close(ab);
+ 	ath12k_hif_stop(ab);
+ err_wmi_detach:
+@@ -1470,6 +1473,7 @@
+ 	int ret, total_vdev;
+ 
+ 	ath12k_dp_rx_reo_stop(ath12k_ab_to_dp(ab));
++	ath12k_dp_mon_buf_stop(ab, &ath12k_ab_to_dp(ab)->rxdma_mon_buf_ring);
+ 
+ 	ath12k_wmi_tx_close(ab);
+ 	mutex_lock(&ab->core_lock);
+@@ -1821,6 +1825,8 @@
+ 	ath12k_hif_irq_disable(ab);
+ 	ath12k_hif_ce_irq_disable(ab);
+ 
++	ath12k_dp_mon_buf_stop(ab, &ath12k_ab_to_dp(ab)->rxdma_mon_buf_ring);
++
+ 	ath12k_hif_power_down(ab, false);
+ 
+ 	/* prepare for power up */
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -1305,6 +1305,16 @@
+ 	}
+ 	rcu_read_unlock();
+ 
++	len += scnprintf(buf + len, size - len,
++			 "\nmon_refill_credits: %u\nmon_refill_posted: %u\n"
++			 "mon_refill_batches: %u\nmon_refill_deferred: %u\n"
++			 "mon_refill_pending: %u\n",
++			 READ_ONCE(dp->rxdma_mon_buf_ring.refill_credits),
++			 READ_ONCE(dp->rxdma_mon_buf_ring.refill_posted),
++			 READ_ONCE(dp->rxdma_mon_buf_ring.refill_batches),
++			 READ_ONCE(dp->rxdma_mon_buf_ring.refill_deferred),
++			 READ_ONCE(dp->rxdma_mon_buf_ring.refill_pending));
++
+ 	len += scnprintf(buf + len, size - len, "\nREO Rx Received:\n");
+ 
+ 	for (i = 0; i < DP_REO_DST_RING_MAX; i++) {
+--- a/drivers/net/wireless/ath/ath12k/dp.h
++++ b/drivers/net/wireless/ath/ath12k/dp.h
+@@ -45,6 +45,15 @@
+ 	/* Protects bufs_idr */
+ 	spinlock_t idr_lock;
+ 	int bufs_max;
++	/* Monitor buffer refill state, protected by the source SRNG lock. */
++	struct ath12k_base *refill_ab;
++	struct delayed_work refill_work;
++	unsigned int refill_pending;
++	u32 refill_credits;
++	u32 refill_posted;
++	u32 refill_batches;
++	u32 refill_deferred;
++	bool refill_active;
+ };
+ 
+ struct dp_rxdma_ring {
+--- a/drivers/net/wireless/ath/ath12k/dp_mon.c
++++ b/drivers/net/wireless/ath/ath12k/dp_mon.c
+@@ -650,64 +650,45 @@
+ }
+ EXPORT_SYMBOL(ath12k_dp_mon_parse_status_buf);
+ 
+-int ath12k_dp_mon_buf_replenish(struct ath12k_base *ab,
+-				struct dp_rxdma_mon_ring *buf_ring,
+-				int req_entries)
++#define ATH12K_MON_REFILL_RETRY_MS 10
++
++static int ath12k_dp_mon_buf_post(struct ath12k_base *ab,
++				  struct dp_rxdma_mon_ring *buf_ring,
++				  struct hal_srng *srng)
+ {
+ 	struct hal_mon_buf_ring *mon_buf;
+ 	struct sk_buff *skb;
+-	struct hal_srng *srng;
+ 	dma_addr_t paddr;
+ 	u32 cookie;
+ 	int buf_id;
+ 
+-	srng = &ab->hal.srng_list[buf_ring->refill_buf_ring.ring_id];
+-	spin_lock_bh(&srng->lock);
+-	ath12k_hal_srng_access_begin(ab, srng);
+-
+-	while (req_entries > 0) {
+-		skb = dev_alloc_skb(DP_RX_BUFFER_SIZE + DP_RX_BUFFER_ALIGN_SIZE);
+-		if (unlikely(!skb))
+-			goto fail_alloc_skb;
+-
+-		if (!IS_ALIGNED((unsigned long)skb->data, DP_RX_BUFFER_ALIGN_SIZE)) {
+-			skb_pull(skb,
+-				 PTR_ALIGN(skb->data, DP_RX_BUFFER_ALIGN_SIZE) -
+-				 skb->data);
+-		}
+-
+-		paddr = dma_map_single(ab->dev, skb->data,
+-				       skb->len + skb_tailroom(skb),
+-				       DMA_FROM_DEVICE);
+-
+-		if (unlikely(dma_mapping_error(ab->dev, paddr)))
+-			goto fail_free_skb;
+-
+-		spin_lock_bh(&buf_ring->idr_lock);
+-		buf_id = idr_alloc(&buf_ring->bufs_idr, skb, 0,
+-				   buf_ring->bufs_max * 3, GFP_ATOMIC);
+-		spin_unlock_bh(&buf_ring->idr_lock);
+-
+-		if (unlikely(buf_id < 0))
+-			goto fail_dma_unmap;
+-
+-		mon_buf = ath12k_hal_srng_src_get_next_entry(ab, srng);
+-		if (unlikely(!mon_buf))
+-			goto fail_idr_remove;
+-
+-		ATH12K_SKB_RXCB(skb)->paddr = paddr;
+-
+-		cookie = u32_encode_bits(buf_id, DP_RXDMA_BUF_COOKIE_BUF_ID);
+-
+-		mon_buf->paddr_lo = cpu_to_le32(lower_32_bits(paddr));
+-		mon_buf->paddr_hi = cpu_to_le32(upper_32_bits(paddr));
+-		mon_buf->cookie = cpu_to_le64(cookie);
+-
+-		req_entries--;
+-	}
+-
+-	ath12k_hal_srng_access_end(ab, srng);
+-	spin_unlock_bh(&srng->lock);
++	skb = dev_alloc_skb(DP_RX_BUFFER_SIZE + DP_RX_BUFFER_ALIGN_SIZE);
++	if (unlikely(!skb))
++		return -ENOMEM;
++
++	skb_reserve(skb, PTR_ALIGN(skb->data, DP_RX_BUFFER_ALIGN_SIZE) - skb->data);
++	paddr = dma_map_single(ab->dev, skb->data, skb_tailroom(skb),
++			       DMA_FROM_DEVICE);
++	if (unlikely(dma_mapping_error(ab->dev, paddr)))
++		goto fail_free_skb;
++
++	spin_lock_bh(&buf_ring->idr_lock);
++	buf_id = idr_alloc(&buf_ring->bufs_idr, skb, 0,
++			   buf_ring->bufs_max * 3, GFP_ATOMIC);
++	spin_unlock_bh(&buf_ring->idr_lock);
++	if (unlikely(buf_id < 0))
++		goto fail_dma_unmap;
++
++	mon_buf = ath12k_hal_srng_src_get_next_entry(ab, srng);
++	if (unlikely(!mon_buf))
++		goto fail_idr_remove;
++
++	*ATH12K_SKB_RXCB(skb) = (struct ath12k_skb_rxcb){ .paddr = paddr };
++	cookie = u32_encode_bits(buf_id, DP_RXDMA_BUF_COOKIE_BUF_ID);
++	mon_buf->paddr_lo = cpu_to_le32(lower_32_bits(paddr));
++	mon_buf->paddr_hi = cpu_to_le32(upper_32_bits(paddr));
++	mon_buf->cookie = cpu_to_le64(cookie);
++
+ 	return 0;
+ 
+ fail_idr_remove:
+@@ -715,16 +696,120 @@
+ 	idr_remove(&buf_ring->bufs_idr, buf_id);
+ 	spin_unlock_bh(&buf_ring->idr_lock);
+ fail_dma_unmap:
+-	dma_unmap_single(ab->dev, paddr, skb->len + skb_tailroom(skb),
+-			 DMA_FROM_DEVICE);
++	dma_unmap_single(ab->dev, paddr, skb_tailroom(skb), DMA_FROM_DEVICE);
+ fail_free_skb:
+ 	dev_kfree_skb_any(skb);
+-fail_alloc_skb:
+-	ath12k_hal_srng_access_end(ab, srng);
++	return -ENOMEM;
++}
++
++int ath12k_dp_mon_buf_replenish(struct ath12k_base *ab,
++				struct dp_rxdma_mon_ring *buf_ring,
++				unsigned int retired)
++{
++	struct hal_srng *srng;
++	unsigned int count, posted = 0;
++	int ret = 0;
++
++	srng = &ab->hal.srng_list[buf_ring->refill_buf_ring.ring_id];
++	spin_lock_bh(&srng->lock);
++	if (!buf_ring->refill_active ||
++	    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags)) {
++		ret = -ESHUTDOWN;
++		goto out;
++	}
++
++	/* Only a retired IDR owner creates replacement credit. The
++	 * source ring has one permanently unused slot.
++	 */
++	if (WARN_ON_ONCE(retired > buf_ring->bufs_max - 1 -
++			 buf_ring->refill_pending)) {
++		ret = -EINVAL;
++		goto out;
++	}
++	buf_ring->refill_pending += retired;
++	buf_ring->refill_credits += retired;
++	if (!buf_ring->refill_pending)
++		goto out;
++
++	ath12k_hal_srng_access_begin(ab, srng);
++	count = min_t(unsigned int, buf_ring->refill_pending,
++		      ath12k_hal_srng_src_num_free(ab, srng, false));
++	/* Runtime retries are bounded, but initial priming can fill the ring. */
++	count = min(count, max_t(unsigned int, retired, NAPI_POLL_WEIGHT));
++	while (posted < count) {
++		ret = ath12k_dp_mon_buf_post(ab, buf_ring, srng);
++		if (ret)
++			break;
++		posted++;
++	}
++	if (posted) {
++		ath12k_hal_srng_access_end(ab, srng);
++		buf_ring->refill_batches++;
++		buf_ring->refill_posted += posted;
++	}
++
++	buf_ring->refill_pending -= posted;
++	if (buf_ring->refill_pending) {
++		if (schedule_delayed_work(&buf_ring->refill_work,
++					  msecs_to_jiffies(ATH12K_MON_REFILL_RETRY_MS)))
++			buf_ring->refill_deferred++;
++		if (!ret)
++			ret = -ENOBUFS;
++	}
++out:
+ 	spin_unlock_bh(&srng->lock);
+-	return -ENOMEM;
++	return ret;
+ }
+ EXPORT_SYMBOL(ath12k_dp_mon_buf_replenish);
++
++static void ath12k_dp_mon_refill_work(struct work_struct *work)
++{
++	struct dp_rxdma_mon_ring *buf_ring;
++
++	buf_ring = container_of(to_delayed_work(work), struct dp_rxdma_mon_ring,
++				refill_work);
++	ath12k_dp_mon_buf_replenish(buf_ring->refill_ab, buf_ring, 0);
++}
++
++int ath12k_dp_mon_buf_init(struct ath12k_base *ab,
++			   struct dp_rxdma_mon_ring *buf_ring)
++{
++	int ret;
++
++	if (WARN_ON_ONCE(buf_ring->bufs_max < 2))
++		return -EINVAL;
++
++	INIT_DELAYED_WORK(&buf_ring->refill_work, ath12k_dp_mon_refill_work);
++	buf_ring->refill_ab = ab;
++	buf_ring->refill_pending = 0;
++	buf_ring->refill_credits = 0;
++	buf_ring->refill_posted = 0;
++	buf_ring->refill_batches = 0;
++	buf_ring->refill_deferred = 0;
++	buf_ring->refill_active = true;
++
++	ret = ath12k_dp_mon_buf_replenish(ab, buf_ring, buf_ring->bufs_max - 1);
++	if (ret)
++		ath12k_dp_mon_buf_stop(ab, buf_ring);
++	return ret;
++}
++
++void ath12k_dp_mon_buf_stop(struct ath12k_base *ab,
++			    struct dp_rxdma_mon_ring *buf_ring)
++{
++	struct hal_srng *srng;
++
++	if (!buf_ring->refill_ab)
++		return;
++
++	srng = &ab->hal.srng_list[buf_ring->refill_buf_ring.ring_id];
++	spin_lock_bh(&srng->lock);
++	buf_ring->refill_active = false;
++	spin_unlock_bh(&srng->lock);
++
++	cancel_delayed_work_sync(&buf_ring->refill_work);
++	buf_ring->refill_ab = NULL;
++}
+ 
+ int ath12k_dp_mon_status_bufs_replenish(struct ath12k_base *ab,
+ 					struct dp_rxdma_mon_ring *rx_ring,
+--- a/drivers/net/wireless/ath/ath12k/dp_mon.h
++++ b/drivers/net/wireless/ath/ath12k/dp_mon.h
+@@ -83,9 +83,13 @@
+ 	struct dp_mon_mpdu *tx_mon_mpdu;
+ };
+ 
++int ath12k_dp_mon_buf_init(struct ath12k_base *ab,
++			   struct dp_rxdma_mon_ring *buf_ring);
++void ath12k_dp_mon_buf_stop(struct ath12k_base *ab,
++			    struct dp_rxdma_mon_ring *buf_ring);
+ int ath12k_dp_mon_buf_replenish(struct ath12k_base *ab,
+ 				struct dp_rxdma_mon_ring *buf_ring,
+-				int req_entries);
++				unsigned int retired);
+ int ath12k_dp_mon_status_bufs_replenish(struct ath12k_base *ab,
+ 					struct dp_rxdma_mon_ring *rx_ring,
+ 					int req_entries);
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -235,8 +235,7 @@
+ {
+ 	int num_entries;
+ 
+-	num_entries = rx_ring->refill_buf_ring.size /
+-		ath12k_hal_srng_get_entrysize(ab, ringtype);
++	num_entries = ab->hal.srng_list[rx_ring->refill_buf_ring.ring_id].num_entries;
+ 
+ 	rx_ring->bufs_max = num_entries;
+ 
+@@ -244,7 +243,7 @@
+ 		ath12k_dp_mon_status_bufs_replenish(ab, rx_ring,
+ 						    num_entries);
+ 	else
+-		ath12k_dp_mon_buf_replenish(ab, rx_ring, num_entries);
++		return ath12k_dp_mon_buf_init(ab, rx_ring);
+ 
+ 	return 0;
+ }
+@@ -1659,6 +1658,7 @@
+ 	struct dp_srng *srng;
+ 	int i;
+ 
++	ath12k_dp_mon_buf_stop(ab, &dp->rxdma_mon_buf_ring);
+ 	ath12k_dp_srng_cleanup(ab, &dp->rx_refill_buf_ring.refill_buf_ring);
+ 
+ 	for (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_mon.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_mon.c
+@@ -3230,7 +3230,7 @@
+ }
+ 
+ static int
+-ath12k_wifi7_dp_mon_srng_process(struct ath12k_pdev_dp *pdev_dp, int *budget,
++ath12k_wifi7_dp_mon_srng_process(struct ath12k_pdev_dp *pdev_dp, int budget,
+ 				 struct napi_struct *napi)
+ {
+ 	struct ath12k_dp *dp = pdev_dp->dp;
+@@ -3247,6 +3247,7 @@
+ 	struct sk_buff_head skb_list;
+ 	u64 cookie;
+ 	int num_buffs_reaped = 0, srng_id, buf_id;
++	unsigned int retired = 0;
+ 	u32 hal_status, end_offset, info0, end_reason;
+ 	u8 pdev_idx = ath12k_hw_mac_id_to_pdev_id(ab->hw_params, pdev_dp->mac_id);
+ 
+@@ -3259,7 +3260,7 @@
+ 	spin_lock_bh(&srng->lock);
+ 	ath12k_hal_srng_access_begin(ab, srng);
+ 
+-	while (likely(*budget)) {
++	while (num_buffs_reaped < budget) {
+ 		mon_dst_desc = ath12k_hal_srng_dst_peek(ab, srng);
+ 		if (unlikely(!mon_dst_desc))
+ 			break;
+@@ -3285,6 +3286,7 @@
+ 			goto move_next;
+ 		}
+ 
++		retired++;
+ 		rxcb = ATH12K_SKB_RXCB(skb);
+ 		ath12k_dp_unmap_rx_buf(dp, skb);
+ 
+@@ -3303,14 +3305,9 @@
+ 			goto move_next;
+ 		}
+ 
+-		/* Calculate the budget when the ring descriptor with the
+-		 * HAL_MON_END_OF_PPDU to ensure that one PPDU worth of data is always
+-		 * reaped. This helps to efficiently utilize the NAPI budget.
+-		 */
+-		if (end_reason == HAL_MON_END_OF_PPDU) {
+-			*budget -= 1;
++		/* PPDU continuation state survives a bounded NAPI poll. */
++		if (end_reason == HAL_MON_END_OF_PPDU)
+ 			rxcb->is_end_of_ppdu = true;
+-		}
+ 
+ 		end_offset = u32_get_bits(info0, HAL_MON_DEST_INFO0_END_OFFSET);
+ 		if (likely(end_offset <= DP_RX_BUFFER_SIZE)) {
+@@ -3325,13 +3322,15 @@
+ 		__skb_queue_tail(&skb_list, skb);
+ 
+ move_next:
+-		ath12k_dp_mon_buf_replenish(ab, buf_ring, 1);
+ 		ath12k_hal_srng_dst_get_next_entry(ab, srng);
+ 		num_buffs_reaped++;
+ 	}
+ 
+ 	ath12k_hal_srng_access_end(ab, srng);
+ 	spin_unlock_bh(&srng->lock);
++
++	if (retired)
++		ath12k_dp_mon_buf_replenish(ab, buf_ring, retired);
+ 
+ 	if (!num_buffs_reaped)
+ 		return 0;
+@@ -3402,7 +3401,7 @@
+ 	if (dp->hw_params->rxdma1_enable) {
+ 		if (monitor_mode == ATH12K_DP_RX_MONITOR_MODE)
+ 			num_buffs_reaped = ath12k_wifi7_dp_mon_srng_process(dp_pdev,
+-									    &budget,
++									    budget,
+ 									    napi);
+ 	} else {
+ 		ar = ath12k_pdev_dp_to_ar(dp_pdev);
