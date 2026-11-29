@@ -1,0 +1,20 @@
+{
+  "parent_sha": "fb05365beaeab7eff9949cf438eb65dba53cb37d779b5fd1d7ac57e0184baa44",
+  "parent_rev": "r0+39019-23670f79e6-ap-dhcp-guard8",
+  "parent_builder": "23670f79e62b872210c2fa388c3313c05d25e2ae",
+  "fit_sha": "59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e",
+  "kernel": "6.18.64",
+  "modules": {
+    "ath12k_wifi7.ko": [
+      "cc9adfec4dbee4a992f99b8b9f669cb5dadcec0402008400b00c79e982144b60",
+      "8d1ba9898861aa194c10f86e9f798effa846c5160ac216c1d0ab22431b3a9bf3"
+    ],
+    "mac80211.ko": [
+      "736342a6c2fa014ca9bc1920a5782b1871884ae2047924da42efd2561c174b00",
+      "0db2c5b24b768805197a37905f36e39d320d9648184f4aa36c642f0a9ae64281"
+    ]
+  },
+  "patch_commit": "9095ab9c0f5a805df3e83a49f7bf8b4b9713d05b",
+  "patch_key": "trial_tx_retirement_batch_commit",
+  "filename": "wave7-lab-6g160-tx-retirement-batch-sysupgrade.bin"
+}
