@@ -1,0 +1,222 @@
+Subject: [PATCH] wifi: ath12k: describe supported PPE direct-switch rings
+
+Use the full 32-byte PPE RX primary descriptor and chip-specific UMAC
+ring offsets. Keep unsupported devices and shadow registration inactive
+until an owner explicitly allocates the direct-switch rings.
+
+---
+
+--- a/drivers/net/wireless/ath/ath12k/hal.c
++++ b/drivers/net/wireless/ath/ath12k/hal.c
+@@ -234,6 +234,9 @@
+ 		return -EINVAL;
+ 
+ 	srng_config = &ab->hal.srng_config[ring_type];
++
++	if (!srng_config->max_rings || !srng_config->entry_size)
++		return -EOPNOTSUPP;
+ 
+ 	return (srng_config->max_size / srng_config->entry_size);
+ }
+@@ -693,7 +696,9 @@
+ 
+ 		if (ring_type == HAL_CE_SRC ||
+ 		    ring_type == HAL_CE_DST ||
+-			ring_type == HAL_CE_DST_STATUS)
++		    ring_type == HAL_CE_DST_STATUS ||
++		    ring_type == HAL_REO2PPE ||
++		    ring_type == HAL_PPE2TCL)
+ 			continue;
+ 
+ 		if (srng_config->mac_type == ATH12K_HAL_SRNG_DMAC ||
+--- a/drivers/net/wireless/ath/ath12k/hal.h
++++ b/drivers/net/wireless/ath/ath12k/hal.h
+@@ -317,6 +317,7 @@
+ 	HAL_RXDMA_MONITOR_DST,
+ 	HAL_RXDMA_MONITOR_DESC,
+ 	HAL_RXDMA_DIR_BUF,
++	HAL_REO2PPE,
+ 	HAL_PPE2TCL,
+ 	HAL_PPE_RELEASE,
+ 	HAL_TX_MONITOR_BUF,
+@@ -1191,6 +1192,8 @@
+ 	u32 umac_ce1_dest_reg_base;
+ 
+ 	u32 ppe_rel_ring_base;
++	u32 reo2ppe_ring_base;
++	u32 ppe2tcl_ring_base_lsb;
+ 
+ 	u32 reo2_ring_base;
+ 	u32 reo1_misc_ctrl_addr;
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hal.h
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hal.h
+@@ -108,7 +108,7 @@
+ #define HAL_TCL_STATUS_RING_HP			0x00002048
+ 
+ /* PPE2TCL1 Ring address */
+-#define HAL_TCL_PPE2TCL1_RING_BASE_LSB		0x00000c48
++#define HAL_REO2PPE_HP				0x00003090
+ #define HAL_TCL_PPE2TCL1_RING_HP		0x00002038
+ 
+ /* WBM PPE Release Ring address */
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hal_desc.h
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hal_desc.h
+@@ -2673,19 +2673,50 @@
+  *		entries into this Ring has looped around the ring.
+  */
+ 
+-#define HAL_TCL_ENTRANCE_FROM_PPE_RING_INFO0_DATA_LENGTH	GENMASK(13, 0)
+-#define HAL_TCL_ENTRANCE_FROM_PPE_RING_INFO0_L4_CSUM_STATUS	BIT(14)
+-#define HAL_TCL_ENTRANCE_FROM_PPE_RING_INFO0_L3_CSUM_STATUS	BIT(15)
+-#define HAL_TCL_ENTRANCE_FROM_PPE_RING_INFO0_PID		GENMASK(27, 24)
+-#define HAL_TCL_ENTRANCE_FROM_PPE_RING_INFO0_QDISC		BIT(28)
+-#define HAL_TCL_ENTRANCE_FROM_PPE_RING_INFO0_MULTICAST	BIT(29)
+-#define HAL_TCL_ENTRANCE_FROM_PPE_RING_INFO0_MORE		BIT(30)
+-#define HAL_TCL_ENTRANCE_FROM_PPE_RING_INFO0_VALID_TOGGLE	BIT(31)
++/* PPE RX primary descriptor, shared with the Ethernet DMA engine. */
++#define HAL_PPE2TCL_INFO0_ADDR_HI		GENMASK(7, 0)
++#define HAL_PPE2TCL_INFO0_DROP_PREC		GENMASK(9, 8)
++#define HAL_PPE2TCL_INFO0_FAKE_MAC_HEADER	BIT(10)
++#define HAL_PPE2TCL_INFO0_KNOWN_IND		BIT(11)
++#define HAL_PPE2TCL_INFO0_CPU_CODE_VALID	BIT(12)
++#define HAL_PPE2TCL_INFO0_TUNNEL_TERM_IND	BIT(13)
++#define HAL_PPE2TCL_INFO0_TUNNEL_TYPE		BIT(14)
++#define HAL_PPE2TCL_INFO0_WIFI_QOS_FLAG		BIT(15)
++#define HAL_PPE2TCL_INFO0_SERVICE_CODE		GENMASK(24, 16)
++#define HAL_PPE2TCL_INFO0_INT_PRI		GENMASK(29, 26)
++#define HAL_PPE2TCL_INFO0_MORE			BIT(30)
++#define HAL_PPE2TCL_INFO1_SRC_INFO		GENMASK(15, 0)
++#define HAL_PPE2TCL_INFO1_DST_INFO		GENMASK(31, 16)
++#define HAL_PPE2TCL_INFO2_DATA_LENGTH		GENMASK(17, 0)
++#define HAL_PPE2TCL_INFO2_POOL_ID		GENMASK(23, 18)
++#define HAL_PPE2TCL_INFO2_WIFI_QOS		GENMASK(31, 24)
++#define HAL_PPE2TCL_INFO3_DATA_OFFSET		GENMASK(11, 0)
++#define HAL_PPE2TCL_INFO3_L4_CSUM_STATUS	BIT(12)
++#define HAL_PPE2TCL_INFO3_L3_CSUM_STATUS	BIT(13)
++#define HAL_PPE2TCL_INFO3_HASH_FLAG		GENMASK(15, 14)
++#define HAL_PPE2TCL_INFO3_HASH_VALUE		GENMASK(31, 16)
++#define HAL_PPE2TCL_INFO4_DSCP			GENMASK(7, 0)
++#define HAL_PPE2TCL_INFO4_VALID_TOGGLE		BIT(8)
++#define HAL_PPE2TCL_INFO4_PPPOE_FLAG		BIT(9)
++#define HAL_PPE2TCL_INFO4_SVLAN_FLAG		BIT(10)
++#define HAL_PPE2TCL_INFO4_CVLAN_FLAG		BIT(11)
++#define HAL_PPE2TCL_INFO4_PID			GENMASK(15, 12)
++#define HAL_PPE2TCL_INFO4_L3_OFFSET		GENMASK(23, 16)
++#define HAL_PPE2TCL_INFO4_L4_OFFSET		GENMASK(31, 24)
+ 
+ struct hal_tcl_entrance_from_ppe_ring {
+ 	__le32 buffer_addr;
+ 	__le32 info0;
+-} __packed;
++	__le32 opaque_lo;
++	__le32 opaque_hi;
++	__le32 info1;
++	__le32 info2;
++	__le32 info3;
++	__le32 info4;
++} __packed;
++
++static_assert(sizeof(struct hal_tcl_entrance_from_ppe_ring) == 32);
++static_assert(sizeof(struct hal_reo_dest_ring) == 32);
+ 
+ #define HAL_MON_DEST_COOKIE_BUF_ID      GENMASK(17, 0)
+ 
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hal_qcn9274.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hal_qcn9274.c
+@@ -169,14 +169,6 @@
+ 		.mac_type = ATH12K_HAL_SRNG_PMAC,
+ 		.ring_dir = HAL_SRNG_DIR_SRC,
+ 		.max_size = HAL_RXDMA_RING_MAX_SIZE_BE,
+-	},
+-	[HAL_PPE2TCL] = {
+-		.start_ring_id = HAL_SRNG_RING_ID_PPE2TCL1,
+-		.max_rings = 1,
+-		.entry_size = sizeof(struct hal_tcl_entrance_from_ppe_ring) >> 2,
+-		.mac_type = ATH12K_HAL_SRNG_PMAC,
+-		.ring_dir = HAL_SRNG_DIR_SRC,
+-		.max_size = HAL_SW2TCL1_RING_BASE_MSB_RING_SIZE,
+ 	},
+ 	[HAL_PPE_RELEASE] = {
+ 		.start_ring_id = HAL_SRNG_RING_ID_WBM_PPE_RELEASE,
+@@ -302,6 +294,9 @@
+ };
+ 
+ const struct ath12k_hw_regs qcn9274_v2_regs = {
++	.reo2ppe_ring_base = 0x00000938,
++	.ppe2tcl_ring_base_lsb = 0x00000c48,
++
+ 	/* SW2TCL(x) R0 ring configuration address */
+ 	.tcl1_ring_id = 0x00000908,
+ 	.tcl1_ring_misc = 0x00000910,
+@@ -487,6 +482,9 @@
+ };
+ 
+ const struct ath12k_hw_regs qcn6432_regs = {
++	.reo2ppe_ring_base = 0x00000938,
++	.ppe2tcl_ring_base_lsb = 0x00000c58,
++
+ 	/* SW2TCL(x) R0 ring configuration address */
+ 	.tcl1_ring_id = 0x00000918,
+ 	.tcl1_ring_misc = 0x00000920,
+@@ -558,6 +556,9 @@
+ };
+ 
+ const struct ath12k_hw_regs ipq5424_regs = {
++	.reo2ppe_ring_base = 0x00000938,
++	.ppe2tcl_ring_base_lsb = 0x00000c58,
++
+ 	/* SW2TCL(x) R0 ring configuration address */
+ 	.tcl1_ring_id = 0x00000918,
+ 	.tcl1_ring_misc = 0x00000920,
+@@ -1043,6 +1044,40 @@
+ 			    HAL_WBM_SW_COOKIE_CONV_CFG_WBM2SW5_EN,
+ };
+ 
++/* Only chips with both hardware ring offsets support direct switching.
++ * These are descriptions, not an allocation or activation of the rings.
++ */
++static void ath12k_hal_srng_ppe_config(struct ath12k_hal *hal)
++{
++	if (!hal->regs->reo2ppe_ring_base || !hal->regs->ppe2tcl_ring_base_lsb)
++		return;
++
++	hal->srng_config[HAL_REO2PPE] = (struct hal_srng_config) {
++		.start_ring_id = HAL_SRNG_RING_ID_REO2PPE,
++		.max_rings = 1,
++		.entry_size = sizeof(struct hal_reo_dest_ring) >> 2,
++		.mac_type = ATH12K_HAL_SRNG_UMAC,
++		.ring_dir = HAL_SRNG_DIR_DST,
++		.max_size = HAL_REO_REO2SW1_RING_BASE_MSB_RING_SIZE,
++		.reg_start = {
++			HAL_SEQ_WCSS_UMAC_REO_REG + hal->regs->reo2ppe_ring_base,
++			HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO2PPE_HP,
++		},
++	};
++	hal->srng_config[HAL_PPE2TCL] = (struct hal_srng_config) {
++		.start_ring_id = HAL_SRNG_RING_ID_PPE2TCL1,
++		.max_rings = 1,
++		.entry_size = sizeof(struct hal_tcl_entrance_from_ppe_ring) >> 2,
++		.mac_type = ATH12K_HAL_SRNG_UMAC,
++		.ring_dir = HAL_SRNG_DIR_SRC,
++		.max_size = HAL_SW2TCL1_RING_BASE_MSB_RING_SIZE,
++		.reg_start = {
++			HAL_SEQ_WCSS_UMAC_TCL_REG + hal->regs->ppe2tcl_ring_base_lsb,
++			HAL_SEQ_WCSS_UMAC_TCL_REG + HAL_TCL_PPE2TCL1_RING_HP,
++		},
++	};
++}
++
+ static int ath12k_hal_srng_create_config_qcn9274(struct ath12k_hal *hal)
+ {
+ 	struct hal_srng_config *s;
+@@ -1141,9 +1176,7 @@
+ 	 * RXDMA_MONITOR_DST, RXDMA_MONITOR_DESC, RXDMA_DIR_BUF_SRC,
+ 	 * RXDMA_RX_MONITOR_BUF, TX_MONITOR_BUF, TX_MONITOR_DST, SW2RXDMA
+ 	 */
+-	s = &hal->srng_config[HAL_PPE2TCL];
+-	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_TCL_REG + HAL_TCL_PPE2TCL1_RING_BASE_LSB;
+-	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_TCL_REG + HAL_TCL_PPE2TCL1_RING_HP;
++	ath12k_hal_srng_ppe_config(hal);
+ 
+ 	s = &hal->srng_config[HAL_PPE_RELEASE];
+ 	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_WBM_REG +
