@@ -1,0 +1,16 @@
+{
+  "parent_sha": "fb05365beaeab7eff9949cf438eb65dba53cb37d779b5fd1d7ac57e0184baa44",
+  "parent_rev": "r0+39019-23670f79e6-ap-dhcp-guard8",
+  "parent_builder": "23670f79e62b872210c2fa388c3313c05d25e2ae",
+  "fit_sha": "59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e",
+  "kernel": "6.18.64",
+  "modules": {
+    "ath12k.ko": [
+      "223d5b7b5f2f6d4569368947f9cb6f88c7973e9554d8dcf7a5aa215897eea4ea",
+      "06626c3f237b30c9ede95e986264ebf312f527b106d26bbe2ae05dba9f28b5f4"
+    ]
+  },
+  "patch_commit": "0b91894e298dc91a0705aaf87ad0d24beaadc04b",
+  "patch_key": "trial_tso_enabled_commit",
+  "filename": "wave7-lab-6g160-tso-enabled-cumulative-sysupgrade.bin"
+}
