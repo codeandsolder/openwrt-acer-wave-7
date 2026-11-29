@@ -33,13 +33,15 @@ def main():
     assert enqueue.index('atomic_inc(') < enqueue.index('hp_pending = true') < enqueue.index('ath12k_wifi7_tx_publish(')
     assert 'ath12k_wifi7_tx_publish(dp, ti.ring_id, tcl_ring);\n\t\tdp->device_stats.tx_err.desc_na' in tx
     util = (args.source / 'net/mac80211/util.c').read_text()
-    scheduler = '\n'.join(one(hw, rf'^static (?:bool|void) {name}\(.*?^}}') for name in
-                          ('ath12k_wifi7_tx_can_batch', 'ath12k_wifi7_tx_push_queue'))
+    scheduler = one(mac, r'^static inline bool ieee80211_tx_can_batch\(.*?^\}')
+    scheduler += '\n' + one(hw, r'^static void ath12k_wifi7_tx_push_queue\(.*?^\}')
+    scheduler += '\n' + one((args.source / 'net/mac80211/tx.c').read_text(), r'^static bool\s+ieee80211_txq_defer_arrival\(.*?^\}')
     scheduler += '\n' + '\n'.join(one(util, rf'^(?:static )?void {name}\(.*?^}}') for name in
                           ('wake_tx_push_queue', 'ieee80211_handle_wake_tx_queue_ac',
-                           'ieee80211_handle_wake_tx_queue', 'ieee80211_aql_wake_txqs'))
+                           'ieee80211_handle_wake_tx_queue', 'ieee80211_deferred_wake_txqs'))
     assert re.search(r'\.wake_tx_queue\s*= ieee80211_handle_wake_tx_queue,', hw)
     assert re.search(r'\.txq_push\s*= ath12k_wifi7_tx_push_queue,', hw)
+    defer = one((args.source / 'net/mac80211/ieee80211_i.h').read_text(), r'^static inline void\s+ieee80211_defer_txq_wake\(.*?^\}')
     direct = one(hw, r'^static void ath12k_wifi7_mac_op_tx\(.*?^}')
     assert 'skb, NULL)' in direct
     code = r'''
@@ -142,8 +144,9 @@ struct ieee80211_txq {struct ieee80211_sta *sta;struct ieee80211_sub_if_data *vi
 struct ieee80211_local;
 struct ieee80211_hw {struct ieee80211_local *local;struct ieee80211_txq *queues[4];unsigned n,next,returned,ac;bool active;};
 struct ieee80211_ops {void (*txq_push)(struct ieee80211_hw *,struct ieee80211_txq *);};
-struct tasklet_struct {unsigned unused;};
-struct ieee80211_local {struct ieee80211_hw hw;struct ieee80211_ops *ops;int handle_wake_tx_queue_lock;bool in_reconfig,quiescing,suspended,started,aql_wake_disabled;struct tasklet_struct aql_txq_tasklet;};
+struct tasklet_struct {bool scheduled;};
+typedef unsigned atomic_t;
+struct ieee80211_local {struct ieee80211_hw hw;struct ieee80211_ops *ops;int handle_wake_tx_queue_lock;bool in_reconfig,quiescing,suspended,started,txq_wake_disabled;struct tasklet_struct txq_wake_tasklet;atomic_t txq_wake_acs;};
 #define IEEE80211_NUM_ACS 4
 #define IEEE80211_SDATA_IN_DRIVER BIT(0)
 #define IEEE80211_TXQ_DIRTY 1
@@ -156,6 +159,11 @@ struct ieee80211_local {struct ieee80211_hw hw;struct ieee80211_ops *ops;int han
 #define ieee80211_sdata_running(v) ((v)->running)
 static void set_bit(unsigned bit,unsigned long *flags){*flags|=1ul<<bit;}
 static unsigned rcu_depth;
+static bool softirq;
+static bool in_serving_softirq(void){return softirq;}
+static void atomic_or(unsigned v,atomic_t *a){*a|=v;}
+static unsigned atomic_xchg(atomic_t *a,unsigned v){unsigned old=*a;*a=v;return old;}
+static void tasklet_schedule(struct tasklet_struct *t){t->scheduled=true;}
 static void rcu_read_lock(void){rcu_depth++;}
 static void rcu_read_unlock(void){assert(rcu_depth);rcu_depth--;}
 static struct ieee80211_local *hw_to_local(struct ieee80211_hw *hw){return hw->local;}
@@ -183,7 +191,7 @@ static void ath12k_wifi7_mac_tx(struct ieee80211_hw *hw,struct ieee80211_tx_cont
     for(unsigned i=0;i<skb->fanout;i++)submit(&devices[(skb->device+i)%DEVICES],(u8)skb->ring,batch);
 }
 static void drv_tx(struct ieee80211_local *local,struct ieee80211_tx_control *control,struct sk_buff *skb){ath12k_wifi7_mac_tx(&local->hw,control,skb,NULL);}
-''' + scheduler + r'''
+''' + defer + '\n' + scheduler + r'''
 static struct sk_buff normal(void){return (struct sk_buff){.hdr={.frame_control=0x08},.info={.flags=IEEE80211_TX_CTL_HW_80211_ENCAP},.fanout=1};}
 static uint32_t rng=0x4c2b9d1u;
 static unsigned rand32(void){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;return rng;}
@@ -218,13 +226,13 @@ int main(void){
     init();struct ath12k_wifi7_tx_batch late={0};submit(&devices[0],0,NULL);
     ath12k_wifi7_tx_batch_record(&late,&devices[0],0);ath12k_wifi7_tx_batch_flush(&late);drained();assert(writes()==1);cases++;
     /* Exercise every frame category and explicit ordering/PS boundary. */
-    struct sk_buff s=normal();s.data=&s.hdr;assert(ath12k_wifi7_tx_can_batch(&s));
-    s.info.flags=0;assert(ath12k_wifi7_tx_can_batch(&s));
-    for(unsigned fc=0;fc<256;fc+=4){s.hdr.frame_control=fc;assert(ath12k_wifi7_tx_can_batch(&s)==ieee80211_is_data_present(fc));cases++;}
+    struct sk_buff s=normal();s.data=&s.hdr;assert(ieee80211_tx_can_batch(&s));
+    s.info.flags=0;assert(ieee80211_tx_can_batch(&s));
+    for(unsigned fc=0;fc<256;fc+=4){s.hdr.frame_control=fc;assert(ieee80211_tx_can_batch(&s)==ieee80211_is_data_present(fc));cases++;}
     const uint32_t flags[]={IEEE80211_TX_CTL_REQ_TX_STATUS,IEEE80211_TX_CTL_CLEAR_PS_FILT,IEEE80211_TX_CTL_SEND_AFTER_DTIM,IEEE80211_TX_CTL_INJECTED,IEEE80211_TX_CTL_RATE_CTRL_PROBE,IEEE80211_TX_INTFL_OFFCHAN_TX_OK,IEEE80211_TX_INTFL_RETRIED,IEEE80211_TX_CTL_NO_PS_BUFFER,IEEE80211_TX_INTFL_RETRANSMISSION,IEEE80211_TX_INTFL_MLME_CONN_TX,IEEE80211_TX_INTFL_NL80211_FRAME_TX,IEEE80211_TX_CTL_TX_OFFCHAN,IEEE80211_TX_STATUS_EOSP};
     const uint32_t ctrl[]={IEEE80211_TX_CTRL_PORT_CTRL_PROTO,IEEE80211_TX_CTRL_PS_RESPONSE,IEEE80211_TX_CTRL_RATE_INJECT,IEEE80211_TX_CTRL_DONT_REORDER,IEEE80211_TX_CTRL_DONT_USE_RATE_MASK};
-    for(unsigned i=0;i<sizeof(flags)/sizeof(*flags);i++){s=normal();s.data=&s.hdr;s.info.flags|=flags[i];assert(!ath12k_wifi7_tx_can_batch(&s));cases++;}
-    for(unsigned i=0;i<sizeof(ctrl)/sizeof(*ctrl);i++){s=normal();s.data=&s.hdr;s.info.control.flags=ctrl[i];assert(!ath12k_wifi7_tx_can_batch(&s));cases++;}
+    for(unsigned i=0;i<sizeof(flags)/sizeof(*flags);i++){s=normal();s.data=&s.hdr;s.info.flags|=flags[i];assert(!ieee80211_tx_can_batch(&s));cases++;}
+    for(unsigned i=0;i<sizeof(ctrl)/sizeof(*ctrl);i++){s=normal();s.data=&s.hdr;s.info.control.flags=ctrl[i];assert(!ieee80211_tx_can_batch(&s));cases++;}
     struct ieee80211_sta sta={0};
     for(unsigned trial=0;trial<1024;trial++){
         struct ieee80211_txq q[3]={0};struct ieee80211_ops ops={.txq_push=ath12k_wifi7_tx_push_queue};struct ieee80211_local local={.ops=&ops};struct ieee80211_hw *hw=&local.hw;hw->local=&local;init();
@@ -254,13 +262,17 @@ int main(void){
         struct ieee80211_txq qs[4]={0};
         struct ieee80211_ops completion_ops={.txq_push=batched?ath12k_wifi7_tx_push_queue:NULL};
         struct ieee80211_local l={.ops=&completion_ops,.started=!(mask&8),.in_reconfig=!!(mask&1),
-            .quiescing=!!(mask&2),.suspended=!!(mask&4),.aql_wake_disabled=!!(mask&128)};
+            .quiescing=!!(mask&2),.suspended=!!(mask&4),.txq_wake_disabled=!!(mask&128)};
         l.hw.local=&l;l.hw.n=4;init();
         for(unsigned ac=0;ac<4;ac++){
             l.hw.queues[ac]=&qs[ac];qs[ac].ac=ac;qs[ac].sta=&station.sta;qs[ac].vif=&vif;qs[ac].n=3;
             for(unsigned i=0;i<3;i++){qs[ac].frames[i]=normal();qs[ac].frames[i].data=&qs[ac].frames[i].hdr;}
         }
-        ieee80211_aql_wake_txqs(&l.aql_txq_tasklet);drained();
+        ieee80211_defer_txq_wake(&l,15);
+        assert(l.txq_wake_tasklet.scheduled==!(mask&128));
+        l.txq_wake_tasklet.scheduled=false;
+        ieee80211_deferred_wake_txqs(&l.txq_wake_tasklet);drained();
+        assert(!l.txq_wake_acs);
         assert(!rcu_depth&&!l.handle_wake_tx_queue_lock&&!l.hw.active);
         assert(l.hw.returned==((mask&128)?0:4));
         for(unsigned ac=0;ac<4;ac++){
@@ -268,6 +280,46 @@ int main(void){
             assert(!!(qs[ac].flags&BIT(IEEE80211_TXQ_DIRTY))==(!(mask&128)&&!!(mask&63)));
         }
         assert(writes()==(mask?0:batched?4:12));cases++;
+    }
+    /* Forwarded arrivals share one deferred scheduling round. Test all
+     * AC masks and frame counts, including the 16-descriptor boundary. */
+    for(unsigned mask=1;mask<16;mask++)
+    for(unsigned count=1;count<=32;count++){
+        struct sta_info st={0};
+        struct ieee80211_sub_if_data vif={.running=true,.flags=IEEE80211_SDATA_IN_DRIVER};
+        struct ieee80211_txq qs[4]={0};
+        struct ieee80211_ops batch_ops={.txq_push=ath12k_wifi7_tx_push_queue};
+        struct ieee80211_local l={.ops=&batch_ops,.started=true};
+        l.hw.local=&l;init();softirq=true;
+        unsigned expected=0;
+        for(unsigned ac=0;ac<4;ac++){
+            if(!(mask&BIT(ac)))continue;
+            l.hw.queues[l.hw.n++]=&qs[ac];qs[ac].ac=ac;qs[ac].sta=&st.sta;qs[ac].vif=&vif;
+            expected+=(count+ATH12K_TX_BATCH_LIMIT-1)/ATH12K_TX_BATCH_LIMIT;
+            for(unsigned i=0;i<count;i++){
+                struct sk_buff *f=&qs[ac].frames[qs[ac].n++];
+                *f=normal();f->data=&f->hdr;
+                assert(ieee80211_txq_defer_arrival(&l,&st,f));
+                ieee80211_defer_txq_wake(&l,BIT(ac));
+                assert(!writes()&&!rcu_depth);
+            }
+        }
+        assert(l.txq_wake_acs==mask&&l.txq_wake_tasklet.scheduled);
+        l.txq_wake_tasklet.scheduled=false;
+        ieee80211_deferred_wake_txqs(&l.txq_wake_tasklet);drained();
+        assert(!l.txq_wake_acs&&!l.txq_wake_tasklet.scheduled&&writes()==expected);
+        cases++;
+    }
+    for(unsigned f=0;f<64;f++){
+        struct sta_info st={0};struct sk_buff skb=normal();skb.data=&skb.hdr;
+        struct ieee80211_ops ops={.txq_push=f&1?ath12k_wifi7_tx_push_queue:NULL};
+        struct ieee80211_local l={.ops=&ops};
+        softirq=!!(f&2);
+        skb.info.flags=f&4?IEEE80211_TX_CTL_HW_80211_ENCAP:0;
+        if(f&8)skb.info.flags|=IEEE80211_TX_CTL_REQ_TX_STATUS;
+        if(f&16)skb.info.control.flags=IEEE80211_TX_CTRL_PORT_CTRL_PROTO;
+        assert(ieee80211_txq_defer_arrival(&l,f&32?&st:NULL,&skb)==(f==39));
+        cases++;
     }
     printf("TX_DOORBELL_BATCH_PASS cases=%u limit=%u\n",cases,ATH12K_TX_BATCH_LIMIT);
 }
