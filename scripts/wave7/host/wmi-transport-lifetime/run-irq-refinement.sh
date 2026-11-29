@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Same-boot spread/RX4/spread/TX0/spread contrast. No image changes.
+# Same-boot spread/REO-all/spread/TX0/spread contrast, with pinned TCP tuples.
 set -Eeuo pipefail
 umask 077
 fail(){ echo "IRQ_REFINEMENT_FAIL $*" >&2; exit 1; }
-[[ $# == 2 ]] || fail 'usage: RUN OUTPUT'
+[[ $# == 2 || $# == 3 ]] || fail 'usage: RUN OUTPUT [a|b]'
+flow_plan=${3:-a}
+[[ $flow_plan == a || $flow_plan == b ]] || fail 'flow plan'
 lab=/home/jan/firmware/wave7/trials
 run=$(realpath -e "$1")
 base=$(dirname "$(dirname "$run")")
@@ -21,7 +23,7 @@ mkdir -m 700 "$out"
 exec > >(tee "$out/wrapper.log") 2>&1
 run_load(){
     local tag=$1 option=$2 dir="$base/harness-verification/${out##*/}-$1" case_path
-    bash "$h/run-band-load.sh" "$run" "$dir" "$option"
+    bash "$h/run-band-load.sh" "$run" "$dir" "$option" "--flow-plan=$flow_plan"
     rg -q '^BAND_LOAD_COMPLETE ' "$dir/wrapper.log" || fail 'unqualified load'
     case_path=$(realpath -e "$(cat "$dir/single-6-dir.txt")")
     [[ "$case_path" == "$run"/client-ab-* && $(cat "$case_path/status") == exit=0 ]] || fail 'load identity'
@@ -36,11 +38,11 @@ contrast(){
     else jq -e '.matched == true' "$out/$name.json" >/dev/null; fi
 }
 run_load a --irq-diagnostic
-run_load b --irq-diagnostic=reo2
+run_load b --irq-diagnostic=reo-all
 run_load a2 --irq-diagnostic
-contrast a b reo2 --compare-irq
-contrast a2 b reo2-a2 --compare-irq
-contrast a a2 drift-reo2
+contrast a b reo-all --compare-irq
+contrast a2 b reo-all-a2 --compare-irq
+contrast a a2 drift-reo-all
 run_load c --irq-diagnostic=tx0
 run_load a3 --irq-diagnostic
 contrast a2 c tx0 --compare-irq

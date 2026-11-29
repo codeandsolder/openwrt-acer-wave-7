@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "BAND_LOAD_FAIL $*" >&2; exit 1; }
-[[ $# == 2 || $# == 3 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic[=reo2|tx0] | --pmu-diagnostic | --perf-diagnostic | --perf-irq-diagnostic]'
+[[ $# -ge 2 && $# -le 4 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic[=reo2|tx0|reo-all] | --pmu-diagnostic | --perf-diagnostic | --perf-irq-diagnostic] [--flow-plan=a|--flow-plan=b]'
 run=$(realpath -e "$1")
 base=$(dirname "$(dirname "$run")")
 out=$(realpath -m "$2")
@@ -16,7 +16,12 @@ irq_plan=spread
 single_link=0
 tso_payload=none
 profile_args=()
-if [[ $# == 3 ]]; then
+flow_plan=a
+if [[ $# == 4 ]]; then
+    [[ $4 == --flow-plan=a || $4 == --flow-plan=b ]] || fail 'flow plan'
+    flow_plan=${4#--flow-plan=}
+fi
+if [[ $# -ge 3 ]]; then
     if [[ $3 == --rate-diagnostic ]]; then
         rate_diagnostic=1
     elif [[ $3 == --pmu-diagnostic ]]; then
@@ -31,7 +36,7 @@ if [[ $# == 3 ]]; then
     elif [[ $3 == --tso-payload=on || $3 == --tso-payload=off ]]; then
         single_link=1
         tso_payload=${3#--tso-payload=}
-    elif [[ $3 == --irq-diagnostic || $3 == --irq-diagnostic=reo2 || $3 == --irq-diagnostic=tx0 ]]; then
+    elif [[ $3 == --irq-diagnostic || $3 == --irq-diagnostic=reo2 || $3 == --irq-diagnostic=tx0 || $3 == --irq-diagnostic=reo-all ]]; then
         irq_diagnostic=1
         if [[ $3 == *=* ]]; then irq_plan=${3#*=}; fi
     else
@@ -172,6 +177,7 @@ for id in "${ids[@]}"; do
         [[ "$a" == "$run"/client-ab-* && $(cat "$a/status") == exit=0 ]] || fail 'resume case identity'
         (cd "$a"; sha256sum -c SHA256SUMS >/dev/null) || fail 'resume case seal'
         uv run --offline --no-project python -B "$h/wmi-transport-lifetime/compare-load.py" --band "$select_band" --describe-run "$a" > "$out/$id-qualified.json"
+        jq -e --arg p "$flow_plan" '.identity.flow_plan == $p' "$out/$id-qualified.json" >/dev/null || fail 'resume flow plan'
         printf '%s\n' "$a" > "$out/$id-dir.txt"
         echo "REUSE $id $a"
         echo "QUALIFIED $id $(date -Is)"
@@ -180,7 +186,7 @@ for id in "${ids[@]}"; do
     echo "START $id $(date -Is)"
     attest "$out/$id-before.txt"
     rc=0
-    bash "$h/wmi-transport-lifetime/test-primary-client.sh" "$run" --band="$select_band" --client-load "$variant" --ap-rx-error-stats --ap-load-series --ap-link-stats --ap-channel-survey --ap-reo-command-stats --ap-tx-attempt-stats "${rate_args[@]}" "${profile_args[@]}" | tee "$out/$id.log" || rc=$?
+    bash "$h/wmi-transport-lifetime/test-primary-client.sh" "$run" --band="$select_band" --client-load "$variant" --ap-rx-error-stats --ap-load-series --ap-link-stats --ap-channel-survey --ap-reo-command-stats --ap-tx-attempt-stats "--flow-plan=$flow_plan" "${rate_args[@]}" "${profile_args[@]}" | tee "$out/$id.log" || rc=$?
     a=$(sed -n 's/^PRIMARY_CLIENT_TEST_DIR=//p' "$out/$id.log" | tail -1)
     [[ "$a" == "$run"/client-ab-* && -d "$a" ]] || fail 'missing client archive'
     printf '%s\n' "$a" > "$out/$id-dir.txt"
@@ -189,6 +195,7 @@ for id in "${ids[@]}"; do
     attest "$out/$id-after.txt"
     if [[ $rc != 0 ]]; then echo "UNQUALIFIED $id rc=$rc"; failed+=("$id"); continue; fi
     uv run --offline --no-project python -B "$h/wmi-transport-lifetime/compare-load.py" --band "$select_band" --describe-run "$a" > "$out/$id-qualified.json"
+    jq -e --arg p "$flow_plan" '.identity.flow_plan == $p' "$out/$id-qualified.json" >/dev/null || fail 'load flow plan'
     if [[ $tso_payload != none ]]; then
         for family in 4 6; do
             jq -e --arg mode "$tso_payload" '.qualified == true and .mode == $mode' "$a/band-$select_band.tso-v$family.qualified.json" >/dev/null ||

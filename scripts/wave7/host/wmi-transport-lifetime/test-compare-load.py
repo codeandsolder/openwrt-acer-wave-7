@@ -115,6 +115,7 @@ print('COMPARE_IRQ_SELFTEST_PASS')
 plans = m.irq_plans()
 assert plans['reo2'] == plans['spread'] | {6:'1'}
 assert plans['tx0'] == plans['spread'] | {0:'1'}
+assert plans['reo-all'] == plans['spread'] | {6:'1', 7:'1'}
 
 def witness(name):
     plan = plans[name]
@@ -152,7 +153,7 @@ for name in plans:
         else: raise AssertionError('damaged profile accepted')
 
 spread = described('spread')
-for name in ('reo2','tx0'):
+for name in ('reo2','tx0','reo-all'):
     candidate = described(name)
     assert m.compare(spread,candidate,compare_irq=True)['matched_except_irq']
     assert m.compare(candidate,spread,compare_irq=True)['matched_except_irq']
@@ -168,7 +169,7 @@ for name in ('reo2','tx0'):
     try: m.compare(spread,bad,compare_irq=True)
     except ValueError: pass
     else: raise AssertionError('cross-boot IRQ contrast accepted')
-print('COMPARE_IRQ_REFINEMENT_PASS plans=3')
+print(f'COMPARE_IRQ_REFINEMENT_PASS plans={len(plans)}')
 
 # Actual load IRQ records must identify all groups, even if they had zero
 # interrupts due to continuous NAPI polling. Names, not counts, attest mapping.

@@ -125,7 +125,24 @@ def check_link(text, expected_active):
             "requested active link state lost")
 
 
+def flow_plans():
+    plans = json.loads(Path(__file__).with_name("flow-plans.json").read_text())
+    require(plans and all(set(p) == set(MODES) for p in plans.values()),
+            "invalid flow plan modes")
+    seen = set()
+    for plan in plans.values():
+        for mode, port in plan.items():
+            n = 8 if mode == "bidirectional" else 4
+            require(type(port) is int and 1024 <= port <= 65536-n,
+                    "invalid flow port")
+            ports = set(range(port, port+n))
+            require(not ports & seen, "overlapping flow plan ports")
+            seen.update(ports)
+    return plans
+
+
 def iperf(text, server_text, mode, target, *, source="192.168.76.2", port=52231,
+          flow_base=None,
           streams=4, duration=15, omit=2):
     raw = json.loads(text)
     server = json.loads(server_text)
@@ -180,6 +197,7 @@ def iperf(text, server_text, mode, target, *, source="192.168.76.2", port=52231,
         peer_total = sent if uplink else recv
         observed = server_end[("sum_sent" if uplink else "sum_received") + suffix]
         matched = []
+        flow_ports = []
         for port, client_stream in client_streams.items():
             if client_stream["sender"]["sender"] == uplink:
                 continue
@@ -194,6 +212,7 @@ def iperf(text, server_text, mode, target, *, source="192.168.76.2", port=52231,
             # of snapshots taken at different instants.
             require(0 <= before <= after, "peer counter regressed across result exchange")
             matched.append((before, after))
+            flow_ports.append(port)
             if uplink:
                 require(0 <= server_stream[field]["retransmits"] <= client_stream[field]["retransmits"],
                         "peer retransmit counter regressed")
@@ -201,7 +220,12 @@ def iperf(text, server_text, mode, target, *, source="192.168.76.2", port=52231,
                 sum(b for b, _ in matched) == observed["bytes"] and
                 sum(a for _, a in matched) == peer_total["bytes"],
                 "stream totals do not match summaries")
-        return {"receiver_mbps": rate / 1e6, "receiver_bytes": recv["bytes"],
+        flow_ports.sort()
+        if flow_base is not None:
+            start = flow_base + (streams if mode == "bidirectional" and uplink else 0)
+            require(flow_ports == list(range(start, start+streams)),
+                    "wrong fixed TCP stream ports or directions")
+        return {"source_ports": flow_ports, "receiver_mbps": rate / 1e6, "receiver_bytes": recv["bytes"],
                 "seconds": secs, "sender_retransmits": sent["retransmits"],
                 "server_snapshot_bytes": observed["bytes"],
                 "exchanged_server_bytes": peer_total["bytes"],
@@ -236,6 +260,10 @@ def summarize(path, tag, prefix, *, describe_unqualified=False):
                 and re.search(r"^mac80211_valid_links=0x0*3$", f[name], re.M)
                 and re.search(r"^mac80211_dormant_links=0x0+$", f[name], re.M),
                 "requested active link state lost during initial hold")
+    plan_path = Path(f"{prefix}.flow-plan.txt")
+    plan = plan_path.read_text().strip() if plan_path.exists() else None
+    plans = flow_plans()
+    require(plan is None or plan in plans, "unknown TCP flow plan")
     result = {}
     for mode in MODES:
         require(f[f"load-{mode}-exit.txt"].strip() == "0", "load process failed")
@@ -244,7 +272,8 @@ def summarize(path, tag, prefix, *, describe_unqualified=False):
         require(Path(f"{prefix}.load-{mode}-exit.txt").read_text().strip() == "0",
                 "Asus iperf process failed")
         result[mode] = iperf(Path(f"{prefix}.load-{mode}.json").read_text(),
-                             f[f"load-{mode}.server.json.txt"], mode, source)
+                             f[f"load-{mode}.server.json.txt"], mode, source,
+                             flow_base=plans[plan][mode] if plan is not None else None)
         result[mode]["latency"] = {
             family: ping(f[f"load-{mode}-latency-{family}.txt"], 100)
             for family in ("v4", "v6")}
@@ -258,7 +287,7 @@ def summarize(path, tag, prefix, *, describe_unqualified=False):
     require(describe_unqualified or qualified, "client connectivity gate failed")
     return {"source": source, "cases": result, "pre_load": pre, "post_load": post,
             "qualified": qualified, "client_gates": gates, "active_link_mask": active,
-            "pm_load_profile": pm_profile}
+            "pm_load_profile": pm_profile, "flow_plan": plan}
 
 
 

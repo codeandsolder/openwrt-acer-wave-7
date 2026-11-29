@@ -27,6 +27,8 @@ dual_reconnect=0
 reconnect_count=1
 reconnect_datapath=0
 ap_irq_plan=none
+flow_plan=a
+flow_plan_selected=0
 ap_aql=none
 ap_pmu=0
 ap_perf=0
@@ -77,7 +79,11 @@ for arg in "$@"; do
         --client-reconnect) dual_hold=1; dual_reconnect=1 ;;
         --client-reconnect-twice) dual_hold=1; dual_reconnect=1; reconnect_count=2 ;;
         --reconnect-datapath) reconnect_datapath=1 ;;
-        --ap-irq-plan=spread|--ap-irq-plan=reo2|--ap-irq-plan=tx0)
+        --flow-plan=a|--flow-plan=b)
+            (( !flow_plan_selected )) || fail 'one TCP flow plan'
+            flow_plan=${arg#--flow-plan=}
+            flow_plan_selected=1 ;;
+        --ap-irq-plan=spread|--ap-irq-plan=reo2|--ap-irq-plan=tx0|--ap-irq-plan=reo-all)
             [[ $ap_irq_plan == none ]] || fail 'one IRQ plan'
             ap_irq_plan=${arg#--ap-irq-plan=} ;;
         --ap-pmu) ap_pmu=1 ;;
@@ -184,6 +190,7 @@ fi
 boundary_profiles=()
 if (( dhcp_boundaries )); then boundary_profiles+=(dhcp4); fi
 if (( icmp_boundaries )); then boundary_profiles+=(echo4); fi
+if (( flow_plan_selected && !dual_load )); then fail 'flow plan requires TCP load'; fi
 if [[ $ap_irq_plan != none ]] && (( !dual_load )); then fail "IRQ profile requires isolated TCP load trial"; fi
 if (( (ap_pmu || ap_perf) && !dual_load )); then fail "PMU profile requires isolated TCP load trial"; fi
 if (( ap_pmu && ap_perf )); then fail "PMU counters and sampling require separate trials"; fi
@@ -815,6 +822,9 @@ for band in "${bands[@]}"; do
     guard || fail 'AP health before association'
     tag=0498-$(date +%Y%m%d-%H%M%S)
     prefix="$out/band-$band"
+    if (( dual_load )); then
+        printf '%s\n' "$flow_plan" > "$prefix.flow-plan.txt"
+    fi
     # Exact same client helper: its BSSID pin selects link 1, not a frequency.
     bssid_band=$band
     if [[ $band == 6 ]]; then
@@ -1069,9 +1079,10 @@ for band in "${bands[@]}"; do
                 uplink) args=(-R) ;;
                 bidirectional) args=(--bidir) ;;
             esac
+            port=$(jq -er --arg p "$flow_plan" --arg m "$direction" '.[$p][$m] | select(type == "number" and . == floor and . >= 1024 and . <= 65528)' "$(dirname "$helper")/flow-plans.json")
             load_rc=0
             timeout --signal=TERM --kill-after=2s 30s iperf3 -4 -c "$target" \
-                -B 192.168.76.2 --bind-dev enp4s0f4u2u4 -p 52231 -P 4 -t 15 -O 2 \
+                -B 192.168.76.2 --bind-dev enp4s0f4u2u4 -p 52231 --cport "$port" -P 4 -t 15 -O 2 \
                 --connect-timeout 4000 -J "${args[@]}" > "$prefix.load-$direction.json" \
                 2>"$prefix.load-$direction-errors.txt" || load_rc=$?
             printf '%s\n' "$load_rc" > "$prefix.load-$direction-exit.txt"

@@ -1,0 +1,4 @@
+{
+  "a": {"uplink": 22000, "downlink": 22016, "bidirectional": 22032},
+  "b": {"uplink": 23000, "downlink": 23016, "bidirectional": 23032}
+}

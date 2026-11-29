@@ -179,7 +179,11 @@ def read_run(path, band):
     identity = dict(stack=stack, kernel=kernel[0], firmware=firmware[0], geometry=ap_geometry, wireless_policy=manifest['policy_sha256']['etc/config/wireless'],
                     preference=archive['association-preference.txt'], pm=pm, pm_control_profile=pm_profile,
                     variant=(path / 'client-variant.txt').read_text().strip(),
-                    iperf_source=result['source'], active_link_mask=result['active_link_mask'], kernel_ap=state['kernel'], radio_ap=state['radio'])
+                    iperf_source=result['source'], flow_plan=result['flow_plan'],
+                    tcp_source_ports={mode: {d: t['source_ports'] for d, t in traffic.items()
+                                            if d in ('uplink', 'downlink')}
+                                      for mode, traffic in result['cases'].items()},
+                    active_link_mask=result['active_link_mask'], kernel_ap=state['kernel'], radio_ap=state['radio'])
     if profile is not None:
         identity['band_profile'] = profile
     if 'kernel_notes_sha256' in manifest:
@@ -219,7 +223,14 @@ def read_run(path, band):
         for dev, counters in d['radio']['increments'].items():
             received = sum(v for k, v in counters.items() if k.startswith('REO Rx Received/'))
             oor = counters.get('REO errors/Frame OOR', 0)
-            reo[dev] = dict(received=received, oor=oor, ba_dup=counters.get('REO errors/BA dup', 0),
+            ring_counts = {}
+            for key, n in counters.items():
+                if m := re.fullmatch(r'REO Rx Received/Ring(\d+)/\d+', key):
+                    ring = int(m[1]) - 1
+                    ring_counts[ring] = ring_counts.get(ring, 0) + n
+            require(sum(ring_counts.values()) == received, 'unrecognized REO ring counter')
+            reo[dev] = dict(received=received, ring_packets=ring_counts,
+                            oor=oor, ba_dup=counters.get('REO errors/BA dup', 0),
                             oor_per_1000_received=1000 * oor / received if received else None)
         directions = {}
         for direction in ('uplink', 'downlink'):
