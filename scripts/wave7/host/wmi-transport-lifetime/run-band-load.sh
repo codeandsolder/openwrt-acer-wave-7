@@ -68,6 +68,20 @@ attest(){
         rg -q 'gpio49 +: out high +func0' "$1" && rg -q 'gpio50 +: out low +func0' "$1" || fail '5 GHz RF switch'
     fi
 }
+# The module-only TSO contrast cannot change radio firmware capabilities.
+# Reject at the first OFF baseline, before any candidate flash or load.
+if [[ $tso_payload != none ]]; then
+    boot=$(sed -n 's/^boot=//p' "$run/last-state.txt")
+    remote 'set -eu
+        cat /proc/sys/kernel/random/boot_id
+        for path in /sys/kernel/debug/ath12k/ahb-c000000.wifi/wmi_services /sys/kernel/debug/ath12k/ahb-soc@0:wifi/wmi_services /sys/kernel/debug/ieee80211/phy0/hwflags; do
+            echo "=== $path"
+            cat "$path"
+        done
+        cat /proc/sys/kernel/random/boot_id' > "$out/tso-capabilities.txt" || fail 'TSO capability capture'
+    uv run --offline --no-project python -B "$h/wmi-transport-lifetime/tso-capability-preflight.py" inspect "$out/tso-capabilities.txt" "$boot" > "$out/tso-capabilities.json" ||
+        fail 'TSO requires service 461 on both radios and mac80211 TX encapsulation offload'
+fi
 local_sha=$(sha256sum "$h/secondary-ap/client-sustained.sh" | cut -d' ' -f1)
 remote_sha=$(ssh -o BatchMode=yes acer "ssh -o BatchMode=yes wyse-eth 'sha256sum /home/jan/scripts/wave7/client-validation/client-sustained.sh'" | cut -d' ' -f1)
 [[ "$remote_sha" == "$local_sha" ]] || fail 'client helper digest'
