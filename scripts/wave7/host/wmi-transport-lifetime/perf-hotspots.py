@@ -11,6 +11,10 @@ NS = 1_000_000_000
 PERIOD = 5_000_000
 SAMPLE = re.compile(r'\s*\[00([0-3])\]\s+K\s+(\d+\.\d{9}):\s+(\d+)\s+([0-9a-f]+)\s+(\S+)\s+\(([^\n]+)\)\s*')
 RECORD = re.compile(r'\[0x[0-9a-f]+\]: PERF_RECORD_([A-Z0-9_]+)\b')
+SYMBOL = re.compile(r'([0-9a-f]+) [tTwW] (\S+)(?:\s+(\[\S+\]))?')
+OFFSET = re.compile(r'(.+)\+0x([0-9a-f]+)')
+KERNEL_DSO = '[kernel.kallsyms]'
+UNRESOLVED = '[unresolved]'
 
 
 def require(ok, reason):
@@ -57,11 +61,29 @@ def parse(profile, header, samples, symbols, boot, intervals, count):
     ready, end = ns(begin[2]), ns(stop[2])
     require(300*NS <= end-ready <= 360*NS, 'perf sampling duration')
     require(header.splitlines().count('# clockid: boottime (7)') == 1, 'perf clock not BOOTTIME')
-    # Only the recorded boot's text symbols are eligible. Missing symbols
-    # remain explicitly unresolved rather than being assigned to a neighbor.
-    names = {m[1] for line in symbols.splitlines()
-             if (m := re.fullmatch(r'[0-9a-f]*[1-9a-f][0-9a-f]* [tTwW] (\S+)(?:\s+\[\S+\])?', line))}
-    require('_stext' in names and len(names) > 1, 'missing boot symbol table')
+    # Match the reported function, DSO and exact symbol-start address.
+    # A name alone is not unique across modules or even within one module.
+    entries = defaultdict(set)
+    for line in symbols.splitlines():
+        if m := SYMBOL.fullmatch(line):
+            address = int(m[1], 16)
+            if address:
+                entries[m[3] or KERNEL_DSO, m[2]].add(address)
+    require((KERNEL_DSO, '_stext') in entries and len(entries) > 1,
+            'missing boot symbol table')
+
+    def attribute(ip, token, dso):
+        match = OFFSET.fullmatch(token)
+        if not match:
+            return UNRESOLVED, 'missing_symbol_offset'
+        name, offset = match[1], int(match[2], 16)
+        # perf can print a different kernel DSO alias with a vmlinux map.
+        owner = KERNEL_DSO if dso == '[kernel.vmlinux]' else dso
+        if (owner, name) not in entries:
+            return UNRESOLVED, 'unknown_symbol_or_dso'
+        if offset > ip or ip - offset not in entries[owner, name]:
+            return UNRESOLVED, 'symbol_address_mismatch'
+        return owner, name
     phases = {}
     for mode, (a, b) in intervals.items():
         lo, hi = ns(a) + NS//100, ns(b)
@@ -82,18 +104,20 @@ def parse(profile, header, samples, symbols, boot, intervals, count):
         seen += 1
         for lo, hi, by_cpu, by_dso in phases.values():
             if lo <= time < hi:
-                key = (dso, symbol) if symbol in names else ('[unresolved]', '[unresolved]')
+                key = attribute(ip, symbol, dso)
                 by_cpu[cpu][key] += period
                 by_dso[key[0]] += period
     require(seen == count, 'raw and decoded perf sample counts differ')
 
     def describe(values):
         total = sum(values.values())
+        unresolved = {sym: cycles for (dso, sym), cycles in values.items() if dso == UNRESOLVED}
         return dict(sampled_cycles=total, samples=total//PERIOD,
-                    unresolved_pct=100*values.get(('[unresolved]', '[unresolved]'), 0)/total if total else None,
+                    unresolved_pct=100*sum(unresolved.values())/total if total else None,
+                    unresolved_reasons={k: v//PERIOD for k,v in unresolved.items()},
                     functions=[dict(dso=dso, symbol=sym, sampled_cycles=cycles,
                                     pct=100*cycles/total)
-                               for (dso,sym),cycles in values.most_common()])
+                               for (dso,sym),cycles in values.most_common() if dso != UNRESOLVED])
 
     result = {}
     for mode, (lo, hi, by_cpu, by_dso) in phases.items():

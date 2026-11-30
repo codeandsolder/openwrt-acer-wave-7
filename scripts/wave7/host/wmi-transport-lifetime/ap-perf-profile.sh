@@ -41,7 +41,7 @@ cat /proc/kallsyms > "$dir/kallsyms-after"
 cmp -s "$dir/kallsyms" "$dir/kallsyms-after"
 "$dir/perf" report --stdio --header-only -i "$dir/perf.data" > "$dir/perf.header" 2> "$dir/perf.decode.log"
 grep -qx '# clockid: boottime (7)' "$dir/perf.header"
-"$dir/perf" script --ns --kallsyms "$dir/kallsyms" -F cpu,misc,time,period,ip,sym,dso \
+"$dir/perf" script --ns --kallsyms "$dir/kallsyms" -F cpu,misc,time,period,ip,sym,symoff,dso \
     -i "$dir/perf.data" > "$dir/perf.samples" 2>> "$dir/perf.decode.log"
 same_boot
 [ -s "$dir/perf.samples" ] && [ -s "$dir/perf.data" ]
