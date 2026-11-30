@@ -552,6 +552,12 @@ snapshot_load(){
             echo ==== \"\$f\"
             read_debugfs \"\$f\"
         done
+        for f in /sys/kernel/debug/ath12k/*/lab_reo_hash; do
+            [ -e \"\$f\" ] || continue
+            d=\${f%/*}
+            echo ==== LAB_REO_HASH \"\${d##*/}\"
+            read_debugfs \"\$f\"
+        done
         for f in /sys/kernel/debug/ath12k/*/rx_page_pool_stats; do
             [ -e \"\$f\" ] || continue
             d=\${f%/*}

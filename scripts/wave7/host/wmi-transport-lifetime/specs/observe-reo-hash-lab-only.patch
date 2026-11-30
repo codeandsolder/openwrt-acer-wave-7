@@ -1,0 +1,190 @@
+Subject: [LAB ONLY] wifi: ath12k: observe hardware flow hash by REO ring
+
+Record parser-valid TCP/UDP flow_id_toeplitz nibble histograms by actual
+destination ring and selected hash type. Do not assign a packet hash or
+change routing. Counters are diagnostic and sampled individually.
+
+---
+
+--- a/drivers/net/wireless/ath/ath12k/hal.h
++++ b/drivers/net/wireless/ath/ath12k/hal.h
+@@ -733,6 +733,8 @@
+ 	u32 phy_meta_data;
+ 	u32 err_bitmap;
+ 	u32 enctype;
++	u32 lab_flow_hash;
++	u8 lab_hash_selector;
+ 	u32 msdu_done:1,
+ 	    is_decrypted:1,
+ 	    ip_csum_fail:1,
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.h
+@@ -177,6 +177,8 @@
+ 				    struct hal_rx_desc *rx_desc,
+ 				    struct hal_rx_desc *ldesc)
+ {
++	rx_info->lab_flow_hash = 0;
++	rx_info->lab_hash_selector = U8_MAX;
+ 	hal->ops->extract_rx_desc_data(rx_info, rx_desc, ldesc);
+ }
+ 
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hal_qcn9274.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hal_qcn9274.c
+@@ -987,10 +987,38 @@
+ 	hdr->seq_ctrl = desc->u.qcn9274_compact.mpdu_start.seq_ctrl;
+ }
+ 
++/* A valid parsed, nonfragmented TCP/UDP 5-tuple is required. The selector
++ * describes the chosen routing hash, not necessarily flow_id_toeplitz.
++ */
++static bool ath12k_lab_flow_hash_valid(u32 info10, u32 info11)
++{
++	u32 ip = info11 & (RX_MSDU_END_INFO11_IPV4 | RX_MSDU_END_INFO11_IPV6);
++	u32 l4 = info11 & (RX_MSDU_END_INFO11_TCP | RX_MSDU_END_INFO11_UDP);
++	u32 required = RX_MSDU_END_INFO11_IP_FIXED_HDR_VALID |
++		       RX_MSDU_END_INFO11_IP_EXTN_HDR_VALID |
++		       RX_MSDU_END_INFO11_IP_TCP_UDP_HDR_VALID;
++
++	return (ip == RX_MSDU_END_INFO11_IPV4 || ip == RX_MSDU_END_INFO11_IPV6) &&
++	       (l4 == RX_MSDU_END_INFO11_TCP || l4 == RX_MSDU_END_INFO11_UDP) &&
++	       (info11 & required) == required &&
++	       !(info11 & RX_MSDU_END_INFO11_IP_FRAG) &&
++	       !(info10 & (RX_MSDU_END_INFO10_IPSEC_ESP | RX_MSDU_END_INFO10_IPSEC_AH));
++}
++
+ void ath12k_hal_extract_rx_desc_data_qcn9274(struct hal_rx_desc_data *rx_desc_data,
+ 					     struct hal_rx_desc *rx_desc,
+ 					     struct hal_rx_desc *ldesc)
+ {
++	const struct rx_msdu_end_qcn9274_compact *end = &ldesc->u.qcn9274_compact.msdu_end;
++	u32 info10 = le32_to_cpu(end->info10);
++	u32 info11 = le32_to_cpu(end->info11);
++
++	if (ath12k_hal_rx_h_msdu_done_qcn9274(ldesc) &&
++	    ath12k_lab_flow_hash_valid(info10, info11)) {
++		rx_desc_data->lab_flow_hash = le32_to_cpu(end->flow_id_toeplitz);
++		rx_desc_data->lab_hash_selector =
++			u32_get_bits(info11, RX_MSDU_END_INFO11_SEL_TOEPLITZ_HASH);
++	}
+ 	rx_desc_data->is_first_msdu = ath12k_hal_rx_desc_get_first_msdu_qcn9274(ldesc);
+ 	rx_desc_data->is_last_msdu = ath12k_hal_rx_desc_get_last_msdu_qcn9274(ldesc);
+ 	rx_desc_data->l3_pad_bytes = ath12k_hal_rx_desc_get_l3_pad_bytes_qcn9274(ldesc);
+--- a/drivers/net/wireless/ath/ath12k/dp.h
++++ b/drivers/net/wireless/ath/ath12k/dp.h
+@@ -471,6 +471,17 @@
+ 	u32 tso_completed;
+ } ____cacheline_aligned_in_smp;
+ 
++/* Diagnostic-only counters. Each destination ring has one NAPI writer.
++ * A snapshot consists of individual monotonic 32-bit counter reads.
++ */
++struct ath12k_lab_reo_hash_stats {
++	u32 seen;
++	u32 valid;
++	u32 zero;
++	u32 selectors[4];
++	u32 bins[4][8][16];
++} ____cacheline_aligned_in_smp;
++
+ struct ath12k_device_dp_stats {
+ 	u32 err_ring_pkts;
+ 	u32 invalid_rbm;
+@@ -479,6 +490,7 @@
+ 	u32 hal_reo_error[DP_REO_DST_RING_MAX];
+ 	struct ath12k_device_dp_tx_err_stats tx_err;
+ 	u32 reo_rx[DP_REO_DST_RING_MAX][ATH12K_MAX_DEVICES];
++	struct ath12k_lab_reo_hash_stats lab_reo_hash[DP_REO_DST_RING_MAX];
+ 	u32 rx_wbm_rel_source[HAL_WBM_REL_SRC_MODULE_MAX][ATH12K_MAX_DEVICES];
+ 	struct ath12k_tx_completion_stats tx_completion[DP_TCL_NUM_RING_MAX];
+ 	u32 tx_enqueued[DP_TCL_NUM_RING_MAX];
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
+@@ -667,6 +667,24 @@
+ 	return ret;
+ }
+ 
++static void ath12k_lab_rx_hash(struct ath12k_lab_reo_hash_stats *stats,
++			       const struct hal_rx_desc_data *rx_info)
++{
++	u32 hash = rx_info->lab_flow_hash;
++	u8 selector = rx_info->lab_hash_selector;
++	unsigned int i;
++
++	stats->seen++;
++	if (selector >= ARRAY_SIZE(stats->selectors))
++		return;
++
++	stats->valid++;
++	stats->zero += !hash;
++	stats->selectors[selector]++;
++	for (i = 0; i < 8; i++)
++		stats->bins[selector][i][(hash >> (4 * i)) & 0xf]++;
++}
++
+ static void
+ ath12k_wifi7_dp_rx_process_received_packets(struct ath12k_dp *dp,
+ 					    struct napi_struct *napi,
+@@ -728,6 +746,7 @@
+ 			continue;
+ 		}
+ 
++		ath12k_lab_rx_hash(&dp->device_stats.lab_reo_hash[ring_id], &rx_info);
+ 		ath12k_dp_rx_deliver_msdu(dp_pdev, napi, msdu, &rx_info);
+ 	}
+ 
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -1579,8 +1579,53 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(ath12k_debugfs_reo_cmd_stats);
+ 
++static int ath12k_debugfs_lab_reo_hash_show(struct seq_file *s, void *unused)
++{
++	struct ath12k_base *ab = s->private;
++	const struct ath12k_lab_reo_hash_stats *stats;
++	struct ath12k_dp *dp;
++	unsigned int ring, sel, nibble, bin;
++
++	if (!mutex_trylock(&ab->core_lock))
++		return -EBUSY;
++	if (!test_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags) ||
++	    test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags) ||
++	    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
++	    test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags) || !ab->dp) {
++		mutex_unlock(&ab->core_lock);
++		return -ENODEV;
++	}
++
++	dp = ath12k_ab_to_dp(ab);
++	seq_printf(s, "version=1 rings=%u selectors=4 nibbles=8 bins=16\n",
++		   DP_REO_DST_RING_MAX);
++	for (ring = 0; ring < DP_REO_DST_RING_MAX; ring++) {
++		stats = &dp->device_stats.lab_reo_hash[ring];
++		seq_printf(s, "ring %u seen %u valid %u zero %u\n", ring,
++			   READ_ONCE(stats->seen), READ_ONCE(stats->valid),
++			   READ_ONCE(stats->zero));
++		for (sel = 0; sel < 4; sel++) {
++			seq_printf(s, "selector %u %u %u\n", ring, sel,
++				   READ_ONCE(stats->selectors[sel]));
++			for (nibble = 0; nibble < 8; nibble++) {
++				seq_printf(s, "bins %u %u %u", ring, sel, nibble);
++				for (bin = 0; bin < 16; bin++)
++					seq_printf(s, " %u",
++						   READ_ONCE(stats->bins[sel][nibble][bin]));
++				seq_putc(s, '\n');
++			}
++		}
++	}
++	mutex_unlock(&ab->core_lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ath12k_debugfs_lab_reo_hash);
++
+ void ath12k_debugfs_pdev_create(struct ath12k_base *ab)
+ {
++	debugfs_create_file("lab_reo_hash", 0400, ab->debugfs_soc, ab,
++			    &ath12k_debugfs_lab_reo_hash_fops);
++
+ 	debugfs_create_file("reo_cmd_stats", 0400, ab->debugfs_soc, ab,
+ 			    &ath12k_debugfs_reo_cmd_stats_fops);
+ 

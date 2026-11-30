@@ -17,6 +17,7 @@ def module(name):
 
 load = module('load-ap-delta')
 iperf = module('load-result')
+lab_hash = module('lab-reo-hash')
 seal = runpy.run_path(str(Path(__file__).with_name('verify-wbm-parent.py')))['seal']
 require = load.require
 
@@ -256,6 +257,11 @@ def read_run(path, band):
             if 'CHANNEL_SURVEY' in sections:
                 require(survey_geometry(sections['CHANNEL_SURVEY']) == ap_geometry,
                         'AP geometry changed from preflight')
+        lab_before = lab_hash.sections(load.sections(pre)[1])
+        lab_after = lab_hash.sections(load.sections(post)[1])
+        if lab_before or lab_after:
+            require(lab_before.keys() == lab_after.keys() ==
+                    {'ahb-c000000.wifi', 'ahb-soc@0:wifi'}, 'incomplete lab REO hash radio set')
         d = load.compare(pre, post)
         require(d['radio']['boot'] == boot, 'phase boot mismatch')
         intervals[mode] = (d['radio']['start_s'], d['radio']['end_s'])
@@ -300,6 +306,9 @@ def read_run(path, band):
                             tx_failed_per_1000=1000 * station['tx failed'] / station['tx packets'] if station['tx packets'] else None,
                             tx_airtime_us=station['tx duration'], cpu=d['cpu'], cpu_cost=d['cpu_cost'],
                             rates=d['station_rates'], irq_activity=activity)
+        if lab_before:
+            phases[mode]['lab_reo_hash'] = lab_hash.delta(lab_before, lab_after)
+            identity[f'lab_reo_hash_{mode}'] = True
         if doorbells := doorbell_summary(d['tx_delta']):
             phases[mode]['tx_doorbells'] = doorbells
         if retirement := retirement_summary(d['tx_delta']):
