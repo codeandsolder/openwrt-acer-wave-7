@@ -271,6 +271,11 @@ if (( ap_perf )); then
     perf_hash=$(sha256sum "$perf_binary" | cut -d' ' -f1)
     [[ $(cat "$(dirname "$helper")/perf-arm64.sha256") == "$perf_hash  perf-arm64" ]] ||
         fail 'perf sampler pin'
+    clock_binary="$(dirname "$helper")/perf-clock-arm64"
+    [[ -f $clock_binary && ! -L $clock_binary ]] || fail 'missing immutable perf clock witness'
+    clock_hash=$(sha256sum "$clock_binary" | cut -d' ' -f1)
+    [[ $(cat "$(dirname "$helper")/perf-clock.sha256") == "$clock_hash  perf-clock-arm64" ]] ||
+        fail 'perf clock witness pin'
     pmu_notes=$(jq -er '.kernel_notes_sha256 | select(test("^[a-f0-9]{64}$"))' "$manifest") ||
         fail 'perf requires attested diagnostic kernel'
 fi
@@ -780,7 +785,7 @@ cleanup(){
     if [[ -n $ap_pmu_pid ]]; then wait "$ap_pmu_pid" || rc=1; fi
     if [[ -n $ap_series_pid ]]; then wait "$ap_series_pid" || rc=1; fi
     if [[ -n $ap_pmu_dir ]]; then
-        remote "set -eu; [ \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot' ]; cd '$ap_pmu_dir'; rm -f pmu perf perf.data perf.record.log perf.header perf.samples perf.decode.log kallsyms kallsyms-after ctl ack; cd /; rmdir '$ap_pmu_dir'" || rc=1
+        remote "set -eu; [ \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot' ]; cd '$ap_pmu_dir'; rm -f pmu perf clock perf.data perf.record.log perf.header perf.samples perf.decode.log kallsyms kallsyms-after ctl ack; cd /; rmdir '$ap_pmu_dir'" || rc=1
     fi
     if [[ -n $ap_link_tool ]]; then
         remote "set -eu; [ \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot' ]; rm -f '$ap_link_tool/iw'; rmdir '$ap_link_tool'" || rc=1
@@ -828,7 +833,9 @@ if (( ap_perf )); then
     ap_pmu_dir=$(remote 'mktemp -d /tmp/wave7-pmu.XXXXXX')
     [[ $ap_pmu_dir =~ ^/tmp/wave7-pmu[.][a-zA-Z0-9]{6}$ ]] || fail 'perf temporary path'
     remote_stream "set -eu; cat > '$ap_pmu_dir/perf'; [ \"\$(sha256sum '$ap_pmu_dir/perf' | cut -d' ' -f1)\" = '$perf_hash' ]; chmod 700 '$ap_pmu_dir/perf'" < "$perf_binary"
+    remote_stream "set -eu; cat > '$ap_pmu_dir/clock'; [ \"\$(sha256sum '$ap_pmu_dir/clock' | cut -d' ' -f1)\" = '$clock_hash' ]; chmod 700 '$ap_pmu_dir/clock'" < "$clock_binary"
     printf '%s  perf-arm64\n' "$perf_hash" > "$out/perf-arm64.sha256"
+    printf '%s  perf-clock-arm64\n' "$clock_hash" > "$out/perf-clock.sha256"
 fi
 active=1
 wyse "sudo -n bash $client/client-module-stack.sh $variant --activate" > "$out/client-activate.txt" 2>&1

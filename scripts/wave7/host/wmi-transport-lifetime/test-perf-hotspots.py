@@ -5,13 +5,13 @@ from pathlib import Path
 m = runpy.run_path(str(Path(__file__).with_name('perf-hotspots.py')))
 parse, counts = m['parse'], m['record_counts']
 boot = '12345678-1234-1234-1234-123456789abc'
-profile = f'PERF_READY boot={boot} uptime=10.00 period=5000000\nPERF_STOP boot={boot} uptime=350.00\nPERF_END rc=0'
-header = '# clockid: boottime (7)\n'
+profile = f'PERF_CLOCK_START mono_before_ns=9999999900 boot_ns=10000000000 mono_after_ns=10000000100\nPERF_READY boot={boot} uptime=10.00 period=5000000\nPERF_CLOCK_STOP mono_before_ns=349999999900 boot_ns=350000000000 mono_after_ns=350000000100\nPERF_STOP boot={boot} uptime=350.00\nPERF_END rc=0'
+header = '# clockid: monotonic (1)\n'
 symbols = 'ffffff8000000000 T _stext\nffffff8000001000 t ath12k_tx [ath12k]\n'
 intervals = {'downlink':(20.00,21.00), 'uplink':(30.00,31.00)}
 lines = []
 for start in (20,30):
-    lines += [f'[00{i%4}] K {start}.{(i+2)*5000000:09d}: 5000000 ffffff8000001000 ath12k_tx+0x0 ([ath12k])'
+    lines += [f'[00{i%4}] K {start}.{(i+2)*5000000+1000000:09d}: 5000000 ffffff8000001000 ath12k_tx+0x0 ([ath12k])'
               for i in range(120)]
 samples = '\n'.join(lines)
 args = [profile,header,samples,symbols,boot,intervals,240]
@@ -26,7 +26,7 @@ for record in ('LOST','LOST_SAMPLES','THROTTLE','UNTHROTTLE'):
     except ValueError: pass
     else: raise AssertionError(record)
 bad = [(0,profile.replace('rc=0','rc=1')), (0,profile.replace('350.00','250.00')),
-       (1,header.replace('boottime','monotonic')), (2,samples.replace(' K ',' U ',1)),
+       (1,header.replace('monotonic','boottime')), (2,samples.replace(' K ',' U ',1)),
        (2,samples.replace('5000000 ffff','1000 ffff',1)), (3,'0000000000000000 T _stext\n'),
        (4,'00000000-0000-0000-0000-000000000000'),(5,{'downlink':(1,2)}),(6,241)]
 for i,value in bad:
@@ -58,3 +58,22 @@ kernel=attribute_cases(samples.replace('ffffff8000001000 ath12k_tx+0x0 ([ath12k]
     'ffffff8000000008 _stext+0x8 ([kernel.kallsyms])'))
 assert kernel['functions'][0]['symbol']=='_stext'
 print('PERF_SYMBOL_ADDRESS_PASS exact address/DSO and unresolved accounting')
+
+# Monotonic time can be offset by previous suspend. Shift all sampled times
+# by 2s and provide a clock pair with a known nonzero offset.
+shifted = profile.replace('mono_before_ns=9999999900', 'mono_before_ns=7999999900').replace(
+    'mono_after_ns=10000000100', 'mono_after_ns=8000000100').replace(
+    'mono_before_ns=349999999900', 'mono_before_ns=347999999900').replace(
+    'mono_after_ns=350000000100', 'mono_after_ns=348000000100')
+shifted_samples = samples.replace(' K 20.', ' K 18.').replace(' K 30.', ' K 28.')
+r = parse(shifted,header,shifted_samples,symbols,boot,intervals,240)
+assert r['boottime_offset_ns']==[1999999900,2000000100]
+assert r['phases']['downlink']['total']['samples']==120
+for invalid in (shifted.replace('mono_after_ns=8000000100','mono_after_ns=8002000100'),
+                shifted.replace('mono_before_ns=347999999900','mono_before_ns=346999999900').replace(
+                    'mono_after_ns=348000000100','mono_after_ns=347000000100'),
+                shifted.replace('PERF_CLOCK_START','PERF_CLOCK_STOP')):
+    try: parse(invalid,header,shifted_samples,symbols,boot,intervals,240)
+    except ValueError: pass
+    else: raise AssertionError('invalid clock witness accepted')
+print('PERF_CLOCK_WITNESS_PASS')

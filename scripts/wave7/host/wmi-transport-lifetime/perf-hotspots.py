@@ -52,15 +52,30 @@ def raw_sample_count(data, kallsyms):
     return count
 
 
+def clock_pair(line, kind):
+    m = re.fullmatch(rf'PERF_CLOCK_{kind} mono_before_ns=(\d+) boot_ns=(\d+) mono_after_ns=(\d+)', line)
+    require(m, 'missing monotonic clock witness')
+    a, b, c = map(int, m.groups())
+    require(0 < a <= b and a <= c and c-a <= NS//1000, 'invalid clock bracket')
+    return max(0, b-c), b-a, b
+
+
 def parse(profile, header, samples, symbols, boot, intervals, count):
     lines = profile.splitlines()
-    require(len(lines) == 3 and lines[-1] == 'PERF_END rc=0', 'incomplete perf profile')
-    begin = re.fullmatch(r'PERF_READY boot=([0-9a-f-]{36}) uptime=(\d+\.\d{2}) period=5000000', lines[0])
-    stop = re.fullmatch(r'PERF_STOP boot=([0-9a-f-]{36}) uptime=(\d+\.\d{2})', lines[1])
+    require(len(lines) == 5 and lines[-1] == 'PERF_END rc=0', 'incomplete perf profile')
+    begin = re.fullmatch(r'PERF_READY boot=([0-9a-f-]{36}) uptime=(\d+\.\d{2}) period=5000000', lines[1])
+    stop = re.fullmatch(r'PERF_STOP boot=([0-9a-f-]{36}) uptime=(\d+\.\d{2})', lines[3])
     require(begin and stop and begin[1] == stop[1] == boot, 'perf boot mismatch')
     ready, end = ns(begin[2]), ns(stop[2])
     require(300*NS <= end-ready <= 360*NS, 'perf sampling duration')
-    require(header.splitlines().count('# clockid: boottime (7)') == 1, 'perf clock not BOOTTIME')
+    require(header.splitlines().count('# clockid: monotonic (1)') == 1, 'perf clock not MONOTONIC')
+    low1, high1, b1 = clock_pair(lines[0], 'START')
+    low2, high2, b2 = clock_pair(lines[2], 'STOP')
+    require(ready-NS <= b1 <= ready+NS//100 and end-NS <= b2 <= end+NS//100,
+            'clock witness outside readiness/stop interval')
+    require(b1 < b2 and max(low1,low2) <= min(high1,high2),
+            'monotonic/boottime offset changed')
+    offset_low, offset_high = min(low1,low2), max(high1,high2)
     # Match the reported function, DSO and exact symbol-start address.
     # A name alone is not unique across modules or even within one module.
     entries = defaultdict(set)
@@ -98,12 +113,12 @@ def parse(profile, header, samples, symbols, boot, intervals, count):
         require(m, 'invalid or non-kernel perf sample')
         cpu, time, period, ip, symbol, dso = m.groups()
         cpu, time, period, ip = int(cpu), ns(time), int(period), int(ip,16)
-        require(period == PERIOD and ip > 0 and last[cpu] <= time <= end+NS//100,
+        require(period == PERIOD and ip > 0 and last[cpu] <= time and time+offset_low <= end+NS//100,
                 'invalid sample period, address or timestamp')
         last[cpu] = time
         seen += 1
         for lo, hi, by_cpu, by_dso in phases.values():
-            if lo <= time < hi:
+            if lo <= time+offset_low and time+offset_high < hi:
                 key = attribute(ip, symbol, dso)
                 by_cpu[cpu][key] += period
                 by_dso[key[0]] += period
@@ -128,7 +143,8 @@ def parse(profile, header, samples, symbols, boot, intervals, count):
         result[mode] = dict(window_s=(hi-lo)/NS, total=describe(total),
                             cpus={str(c):describe(by_cpu[c]) for c in range(4)},
                             modules=dict(by_dso.most_common()))
-    return dict(period_cycles=PERIOD, raw_samples=count, boot=boot, phases=result)
+    return dict(period_cycles=PERIOD, raw_samples=count, boot=boot,
+                boottime_offset_ns=[offset_low,offset_high], phases=result)
 
 
 def read(prefix, boot, intervals):
