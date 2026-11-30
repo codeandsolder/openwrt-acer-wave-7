@@ -90,3 +90,50 @@ with tempfile.TemporaryDirectory() as td:
     assert contrast(dict(a=0,b=0,a2=0))['candidate_position']=='within'
     assert contrast(dict(a=0,b=None,a2=0))['effects'] is None
 print('MODULE_AB_SUMMARY_PASS exact three-edge identity, controls, metric inventory and invalid evidence')
+
+# Same-boot AQL treatment uses the identical metric aggregation and
+# independently verifies the three exact edge identities.
+policy = dict(enabled=1, threshold_us=24000,
+              limits_us={'BE':dict(low=5000,high=12000)})
+plan_aql = dict(high_us=18000,flow_plan='a',irq_plan='reo-all')
+same = copy.deepcopy(runs)
+for r in same.values():
+    r['boot']='one-boot'
+    r['image_sha256']='one-image'
+    r['identity'].update(aql_policy=copy.deepcopy(policy),diagnostic_profiles=['irq-profile.txt','load-series.txt'])
+    for phase in r['phases'].values():
+        phase['latency']['v6'].update(sent=100,received=99,rtt_ms=dict(mean=5,max=20))
+same['b']['identity'].update(aql_limit_profile=dict(original=policy,requested_high_us=18000),
+    aql_policy=dict(enabled=1,threshold_us=24000,limits_us={'BE':dict(low=5000,high=18000)}),
+    diagnostic_profiles=['aql-limit-profile.txt','irq-profile.txt','load-series.txt'])
+with tempfile.TemporaryDirectory() as td:
+    d=Path(td)
+    (d/'contrast-plan.json').write_text(json.dumps(plan_aql))
+    for name,r in same.items():
+        (d/f'{name}-dir.txt').write_text(r['path']+'\n')
+    for edge,left,right in s['EDGES']:
+        r=compare(same[left],same[right],compare_aql_limit=edge!='drift')
+        (d/f'{edge}.json').write_text(json.dumps(r))
+    recovered=collect(d,'aql')
+    summary=summarize(*recovered)
+    assert summary['phases']['downlink']['v6_loss_fraction']['values']['b']==.01
+    assert summary['phases']['downlink']['v6_max_rtt_ms']['values']['b']==20
+    reject(lambda:collect(d,'spread'))
+    for edge,_,_ in s['EDGES']:
+        p=d/f'{edge}.json';raw=p.read_text();r=json.loads(raw)
+        for k,v in (('matched_except_irq',True),('ppe_rss_status','same_attested_config'),
+                    ('mismatches',['flow_plan'])):
+            bad=copy.deepcopy(r);bad[k]=v;p.write_text(json.dumps(bad))
+            reject(lambda:collect(d,'aql'))
+        p.write_text(raw)
+    for k,v in (('high_us',20000),('flow_plan','b'),('irq_plan','default')):
+        bad=plan_aql|{k:v};(d/'contrast-plan.json').write_text(json.dumps(bad))
+        reject(lambda:collect(d,'aql'))
+    (d/'contrast-plan.json').write_text(json.dumps(plan_aql))
+    for field in ('boot','image_sha256'):
+        for edge,key in (('ab','candidate'),('a2b','candidate')):
+            p=d/f'{edge}.json';r=json.loads(p.read_text());r[key][field]='other';p.write_text(json.dumps(r))
+        reject(lambda:collect(d,'aql'))
+        for edge,left,right in s['EDGES']:
+            (d/f'{edge}.json').write_text(json.dumps(compare(same[left],same[right],compare_aql_limit=edge!='drift')))
+print('AQL_AB_SUMMARY_PASS exact policy, same boot/image, three edge qualification and latency')

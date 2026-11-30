@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize a sealed module-only A/B/A contrast, including observed drift."""
+"""Summarize qualified module or same-boot AQL A/B/A contrasts."""
 import argparse
 import json
 import math
@@ -16,26 +16,49 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def collect(directory, profile):
-    plan = json.loads((directory / 'contrast-plan.json').read_text())
-    require(profile in ('default', 'spread') and
-            plan['loads'] in (('both', 'default') if profile == 'default' else ('both', 'irq')),
-            'profile not selected in contrast plan')
+def collect_edges(directory, suffix, validate):
     runs = {}
     for edge, left, right in EDGES:
-        report = json.loads((directory / f'{edge}-{profile}.json').read_text())
+        report = json.loads((directory / f'{edge}{suffix}.json').read_text())
+        validate(edge, report)
+        for name, run in ((left, report['baseline']), (right, report['candidate'])):
+            require(name not in runs or runs[name] == run, f'inconsistent capture: {name}')
+            runs[name] = run
+    require(len({r['path'] for r in runs.values()}) == 3, 'reused capture')
+    for name, run in runs.items():
+        path = (directory / f'{name}{suffix}-dir.txt').read_text().strip()
+        require(path == run['path'], f'capture path does not match: {name}')
+    return runs
+
+
+def qualified(edge, report, treatment=None):
+    excepts = {k for k,v in report.items() if k.startswith('matched_except_') and v}
+    if treatment and edge != 'drift':
+        require(report.get('matched') is False and excepts == {treatment} and
+                report.get(treatment) is True and
+                report.get('mismatches') == ['aql_limit_profile', 'aql_policy', 'diagnostic_profiles'],
+                f'unqualified AQL contrast {edge}')
+    else:
         require(report.get('matched') is True and report.get('mismatches') == [] and
-                not any(v for k, v in report.items() if k.startswith('matched_except_')),
-                f'unqualified contrast {edge}')
+                not excepts, f'unqualified contrast {edge}')
+
+
+def collect(directory, profile):
+    plan = json.loads((directory / 'contrast-plan.json').read_text())
+    if profile == 'aql':
+        return plan, collect_aql(directory, plan)
+    require(profile in ('default', 'spread') and
+            plan.get('loads') in (('both', 'default') if profile == 'default' else ('both', 'irq')),
+            'profile not selected in contrast plan')
+    def validate(edge, report):
+        qualified(edge, report)
         if plan['reo_seed']:
             require(report['reo_seed_status'] == 'same_submitted_lab_seed',
                     f'uncontrolled REO seed: {edge}')
         if plan['ppe_seed']:
             require(report['ppe_rss_status'] == 'same_attested_config',
                     f'uncontrolled PPE seed: {edge}')
-        for name, run in ((left, report['baseline']), (right, report['candidate'])):
-            require(name not in runs or runs[name] == run, f'inconsistent capture: {name}')
-            runs[name] = run
+    runs = collect_edges(directory, f'-{profile}', validate)
     require(len({r['path'] for r in runs.values()}) == 3 and
             len({r['boot'] for r in runs.values()}) == 3, 'reused capture or boot')
     require(runs['a']['image_sha256'] == runs['a2']['image_sha256'] !=
@@ -43,8 +66,6 @@ def collect(directory, profile):
     require(all(r['identity'] == runs['a']['identity'] for r in runs.values()),
             'capture identity changed')
     for name, run in runs.items():
-        path = (directory / f'{name}-{profile}-dir.txt').read_text().strip()
-        require(path == run['path'], f'capture path does not match: {name}')
         if plan['reo_seed']:
             witness = run['identity'].get('reo_seed_witness')
             require(witness and len(witness) == 2 and
@@ -57,13 +78,47 @@ def collect(directory, profile):
     return plan, runs
 
 
+def collect_aql(directory, plan):
+    require(set(plan) == {'high_us','flow_plan','irq_plan'} and
+            type(plan['high_us']) is int and plan['high_us'] > 0 and
+            plan['flow_plan'] in ('a','b') and plan['irq_plan'] == 'reo-all',
+            'invalid AQL contrast plan')
+    def validate(edge, report):
+        qualified(edge, report, 'matched_except_aql_limit')
+        require(report['reo_seed_status'] == report['ppe_rss_status'] == 'same_boot',
+                'AQL contrast must be same boot')
+    runs = collect_edges(directory, '', validate)
+    require(len({r['boot'] for r in runs.values()}) == 1 and
+            len({r['image_sha256'] for r in runs.values()}) == 1,
+            'AQL contrast must be same boot and image')
+    before, after = runs['a']['identity'], runs['b']['identity']
+    require(before == runs['a2']['identity'] and
+            all(r['identity']['flow_plan'] == plan['flow_plan'] for r in runs.values()),
+            'AQL control or flow identity changed')
+    require('aql_limit_profile' not in before and
+            'aql-limit-profile.txt' not in before['diagnostic_profiles'],
+            'AQL treatment present in control')
+    treatment = after['aql_limit_profile']
+    require(treatment == dict(original=before['aql_policy'], requested_high_us=plan['high_us']),
+            'AQL treatment differs from plan')
+    expected_policy = runpy.run_path(str(Path(__file__).with_name('aql-limit-profile.py')))['expected_policy']
+    require(after == before | dict(aql_policy=expected_policy(before['aql_policy'],plan['high_us']),
+                                 aql_limit_profile=treatment,
+                                 diagnostic_profiles=sorted(before['diagnostic_profiles']+['aql-limit-profile.txt'])),
+            'AQL treatment changes unrelated identity')
+    return runs
+
+
 def metrics(phase):
     values = base_metrics(phase)
     for direction, d in phase['directions'].items():
         values[f'{direction}_retransmits_per_MiB'] = d.get('retransmits_per_MiB')
     for family, latency in phase['latency'].items():
-        if latency['rtt_ms'] is not None:
-            values[f'{family}_mean_rtt_ms'] = latency['rtt_ms']['mean']
+        rtt = latency['rtt_ms']
+        values[f'{family}_mean_rtt_ms'] = rtt['mean'] if rtt is not None else None
+        values[f'{family}_max_rtt_ms'] = rtt.get('max') if rtt is not None else None
+        values[f'{family}_loss_fraction'] = ((latency['sent']-latency['received'])/latency['sent']
+                                             if latency.get('sent') else None)
     if (ppe := phase.get('ppe_rss')) is not None:
         values['ppe_effective_rings'] = ppe['effective_rings']
         values['ppe_dominant_ring_share'] = ppe['dominant_share']
@@ -114,6 +169,6 @@ def summarize(plan, runs):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
-    parser.add_argument('profile', choices=('default', 'spread'))
+    parser.add_argument('profile', choices=('default', 'spread', 'aql'))
     args = parser.parse_args()
     print(json.dumps(summarize(*collect(args.directory, args.profile)), indent=2, allow_nan=False))

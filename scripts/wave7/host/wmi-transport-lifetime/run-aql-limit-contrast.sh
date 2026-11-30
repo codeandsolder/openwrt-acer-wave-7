@@ -45,4 +45,5 @@ run_load a2
 contrast a b ab --compare-aql-limit
 contrast a2 b a2b --compare-aql-limit
 contrast a a2 drift
+uv run --offline --no-project python -B "$h/module-ab-summary.py" "$out" aql > "$out/summary.json"
 echo "AQL_LIMIT_CONTRAST_COMPLETE $(date -Is)"
