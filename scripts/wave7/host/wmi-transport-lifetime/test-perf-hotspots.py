@@ -26,7 +26,7 @@ for record in ('LOST','LOST_SAMPLES','THROTTLE','UNTHROTTLE'):
     except ValueError: pass
     else: raise AssertionError(record)
 bad = [(0,profile.replace('rc=0','rc=1')), (0,profile.replace('350.00','250.00')),
-       (1,header.replace('monotonic','boottime')), (2,samples.replace(' K ',' U ',1)),
+       (1,header.replace('monotonic','boottime')), (2,samples.replace(' K ',' H ',1)),
        (2,samples.replace('5000000 ffff','1000 ffff',1)), (3,'0000000000000000 T _stext\n'),
        (4,'00000000-0000-0000-0000-000000000000'),(5,{'downlink':(1,2)}),(6,241)]
 for i,value in bad:
@@ -77,3 +77,21 @@ for invalid in (shifted.replace('mono_after_ns=8000000100','mono_after_ns=800200
     except ValueError: pass
     else: raise AssertionError('invalid clock witness accepted')
 print('PERF_CLOCK_WITNESS_PASS')
+
+# Actual Cortex-A53 perf overflow records can land in user mode, despite
+# the hardware event having exclude_user=1. Account for all records but
+# exclude these IPs from kernel function attribution.
+mixed = samples.replace(' K ', ' U ',1)
+report = parse(profile,header,mixed,symbols,boot,intervals,240)
+assert report['user_ip_samples']==1
+assert report['phases']['downlink']['user_ip_samples']==1
+assert report['phases']['downlink']['total']['samples']==119
+events = '\n'.join(' '.join([x[0],x[1],x[2],x[3],'cycles:k:',x[4]])
+                    for x in (line.split() for line in mixed.splitlines()))
+m['verify_stream'](events,mixed)
+for bad in (events.replace('cycles:k:', 'dummy:u:',1),events.replace(' K ',' U ',1),
+            events.replace('5000000','6000000',1),events+'\n'+events.splitlines()[0]):
+    try:m['verify_stream'](bad,mixed)
+    except ValueError:pass
+    else:raise AssertionError('unmatched event stream accepted')
+print('PERF_EVENT_IDENTITY_PASS user IP samples isolated and exact event stream checked')
