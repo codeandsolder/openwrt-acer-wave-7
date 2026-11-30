@@ -1,0 +1,20 @@
+{
+  "parent_sha": "065d0837d9b4341321ce8c7d4ade91f3046960efc9c1fb5b522263b176117cde",
+  "parent_rev": "r0+39019-64979a11c2-ap-dhcp-guard8",
+  "parent_builder": "64979a11c2c0976dc61bbb7b5c85157daecb7606",
+  "fit_sha": "59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e",
+  "kernel": "6.18.64",
+  "modules": {
+    "ath12k.ko": [
+      "0305f554c045bdb7df6caf0fd8e978744bc719617d4966b7caeb6c0bf9313d30",
+      "d90868e2e238e0a93f65bd4b684e1df53cdbb4d00f6b01751bfd45def0c157bf"
+    ],
+    "ath12k_wifi7.ko": [
+      "8d1ba9898861aa194c10f86e9f798effa846c5160ac216c1d0ab22431b3a9bf3",
+      "5267bedc808b82c538a9cbe5b94e99a126a60863bfc1be23be179c5b8d2e9add"
+    ]
+  },
+  "patch_commit": "b2f510f05ec784adbca3e416852b35becd879e33",
+  "patch_key": "trial_reo_hash_observer_commit",
+  "filename": "wave7-lab-6g160-reo-hash-observer-sysupgrade.bin"
+}
