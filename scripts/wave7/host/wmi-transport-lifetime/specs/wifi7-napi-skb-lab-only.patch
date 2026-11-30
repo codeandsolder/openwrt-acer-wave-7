@@ -1,0 +1,191 @@
+Subject: wifi: ath12k: recycle completed status skbs in NAPI context
+
+Use the mac80211 free-list ownership contract to return completed skb
+metadata through napi_consume_skb. Preserve synchronous destruction
+before pending credits, and keep zero-budget netpoll on its old path.
+
+---
+
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/dp.c b/drivers/net/wireless/ath/ath12k/wifi7/dp.c
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp.c
+@@ -35,7 +35,7 @@
+ 		i = fls(tx_mask) - 1;
+ 		tx_mask ^= BIT(i);
+ 		tx_more |= ath12k_wifi7_dp_tx_completion_handler(dp, i,
+-							      budget ?: NAPI_POLL_WEIGHT);
++								 budget);
+ 	}
+ 
+ 	/* A zero-budget poll may reap TX but must not consume RX. */
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.h b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.h
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.h
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.h
+@@ -28,7 +28,7 @@
+ 		       bool gsn_valid, int mcbc_gsn, bool is_mcast,
+ 		       struct ath12k_wifi7_tx_batch *batch);
+ bool ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id,
+-					   unsigned int budget);
++					   int budget);
+ u32 ath12k_wifi7_dp_tx_get_vdev_bank_config(struct ath12k_base *ab,
+ 					    struct ath12k_link_vif *arvif);
+ #endif
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+@@ -974,10 +974,31 @@
+ }
+ 
+ static void
++ath12k_wifi7_dp_tx_report_status(struct ieee80211_hw *hw,
++				 struct ieee80211_tx_status *status,
++				 int budget)
++{
++	LIST_HEAD(free_list);
++	struct sk_buff *skb, *tmp;
++
++	/* The caller supplies the original NAPI budget, not the
++	 * synthetic TX work limit used for zero-budget polls.
++	 */
++	if (budget)
++		status->free_list = &free_list;
++
++	ieee80211_tx_status_ext(hw, status);
++	list_for_each_entry_safe(skb, tmp, &free_list, list) {
++		skb_list_del_init(skb);
++		napi_consume_skb(skb, budget);
++	}
++}
++
++static void
+ ath12k_dp_tx_htt_tx_complete_buf(struct ath12k_pdev_dp *dp_pdev,
+ 				 struct ath12k_tx_desc_params *desc_params,
+ 				 struct ath12k_dp_htt_wbm_tx_status *ts,
+-				 u16 peer_id)
++				 u16 peer_id, int budget)
+ {
+ 	struct ath12k_dp *dp = dp_pdev->dp;
+ 	struct ath12k_base *ab = dp->ab;
+@@ -1026,14 +1047,16 @@
+ 
+ 	status.info = info;
+ 	status.skb = msdu;
+-	ieee80211_tx_status_ext(ath12k_pdev_dp_to_hw(dp_pdev), &status);
++	ath12k_wifi7_dp_tx_report_status(ath12k_pdev_dp_to_hw(dp_pdev),
++					 &status, budget);
+ }
+ 
+ static void
+ ath12k_dp_tx_process_htt_tx_complete(struct ath12k_pdev_dp *dp_pdev,
+ 				     struct hal_wbm_completion_ring_tx *desc,
+ 				     struct ath12k_tx_desc_params *params,
+-				     enum hal_wbm_htt_tx_comp_status wbm_status)
++				     enum hal_wbm_htt_tx_comp_status wbm_status,
++				     int budget)
+ {
+ 	struct htt_tx_wbm_completion *status_desc = (void *)desc;
+ 	struct ath12k_dp_htt_wbm_tx_status ts = {};
+@@ -1048,7 +1071,7 @@
+ 	ts.ack_rssi = le32_get_bits(status_desc->info2,
+ 				    HTT_TX_WBM_COMP_INFO2_ACK_RSSI);
+ 	peer_id = le32_get_bits(desc->info3, HAL_WBM_COMPL_TX_INFO3_PEER_ID);
+-	ath12k_dp_tx_htt_tx_complete_buf(dp_pdev, params, &ts, peer_id);
++	ath12k_dp_tx_htt_tx_complete_buf(dp_pdev, params, &ts, peer_id, budget);
+ }
+ 
+ static bool ath12k_wifi7_dp_tx_decode_rate(const struct hal_tx_status *ts,
+@@ -1187,7 +1210,7 @@
+ 
+ static void ath12k_wifi7_dp_tx_complete_msdu(struct ath12k_pdev_dp *dp_pdev,
+ 					     struct ath12k_tx_desc_params *desc_params,
+-					     struct hal_tx_status *ts)
++					     struct hal_tx_status *ts, int budget)
+ {
+ 	struct ath12k_dp *dp = dp_pdev->dp;
+ 	struct ath12k_base *ab = dp->ab;
+@@ -1271,7 +1294,8 @@
+ 		status.rates = &status_rate;
+ 		status.n_rates = 1;
+ 	}
+-	ieee80211_tx_status_ext(ath12k_pdev_dp_to_hw(dp_pdev), &status);
++	ath12k_wifi7_dp_tx_report_status(ath12k_pdev_dp_to_hw(dp_pdev),
++					 &status, budget);
+ }
+ 
+ static void
+@@ -1478,7 +1502,8 @@
+ static void
+ ath12k_wifi7_dp_tx_finish_record(struct ath12k_dp *dp,
+ 				 struct hal_wbm_completion_ring_tx *tx_status,
+-				 struct ath12k_wifi7_tx_completion *record)
++				 struct ath12k_wifi7_tx_completion *record,
++				 int budget)
+ {
+ 	struct ath12k_pdev_dp *dp_pdev = record->dp_pdev;
+ 	struct ath12k_tx_desc_params *params = &record->params;
+@@ -1492,11 +1517,12 @@
+ 		ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev), params->skb);
+ 	} else if (record->ts.buf_rel_source == HAL_WBM_REL_SRC_MODULE_FW) {
+ 		ath12k_dp_tx_process_htt_tx_complete(dp_pdev, tx_status, params,
+-						     record->release_status);
++						     record->release_status, budget);
+ 	} else if (record->release_status >= MAX_TQM_RELEASE_REASON) {
+ 		ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev), params->skb);
+ 	} else {
+-		ath12k_wifi7_dp_tx_complete_msdu(dp_pdev, params, &record->ts);
++		ath12k_wifi7_dp_tx_complete_msdu(dp_pdev, params, &record->ts,
++						 budget);
+ 	}
+ }
+ 
+@@ -1519,7 +1545,7 @@
+ ath12k_wifi7_dp_tx_complete_batch(struct ath12k_dp *dp,
+ 				  struct dp_tx_ring *tx_ring,
+ 				  struct hal_wbm_completion_ring_tx *batch,
+-				  unsigned int count)
++				  unsigned int count, int budget)
+ {
+ 	struct ath12k_wifi7_tx_completion records[ATH12K_TX_RETIRE_BATCH];
+ 	struct ieee80211_aql_completion charges[ATH12K_TX_RETIRE_BATCH];
+@@ -1558,7 +1584,8 @@
+ 		for (i = 0; i < n; i++) {
+ 			struct ath12k_pdev_dp *pdev = records[i].dp_pdev;
+ 
+-			ath12k_wifi7_dp_tx_finish_record(dp, &batch[i], &records[i]);
++			ath12k_wifi7_dp_tx_finish_record(dp, &batch[i], &records[i],
++							 budget);
+ 			if (!pdev)
+ 				continue;
+ 			if (pending_pdev != pdev) {
+@@ -1607,7 +1634,7 @@
+  * unconsumed entries, so no full-size software shadow is needed.
+  */
+ bool ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id,
+-					   unsigned int budget)
++					   int budget)
+ {
+ 	/* Half a normal NAPI budget is a 1 KiB batch of 32-byte WBM entries. */
+ 	struct hal_wbm_completion_ring_tx batch[NAPI_POLL_WEIGHT / 2];
+@@ -1615,15 +1642,16 @@
+ 	struct hal_srng *status_ring =
+ 		&dp->hal->srng_list[tx_ring->tcl_comp_ring.ring_id];
+ 	unsigned int count, limit;
+-
+-	while (budget) {
+-		limit = min_t(unsigned int, budget, ARRAY_SIZE(batch));
++	unsigned int remaining = budget ?: NAPI_POLL_WEIGHT;
++
++	while (remaining) {
++		limit = min_t(unsigned int, remaining, ARRAY_SIZE(batch));
+ 		count = ath12k_wifi7_dp_tx_read_batch(dp, status_ring, batch,
+ 						      limit);
+ 
+-		ath12k_wifi7_dp_tx_complete_batch(dp, tx_ring, batch, count);
+-
+-		budget -= count;
++		ath12k_wifi7_dp_tx_complete_batch(dp, tx_ring, batch, count, budget);
++
++		remaining -= count;
+ 		if (count < limit)
+ 			return false;
+ 	}
