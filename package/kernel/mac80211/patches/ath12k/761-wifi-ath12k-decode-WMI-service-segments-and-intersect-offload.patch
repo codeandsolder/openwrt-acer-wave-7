@@ -162,7 +162,7 @@ read-only debugfs to distinguish an absent service from MLO policy.
  	}
 --- a/drivers/net/wireless/ath/ath12k/debugfs.c
 +++ b/drivers/net/wireless/ath/ath12k/debugfs.c
-@@ -1333,8 +1333,35 @@
+@@ -1410,8 +1410,35 @@
  }
  DEFINE_SHOW_ATTRIBUTE(ath12k_debugfs_rx_error_stats);
  
@@ -195,6 +195,6 @@ read-only debugfs to distinguish an absent service from MLO policy.
 +	debugfs_create_file("wmi_services", 0400, ab->debugfs_soc, ab,
 +			    &ath12k_debugfs_wmi_services_fops);
 +
- 	debugfs_create_file("simulate_fw_crash", 0600, ab->debugfs_soc, ab,
- 			    &fops_simulate_fw_crash);
- 
+ #ifdef CONFIG_PAGE_POOL_STATS
+ 	debugfs_create_file("rx_page_pool_stats", 0400, ab->debugfs_soc, ab,
+ 			    &ath12k_debugfs_rx_page_pool_stats_fops);

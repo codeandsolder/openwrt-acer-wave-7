@@ -261,8 +261,8 @@ No new hardware accesses, no change to callback ownership or retirement.
  
 +#include <linux/ktime.h>
  #include <linux/seq_file.h>
+ #include <net/page_pool/helpers.h>
  
- #include "core.h"
 @@ -1357,8 +1358,74 @@
  }
  DEFINE_SHOW_ATTRIBUTE(ath12k_debugfs_wmi_services);
