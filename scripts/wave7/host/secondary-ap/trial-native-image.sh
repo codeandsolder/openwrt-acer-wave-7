@@ -46,6 +46,9 @@ validate_manifest(){
           (.full_module_sha256|hashes and length>=4 and all(keys[]; test("^[a-zA-Z0-9_-]+[.]ko$"))) and
           (.module_sha256 == .full_module_sha256)
        else true end) and
+      (if has("netifd_script_sha256") then
+          (.netifd_script_sha256|hashes and length>0 and all(keys[]; test("^usr/libexec/network/[a-zA-Z0-9_.-]+[.]uc$")))
+       else true end) and
       (.policy_sha256|hashes and (keys==["etc/config/dhcp","etc/config/dropbear","etc/config/firewall","etc/config/network","etc/config/wireless","etc/dropbear/authorized_keys","etc/init.d/wave7-firstboot-failsafe","etc/openwrt_version","etc/shadow","etc/wave7-role-profile","lib/preinit/05_wave7_firstboot_watchdog","lib/preinit/76_wave7_ap_overlay_reset","lib/wave7/overlay-reset.sh","lib/wave7/role-firstboot.sh"]))
     ' "$manifest" >/dev/null || fail 'manifest schema'
     name=$(jq -er .image "$manifest"); sha=$(jq -er .image_sha256 "$manifest")
@@ -212,13 +215,16 @@ verify_runtime(){
         [[ $got == "$(jq -er .kernel_notes_sha256 "$manifest")  /sys/kernel/notes" ]] || return 1
         printf '%s\n' "$got" > "$out/${prefix}kernel-notes-runtime.txt"
     fi
+    if jq -e 'has("netifd_script_sha256")' "$manifest" >/dev/null; then
+        groups+=(netifd_script_sha256)
+    fi
     for group in "${groups[@]}"; do
         mapfile -t paths < <(jq -r --arg group "$group" '.[$group]|keys[]' "$manifest")
         expect=$(jq -r --arg group "$group" '.[$group]|to_entries|sort_by(.key)[]|"\(.value)  \(.key)"' "$manifest")
         case "$group" in
           radio_sha256) field=lib/firmware/ath12k ;;
           module_sha256|full_module_sha256) field="lib/modules/$target_kernel" ;;
-          policy_sha256) field='' ;;
+          policy_sha256|netifd_script_sha256) field='' ;;
         esac
         for root in /rom /; do
             path="${root%/}/$field"

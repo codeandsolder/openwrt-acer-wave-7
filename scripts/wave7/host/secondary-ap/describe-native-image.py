@@ -142,6 +142,19 @@ def describe(image, sha256, revision, kernel, builder, host_tree, scratch, closu
         require(actual_radio == pinned_radio and len(actual_radio) == 46, 'radio closure differs from pin')
         require(not any(p.is_symlink() for p in radio.rglob('*')), 'radio symlink')
         diagnostics = {}
+        # A file-only netifd trial is still checked by its immutable FIT,
+        # exact module closure, and the complete original safety policies.
+        netifd = meta.get('wave7_trial_netifd_scripts')
+        if netifd is not None:
+            require(isinstance(netifd, dict) and netifd and all(
+                re.fullmatch(r'usr/libexec/network/[a-zA-Z0-9_.-]+[.]uc', name) and
+                re.fullmatch(r'[a-f0-9]{64}', value) for name, value in netifd.items()),
+                'netifd script pin schema')
+            for name, value in netifd.items():
+                f = root / name
+                require(f.is_file() and not f.is_symlink() and f.resolve().is_relative_to(root)
+                        and digest(f) == value, 'netifd script pin: ' + name)
+            diagnostics['netifd_script_sha256'] = netifd
         require((closure is None) == (notes is None), 'kernel closure and notes must be paired')
         if 'wave7_trial_kernel' in meta:
             require(closure is not None, 'diagnostic kernel requires full runtime identity')
@@ -167,7 +180,7 @@ def describe(image, sha256, revision, kernel, builder, host_tree, scratch, closu
             raw = lzma.decompress(properties['/images/kernel-1', 'data'], format=lzma.FORMAT_ALONE)
             require(len(raw_notes) >= 36 and b'GNU\0' in raw_notes and raw.count(raw_notes) == 1,
                     'kernel notes not uniquely present in FIT Image')
-            diagnostics = dict(full_module_sha256=actual, kernel_notes_sha256=digest(notes))
+            diagnostics.update(full_module_sha256=actual, kernel_notes_sha256=digest(notes))
         else:
             require(closure is None, 'unexpected diagnostic identity arguments')
         return dict(image=image.name, image_sha256=sha256, revision=revision, kernel=kernel,

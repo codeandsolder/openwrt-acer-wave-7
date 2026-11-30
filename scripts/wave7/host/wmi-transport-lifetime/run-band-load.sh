@@ -96,7 +96,26 @@ attest_module_closure(){
         printf '%s\n' "$actual" > "$out/module-closure-${root//\//_}.sha256"
     done
 }
+attest_netifd_scripts(){
+    local manifest="$base/native-manifest.json" boot root names expect actual
+    jq -e 'has("netifd_script_sha256")' "$manifest" >/dev/null || return 0
+    boot=$(sed -n 's/^boot=//p' "$run/last-state.txt")
+    jq -e '.netifd_script_sha256 | type == "object" and length > 0 and
+        all(keys[]; test("^usr/libexec/network/[a-zA-Z0-9_.-]+[.]uc$")) and
+        all(.[]; type == "string" and test("^[a-f0-9]{64}$"))' "$manifest" >/dev/null ||
+        fail 'netifd script schema'
+    names=$(jq -r '.netifd_script_sha256 | keys | join(" ")' "$manifest")
+    expect=$(jq -r '.netifd_script_sha256 | to_entries | sort_by(.key)[] | "\(.value)  \(.key)"' "$manifest")
+    for root in /rom /; do
+        actual=$(remote "set -e; test \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot'; cd '$root'; sha256sum $names; test \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot'") ||
+            fail 'netifd script read'
+        [[ "$actual" == "$expect" ]] || fail 'netifd script digest mismatch'
+        printf '%s\n' "$actual" > "$out/netifd-script-${root//\//_}.sha256"
+    done
+}
+
 attest_module_closure
+attest_netifd_scripts
 attest(){
     remote 'set -e
       iw dev ap-mld0 info

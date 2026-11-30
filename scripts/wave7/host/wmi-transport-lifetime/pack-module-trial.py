@@ -62,6 +62,15 @@ def main():
     base_keys = {'parent_sha', 'parent_rev', 'parent_builder', 'fit_sha', 'kernel', 'modules', 'patch_commit', 'patch_key', 'filename'}
     kernel_keys = {'replacement_fit_sha', 'kernel_closure_sha', 'kernel_config_sha'}
     policy_trial = 'lab_primary_channel' in profile_spec
+    script_trial = 'netifd_scripts' in profile_spec
+    scripts = profile_spec.get('netifd_scripts', {})
+    if script_trial:
+        check(isinstance(scripts, dict) and scripts and
+              all(re.fullmatch(r'usr/libexec/network/[a-zA-Z0-9_.-]+[.]uc', name) and
+                  isinstance(pair, list) and len(pair) == 2 and pair[0] != pair[1] and
+                  all(re.fullmatch(r'[a-f0-9]{64}', value) for value in pair)
+                  for name, pair in scripts.items()), 'netifd script pins')
+        check(not profile_spec['modules'], 'script control must retain all modules')
     band_trial = 'lab_band_profile' in profile_spec
     band = profile_spec.get('lab_band_profile', {})
     if band_trial:
@@ -81,8 +90,9 @@ def main():
     kernel_trial = set(profile_spec) == base_keys | kernel_keys
     check(kernel_trial or set(profile_spec) == base_keys |
           ({'lab_primary_channel'} if policy_trial else set()) |
-          ({'lab_band_profile'} if band_trial else set()), 'spec keys')
-    check(not (policy_trial and band_trial), 'exclusive policy profiles')
+          ({'lab_band_profile'} if band_trial else set()) |
+          ({'netifd_scripts'} if script_trial else set()), 'spec keys')
+    check(sum((policy_trial, band_trial, script_trial, kernel_trial)) <= 1, 'exclusive trial profiles')
     kernel_inputs = (a.replacement_fit, a.kernel_closure, a.kernel_config)
     check(all(x is not None for x in kernel_inputs) if kernel_trial else all(x is None for x in kernel_inputs), 'kernel trial inputs')
     check(re.fullmatch(r'\d+\.\d+\.\d+', profile_spec['kernel']), 'kernel pin')
@@ -95,7 +105,7 @@ def main():
     check(all(re.fullmatch(r'[a-f0-9]{64}', profile_spec[k]) for k in ('parent_sha', 'fit_sha')), 'image pins')
     check(all(re.fullmatch(r'[a-f0-9]{40}', profile_spec[k]) for k in ('parent_builder', 'patch_commit')), 'commit pins')
     modules = profile_spec['modules']
-    check((modules or policy_trial or band_trial) and all(re.fullmatch(r'[a-zA-Z0-9_-]+\.ko', n) and len(pair) == 2 and (kernel_trial or pair[0] != pair[1]) and all(re.fullmatch(r'[a-f0-9]{64}', h) for h in pair) for n, pair in modules.items()), 'module pins')
+    check((modules or policy_trial or band_trial or script_trial) and all(re.fullmatch(r'[a-zA-Z0-9_-]+\.ko', n) and len(pair) == 2 and (kernel_trial or pair[0] != pair[1]) and all(re.fullmatch(r'[a-f0-9]{64}', h) for h in pair) for n, pair in modules.items()), 'module pins')
     if kernel_trial:
         check(all(re.fullmatch(r'[a-f0-9]{64}', profile_spec[key]) for key in kernel_keys), 'kernel pins')
         check(fit_sha != parent_fit_sha and sha(a.replacement_fit) == fit_sha, 'replacement FIT pin')
@@ -168,6 +178,17 @@ def main():
             module.write_bytes((a.modules / name).read_bytes())
             if before != modules[name][1]:
                 module_delta.add(module.relative_to(root).as_posix())
+        script_delta = set()
+        for name, (before, after) in scripts.items():
+            f = root / name
+            donor = repo / 'package/network/config/netifd/files' / name
+            check(f.is_file() and not f.is_symlink() and f.resolve().is_relative_to(root) and
+                  sha(f) == before, 'parent netifd script digest: ' + name)
+            check(donor.is_file() and not donor.is_symlink() and sha(donor) == after,
+                  'candidate netifd script digest: ' + name)
+            cmd('git', '-C', repo, 'ls-files', '--error-unmatch', donor.relative_to(repo))
+            f.write_bytes(donor.read_bytes())
+            script_delta.add(name)
         policy_delta = set()
         if policy_trial:
             wireless = root / 'etc/config/wireless'
@@ -229,7 +250,7 @@ def main():
         cmd('sh', '-c', '. "$1"; wave7_ap_check_image "$2"', 'sh', root / 'lib/wave7/overlay-reset.sh', root)
         current = read_manifest(root)
         delta = sorted(k for k in original.keys() | current.keys() if original.get(k) != current.get(k))
-        check(set(delta) == set(IDENTITIES) | module_delta | policy_delta | radio_delta, 'unexpected root delta: ' + str(delta))
+        check(set(delta) == set(IDENTITIES) | module_delta | policy_delta | radio_delta | script_delta, 'unexpected root delta: ' + str(delta))
         check(original.keys() == current.keys() and all(original[k][0] == current[k][0] and original[k][2] == current[k][2] for k in original), 'root inventory/types/modes')
         cmd(mksq, root, t / 'new.sq', '-nopad', '-noappend', '-root-owned', '-comp', 'xz', '-Xpreset', '9', '-Xe', '-Xlc', '0', '-Xlp', '2', '-Xpb', '2', '-b', '256k', '-p', '/dev d 755 0 0', '-p', '/dev/console c 600 0 0 5 1', '-no-xattrs', '-block-readers', '4', '-small-readers', '4')
         check((t / 'new.sq').stat().st_size <= 29204480, 'rootfs limit')
@@ -271,6 +292,8 @@ def main():
             meta['wave7_trial_lab_band_profile'] = band
         if kernel_trial:
             meta['wave7_trial_kernel'] = {key: profile_spec[key] for key in sorted(kernel_keys)}
+        if script_trial:
+            meta['wave7_trial_netifd_scripts'] = {name: pair[1] for name, pair in scripts.items()}
         (t / 'new-meta').write_text(json.dumps(meta))
         cmd(fwtool, '-I', t / 'new-meta', output)
         cmd(fwtool, '-i', t / 'check-meta', output)
@@ -291,6 +314,8 @@ def main():
             report['lab_band_profile'] = effective_band
         if kernel_trial:
             report.update({key: profile_spec[key] for key in sorted(kernel_keys)})
+        if script_trial:
+            report['netifd_script_sha256'] = meta['wave7_trial_netifd_scripts']
         a.out.mkdir(mode=0o700)
         shutil.move(output, a.out / profile_spec['filename'])
         (a.out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')

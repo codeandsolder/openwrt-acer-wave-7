@@ -1,0 +1,17 @@
+{
+  "parent_sha": "065d0837d9b4341321ce8c7d4ade91f3046960efc9c1fb5b522263b176117cde",
+  "parent_rev": "r0+39019-64979a11c2-ap-dhcp-guard8",
+  "parent_builder": "64979a11c2c0976dc61bbb7b5c85157daecb7606",
+  "fit_sha": "59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e",
+  "kernel": "6.18.64",
+  "modules": {},
+  "patch_commit": "6eeaa0755f02c0b7a89a3cf83fa4fb4819fee54a",
+  "patch_key": "trial_netifd_steering_commit",
+  "filename": "wave7-lab-6g160-netifd-steering-sysupgrade.bin",
+  "netifd_scripts": {
+    "usr/libexec/network/packet-steering.uc": [
+      "543e97d8c6f43fcab3e5d75eb182455db063f462b286b8604acbcaa9b2840b5c",
+      "5a07330c2dd23ef4ba92e9c4cff9edb069c33eb4c5019e675f9d9f7a8ccc0e6b"
+    ]
+  }
+}
