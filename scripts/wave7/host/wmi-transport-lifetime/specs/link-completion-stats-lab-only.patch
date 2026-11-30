@@ -1,0 +1,89 @@
+Subject: wifi: ath12k: batch link TX completion statistics
+
+Lab-only contrast. Keep retirement order and count each live link once
+per bounded batch under the existing RCU lifetime. Preserve locked
+debugfs snapshots and all enqueue accounting.
+
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+@@ -1367,7 +1367,8 @@
+ 
+ static bool ath12k_wifi7_tx_retire(struct ath12k_pdev_dp *dp_pdev,
+ 				   struct ath12k_tx_desc_params *params,
+-				   int ring, bool ok, bool *batch_ok)
++				   int ring, bool ok, bool *batch_ok,
++				   struct ath12k_link_vif **completed_link)
+ {
+ 	struct ath12k_dp *dp = dp_pdev->dp;
+ 	struct sk_buff *skb = params->skb;
+@@ -1391,11 +1392,7 @@
+ 
+ 	ahvif = ath12k_vif_to_ahvif(vif);
+ 	arvif = rcu_dereference(ahvif->link[skb_cb->link_id]);
+-	if (arvif) {
+-		spin_lock_bh(&arvif->link_stats_lock);
+-		arvif->link_stats.tx_completed++;
+-		spin_unlock_bh(&arvif->link_stats_lock);
+-	}
++	*completed_link = arvif;
+ done:
+ 	if (tso)
+ 		return ath12k_dp_tx_tso_retire(dp, skb, params->ext, ok, batch_ok);
+@@ -1405,6 +1402,7 @@
+ 
+ struct ath12k_wifi7_tx_completion {
+ 	struct ath12k_pdev_dp *dp_pdev;
++	struct ath12k_link_vif *completed_link;
+ 	struct ath12k_tx_desc_params params;
+ 	struct hal_tx_status ts;
+ 	u8 release_status;
+@@ -1472,7 +1470,39 @@
+ 		ath12k_wifi7_dp_tx_count_attempts(dp->tx_attempt_stats, ts);
+ 	record->return_status = ath12k_wifi7_tx_retire(dp_pdev, params,
+ 						       tx_ring->tcl_data_ring_id,
+-						       ok, &record->batch_ok);
++						       ok, &record->batch_ok,
++						       &record->completed_link);
++}
++
++/*
++ * The retirement loop holds RCU throughout this bounded batch. Link
++ * statistics do not control packet admission or ownership. Coalesce each
++ * distinct live link, including interleaved links, before reporting status.
++ */
++static void
++ath12k_wifi7_tx_complete_link_stats(struct ath12k_wifi7_tx_completion *records,
++				    unsigned int n)
++{
++	unsigned int i, j;
++
++	for (i = 0; i < n; i++) {
++		struct ath12k_link_vif *arvif = records[i].completed_link;
++		unsigned int completed = 1;
++
++		if (!arvif)
++			continue;
++
++		for (j = i + 1; j < n; j++) {
++			if (records[j].completed_link == arvif) {
++				completed++;
++				records[j].completed_link = NULL;
++			}
++		}
++
++		spin_lock_bh(&arvif->link_stats_lock);
++		arvif->link_stats.tx_completed += completed;
++		spin_unlock_bh(&arvif->link_stats_lock);
++	}
+ }
+ 
+ static void
+@@ -1552,6 +1582,7 @@
+ 			cb->aql_owner = NULL;
+ 		}
+ 
++		ath12k_wifi7_tx_complete_link_stats(records, n);
+ 		if (nr_charges)
+ 			ieee80211_tx_aql_complete_batch(charges, nr_charges, true);
+ 
