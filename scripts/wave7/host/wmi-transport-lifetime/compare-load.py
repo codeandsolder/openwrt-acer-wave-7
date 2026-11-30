@@ -135,6 +135,60 @@ def directional_balance(phases):
                 if any(fractions.values()) else None)
 
 
+def reo_seed_witness(before, after, boot):
+    """Check the WMI submission witness, not assumed firmware acceptance."""
+    expected = {"c000000.wifi", "soc@0:wifi"}
+    observations = []
+    for capture in (before, after):
+        require(capture.splitlines()[0] == boot, 'REO seed capture boot mismatch')
+        values = {}
+        for line in capture.splitlines():
+            if 'lab REO seed ' not in line:
+                continue
+            match = re.fullmatch(
+                r'\[\s*[\d.]+\] ath12k_wifi7_ahb (\S+): lab REO seed '
+                r'([0-9a-f]{64}) pdev (\d+) submitted', line)
+            require(match is not None, 'malformed lab REO seed witness')
+            radio, seed, pdev = match.groups()
+            require(radio in expected, 'unknown REO seed radio')
+            value = dict(seed=seed, pdev=int(pdev))
+            require(radio not in values or values[radio] == value,
+                    'REO seed changed during boot')
+            values[radio] = value
+        require(not values or values.keys() == expected, 'incomplete REO seed witness')
+        require(not values or len({v['seed'] for v in values.values()}) == 1,
+                'different lab seeds on the two radios')
+        observations.append(values)
+    require(observations[0] == observations[1], 'REO seed witness changed during run')
+    return observations[0] or None
+
+
+def reo_distribution(counts):
+    """Packet shares, effective utilized ring count and dominant share."""
+    total = sum(counts.values())
+    require(all(v >= 0 for v in counts.values()), 'negative REO delta')
+    if not total:
+        return None
+    shares = {str(k): v / total for k, v in counts.items()}
+    return dict(packets=total, ring_shares=shares,
+                effective_rings=1 / sum(v*v for v in shares.values()),
+                dominant_share=max(shares.values()))
+
+
+def reo_placement_change(before, after):
+    """Total variation is descriptive: shares can change with goodput."""
+    result = {}
+    for radio in sorted(before.keys() & after.keys()):
+        a, b = [reo_distribution(r[radio].get('ring_packets', {})) for r in (before, after)]
+        if a is None or b is None:
+            continue
+        x, y = a['ring_shares'], b['ring_shares']
+        result[radio] = dict(before=a, after=b,
+                             total_variation=0.5*sum(abs(x.get(k, 0)-y.get(k, 0))
+                                                     for k in x.keys() | y.keys()))
+    return result
+
+
 def read_run(path, band):
     names = seal(path)
     prefix = path / f'band-{band}'
@@ -154,6 +208,7 @@ def read_run(path, band):
     require(len(kernel) == 1 and len(firmware) == 1, 'ambiguous client firmware')
     before = (path / 'ap-before.txt').read_text()
     boot = before.splitlines()[0]
+    seed = reo_seed_witness(before, Path(f'{prefix}.ap-after.txt').read_text(), boot)
     ap_geometry = geometry(before)
     state = dict(line.split('=', 1) for line in (path.parent / 'last-state.txt').read_text().splitlines())
     manifest = json.loads((path.parents[2] / 'native-manifest.json').read_text())
@@ -184,6 +239,8 @@ def read_run(path, band):
                                             if d in ('uplink', 'downlink')}
                                       for mode, traffic in result['cases'].items()},
                     active_link_mask=result['active_link_mask'], kernel_ap=state['kernel'], radio_ap=state['radio'])
+    if seed is not None:
+        identity['reo_seed_witness'] = seed
     if profile is not None:
         identity['band_profile'] = profile
     if 'kernel_notes_sha256' in manifest:
@@ -359,7 +416,16 @@ def retirement_summary(tx_delta):
                            rings={r: summary((r,)) for r in sorted(rings)})
     return result
 
-def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=False):
+def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=False, require_reo_seed=None):
+    seeds = [r['identity'].get('reo_seed_witness') for r in (a, b)]
+    same_boot = bool(a.get('boot')) and a.get('boot') == b.get('boot')
+    if require_reo_seed is not None:
+        require(re.fullmatch(r'[0-9a-f]{64}', require_reo_seed) and all(
+            seed and len(seed) == 2 and all(v['seed'] == require_reo_seed for v in seed.values())
+            for seed in seeds), 'required lab REO seed not attested')
+    seed_status = ('same_boot' if same_boot else
+                   'same_submitted_lab_seed' if seeds[0] and seeds[0] == seeds[1] else
+                   'uncontrolled_across_boots')
     mismatches = sorted(k for k in a['identity'].keys() | b['identity'].keys()
                         if a['identity'].get(k) != b['identity'].get(k))
     if compare_pm:
@@ -399,8 +465,9 @@ def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=Fal
         changes[mode] = dict(goodput_pct={k: 100 * (q['directions'][k]['mbps'] / v['mbps'] - 1)
             for k, v in p['directions'].items()}, rtt_ms={family: {
                 'before': p['latency'][family]['rtt_ms'], 'after': q['latency'][family]['rtt_ms']}
-                for family in ('v4', 'v6')})
-    return dict(matched=not mismatches, matched_except_pm=compare_pm, matched_except_irq=compare_irq, mismatches=mismatches,
+                for family in ('v4', 'v6')},
+            reo_placement=reo_placement_change(p.get('reo', {}), q.get('reo', {})))
+    return dict(reo_seed_status=seed_status, matched=not mismatches, matched_except_pm=compare_pm, matched_except_irq=compare_irq, mismatches=mismatches,
                 baseline=a, candidate=b, changes=changes)
 
 
@@ -418,19 +485,25 @@ def main():
                         help='compare explicit requested PM policies on the same AP boot')
     parser.add_argument('--compare-irq', action='store_true',
                         help='compare an attested reversible IRQ profile on the same AP boot')
+    parser.add_argument('--require-reo-seed', help='require identical boot-log witness of submitted lab seed')
     args = parser.parse_args()
     require(sum((args.compare_pm, args.compare_irq, args.describe_unmatched)) <= 1, 'choose one comparison mode')
     require(args.candidate_band is None or (args.describe_unmatched and not args.describe_run),
             'cross-band contrast must be explicitly unmatched')
     if args.describe_run:
         require(args.candidate is None and not args.describe_unmatched and not args.compare_pm and not args.compare_irq, 'baseline mode takes one run')
-        print(json.dumps(read_run(args.baseline.resolve(), args.band), indent=2))
+        result = read_run(args.baseline.resolve(), args.band)
+        if args.require_reo_seed:
+            seed = result['identity'].get('reo_seed_witness')
+            require(seed and all(v['seed'] == args.require_reo_seed for v in seed.values()),
+                    'required lab REO seed not attested')
+        print(json.dumps(result, indent=2))
         return
     require(args.candidate is not None, 'comparison requires two runs')
     print(json.dumps(compare(read_run(args.baseline.resolve(), args.band),
                              read_run(args.candidate.resolve(), args.candidate_band or args.band),
                              describe_unmatched=args.describe_unmatched, compare_pm=args.compare_pm,
-                             compare_irq=args.compare_irq), indent=2))
+                             compare_irq=args.compare_irq, require_reo_seed=args.require_reo_seed), indent=2))
 
 
 if __name__ == '__main__':

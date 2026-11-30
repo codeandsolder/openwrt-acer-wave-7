@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "PROFILED_MODULE_AB_FAIL $*" >&2; exit 1; }
-[[ $# -ge 4 ]] || fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT [--tso] [--irq-plan=spread|reo-all|reo2|tx0] [--flow-plan=a|b] [--resume-restore PRIOR_OUTPUT]'
+[[ $# -ge 4 ]] || fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT [--tso] [--irq-plan=spread|reo-all|reo2|tx0] [--flow-plan=a|b] [--require-reo-seed=SHA256] [--resume-restore PRIOR_OUTPUT]'
 candidate=$(realpath -e "$1")
 parent=$(realpath -e "$2")
 prev=$(realpath -e "$3")
@@ -14,12 +14,14 @@ a_mode=--single-link
 b_mode=--single-link
 irq_plan=spread
 flow_plan=a
+reo_seed=''
 resume=''
 while (( $# )); do
     case "$1" in
         --tso) a_mode=--tso-payload=off; b_mode=--tso-payload=on ;;
         --irq-plan=spread|--irq-plan=reo-all|--irq-plan=reo2|--irq-plan=tx0) irq_plan=${1#*=} ;;
         --flow-plan=a|--flow-plan=b) flow_plan=${1#*=} ;;
+        --require-reo-seed=*) reo_seed=${1#*=}; [[ $reo_seed =~ ^[0-9a-f]{64}$ ]] || fail 'REO seed pin' ;;
         --resume-restore) (( $# >= 2 )) || fail 'missing resume output'; resume=$(realpath -e "$2"); shift ;;
         *) fail "unknown option $1" ;;
     esac
@@ -27,7 +29,9 @@ while (( $# )); do
 done
 irq_mode=--irq-diagnostic
 [[ $irq_plan == spread ]] || irq_mode="--irq-diagnostic=$irq_plan"
-plan=$(jq -cn --arg a "$a_mode" --arg b "$b_mode" --arg irq "$irq_plan" --arg flow "$flow_plan" '{a_mode:$a,b_mode:$b,irq_plan:$irq,flow_plan:$flow}')
+seed_args=()
+[[ -z $reo_seed ]] || seed_args=(--require-reo-seed "$reo_seed")
+plan=$(jq -cn --arg seed "$reo_seed" --arg a "$a_mode" --arg b "$b_mode" --arg irq "$irq_plan" --arg flow "$flow_plan" '{a_mode:$a,b_mode:$b,irq_plan:$irq,flow_plan:$flow,reo_seed:$seed}')
 lab=/home/jan/firmware/wave7/trials
 [[ "$candidate" == "$lab"/* && "$parent" == "$lab"/* && "$candidate" != "$parent" &&
    "$prev" == "$parent"/runs/native-* && "$out" == "$candidate"/harness-verification/* ]] || fail 'trial directory'
@@ -71,11 +75,14 @@ run_load(){
     rg -q '^BAND_LOAD_COMPLETE ' "$directory/wrapper.log" || return 1
     case_path=$(realpath -e "$(cat "$directory/single-$band-dir.txt")") || return 1
     [[ "$case_path" == "$run"/client-ab-* && $(cat "$case_path/status") == exit=0 ]] || return 1
+    if [[ -n $reo_seed ]]; then
+        jq -e --arg seed "$reo_seed" '.identity.reo_seed_witness | type == "object" and length == 2 and all(.[]; .seed == $seed)' "$directory/single-$band-qualified.json" >/dev/null || return 1
+    fi
     printf '%s\n' "$case_path" > "$out/$tag-dir.txt"
 }
 contrast(){
     local a=$1 b=$2 mode=$3
-    uv run --offline --no-project python -B "$h/compare-load.py" --band "$band" "$(cat "$out/$a-dir.txt")" "$(cat "$out/$b-dir.txt")" > "$out/$mode.json" || return 1
+    uv run --offline --no-project python -B "$h/compare-load.py" --band "$band" "${seed_args[@]}" "$(cat "$out/$a-dir.txt")" "$(cat "$out/$b-dir.txt")" > "$out/$mode.json" || return 1
     jq -e '.matched == true' "$out/$mode.json" >/dev/null
 }
 if [[ -n "$resume" ]]; then
