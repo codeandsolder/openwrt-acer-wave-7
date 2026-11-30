@@ -17,6 +17,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--coalesced-wake', action='store_true', help='require one wake request per charged hardware run')
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     root = args.source
@@ -29,6 +30,8 @@ def main():
         'ieee80211_aql_update_pending_airtime', 'ieee80211_sta_update_pending_airtime',
         'ieee80211_tx_aql_get', 'ieee80211_tx_aql_put_many', 'ieee80211_tx_aql_put', 'ieee80211_tx_aql_clone',
         'ieee80211_tx_aql_complete_batch', 'ieee80211_tx_aql_complete'))
+    if args.coalesced_wake:
+        helpers = one(sta, r'^static void ieee80211_aql_wake_local\(.*?^\}') + '\n' + helpers
     core = (driver / 'core.h').read_text()
     retire = one(core, r'^static inline void ath12k_tx_aql_complete\(.*?^\}')
     free = one(core, r'^static inline void ath12k_free_txskb\(.*?^\}')
@@ -42,8 +45,12 @@ def main():
     assert op.index('ieee80211_tx_aql_clone(') < op.index('ath12k_wifi7_dp_tx(tmp_dp_pdev')
     assert op.index('ath12k_wifi7_dp_tx(tmp_dp_pdev') < op.index('ath12k_tx_aql_complete(hw, msdu_copied')
     assert 'ath12k_wifi7_tx_retire(' in prepare
-    assert complete.index('guard(rcu)();') < complete.index('ath12k_dp_tx_take_completed_batch(')
-    assert complete.index('ath12k_dp_tx_take_completed_batch(') < complete.index('ath12k_wifi7_dp_tx_prepare_record(')
+    assert complete.index('guard(rcu)();') < complete.index('ath12k_wifi7_dp_tx_prepare_record(')
+    if 'ath12k_dp_tx_take_completed_batch(' in complete:
+        assert complete.index('guard(rcu)();') < complete.index('ath12k_dp_tx_take_completed_batch(')
+        assert complete.index('ath12k_dp_tx_take_completed_batch(') < complete.index('ath12k_wifi7_dp_tx_prepare_record(')
+    else:
+        assert prepare.index('ath12k_dp_tx_take_completed(') < prepare.index('ath12k_wifi7_tx_retire(')
     assert complete.index('ath12k_wifi7_dp_tx_prepare_record(') < complete.index('ieee80211_tx_aql_complete_batch(')
     assert complete.index('ieee80211_tx_aql_complete_batch(') < complete.index('ath12k_wifi7_dp_tx_finish_record(')
     assert complete.index('ath12k_wifi7_dp_tx_finish_record(') < complete.index('ath12k_wifi7_dp_tx_finish_pending(')
@@ -55,7 +62,7 @@ def main():
     util = (mac / 'util.c').read_text()
     assert 'for (ac = 0; ac < IEEE80211_NUM_ACS; ac++)\n\t\tieee80211_handle_wake_tx_queue_ac(local, ac, true);' in util
     assert 'tasklet_kill(&local->aql_txq_tasklet);' in (mac / 'main.c').read_text()
-    code = r'''
+    code = f'#define COALESCED_WAKE {int(args.coalesced_wake)}\n' + r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -80,7 +87,7 @@ static void atomic_sub(int n,atomic_t *v){++atomic_updates;v->value-=n;}
 static int atomic_cmpxchg(atomic_t *v,int old,int new){int prior=v->value;if(prior==old)v->value=new;return prior;}
 static void refcount_inc(refcount_t *r){assert(r->value);++r->value;}
 static bool refcount_sub_and_test(unsigned n,refcount_t *r){assert(n && r->value>=n);++ref_updates;return !(r->value-=n);}
-static unsigned freed, warns, schedules, statuses;
+static unsigned freed, warns, schedules, statuses, wake_requests;
 static void kfree(void *p){++freed;free(p);}
 #define WARN_ONCE(x,...) ((x)?(++warns,true):false)
 struct ieee80211_hw { struct ieee80211_local *local; bool wiphy; bool deferred; };
@@ -102,7 +109,7 @@ struct ieee80211_local {
     struct tasklet_struct aql_txq_tasklet;
     atomic_t aql_bc_pending_airtime,aql_total_pending_airtime,aql_ac_pending_airtime[4];
 };
-static void tasklet_schedule(struct tasklet_struct *t){if(!t->scheduled){t->scheduled=true;++schedules;}}
+static void tasklet_schedule(struct tasklet_struct *t){++wake_requests;if(!t->scheduled){t->scheduled=true;++schedules;}}
 static struct ieee80211_local *hw_to_local(struct ieee80211_hw *h){return h->local;}
 static bool wiphy_ext_feature_isset(bool w,int f){assert(f==1);return w;}
 #define ieee80211_hw_check(h,f) ((h)->deferred)
@@ -132,6 +139,8 @@ static void mixed(unsigned seq,unsigned count,bool deferred,bool wake,
     unsigned expected[2][2][4]={0};
     unsigned frees=freed, before=schedules;
     bool scheduled[2]={0};
+    unsigned charged=0, runs=0, old_wakes=wake_requests;
+    int last_hw=-1;
     for(unsigned h=0;h<2;++h){
         l[h].hw=(struct ieee80211_hw){.local=&l[h],.wiphy=true,.deferred=deferred};
         for(unsigned o=0;o<2;++o)a[h][o].aql=new_owner();
@@ -149,6 +158,10 @@ static void mixed(unsigned seq,unsigned count,bool deferred,bool wake,
             .owner=ieee80211_tx_aql_get(sta?&sta->sta:NULL,&frames[i]),.skb=&frames[i]};
         if(sta)expected[h][o][ac]+=estimate;
         scheduled[h]|=estimate&&wake;
+        if(estimate&&wake){
+            ++charged;
+            if((int)h!=last_hw){++runs;last_hw=(int)h;}
+        }
     }
     if(remove)
         for(unsigned h=0;h<2;++h)for(unsigned o=0;o<2;++o)
@@ -160,6 +173,8 @@ static void mixed(unsigned seq,unsigned count,bool deferred,bool wake,
     *atomics=atomic_updates-olda; *refs=ref_updates-oldr;
     for(unsigned i=0;i<count;++i)assert(!frames[i].info.estimate);
     assert(schedules-before==(unsigned)scheduled[0]+scheduled[1]);
+    if(COALESCED_WAKE&&batch)assert(wake_requests-old_wakes==runs);
+    else if(!batch||deferred)assert(wake_requests-old_wakes==charged);
     for(unsigned h=0;h<2;++h){
         assert(!l[h].aql_total_pending_airtime.value&&!l[h].aql_bc_pending_airtime.value);
         for(unsigned ac=0;ac<4;++ac)assert(!l[h].aql_ac_pending_airtime[ac].value);
@@ -256,6 +271,15 @@ int main(void)
     mixed(0,32,false,true,true,true,&ba,&br);
     assert(sa==96&&sr==32&&ba==6&&br==2);
     printf("AQL_BATCH_PASS mixed=%u max_airtime_atomic_updates=%u->%u ref_updates=%u->%u\n",batched,sa,ba,sr,br);
+    unsigned old_wakes=wake_requests;
+    mixed(0,8,true,true,false,false,&sa,&sr);
+    unsigned individual_wakes=wake_requests-old_wakes;
+    old_wakes=wake_requests;
+    mixed(0,8,true,true,false,true,&ba,&br);
+    unsigned batch_wakes=wake_requests-old_wakes;
+    assert(individual_wakes==8&&batch_wakes==(COALESCED_WAKE?1:8));
+    printf("AQL_WAKE_REQUESTS_PASS deferred_batch=%u->%u atomic_updates=%u->%u\n",
+           individual_wakes,batch_wakes,sa,ba);
     mixed(0,0,false,false,false,true,&ba,&br);
     assert(!ba&&!br);
     printf("AQL_OWNER_PASS cases=%u status_returns=%u tasklet_wakes=%u\n",cases,statuses,schedules);

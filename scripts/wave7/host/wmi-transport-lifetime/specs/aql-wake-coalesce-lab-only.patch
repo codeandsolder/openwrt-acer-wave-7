@@ -1,0 +1,54 @@
+Subject: mac80211: coalesce AQL wake requests across retired charges
+
+Lab-only module contrast. Keep ordered, per-frame deferred airtime accounting
+and owner reference retirement. Request a scheduler wake once per run of
+charged hardware, including mixed-hardware batches.
+
+--- a/net/mac80211/sta_info.c
++++ b/net/mac80211/sta_info.c
+@@ -2668,9 +2668,18 @@
+ }
+ EXPORT_SYMBOL(ieee80211_tx_aql_clone);
+ 
++static void ieee80211_aql_wake_local(struct ieee80211_local *local)
++{
++	if (local->ops->wake_tx_queue == ieee80211_handle_wake_tx_queue &&
++	    !READ_ONCE(local->aql_wake_disabled))
++		tasklet_schedule(&local->aql_txq_tasklet);
++}
++
+ void ieee80211_tx_aql_complete_batch(const struct ieee80211_aql_completion *entries,
+ 				     unsigned int count, bool wake)
+ {
++	struct ieee80211_local *wake_local = NULL;
++
+ 	while (count) {
+ 		const struct ieee80211_aql_completion *entry = entries;
+ 		struct ieee80211_aql_owner *owner = entry->owner;
+@@ -2709,14 +2718,23 @@
+ 
+ 		ieee80211_aql_update_pending_airtime(local, owner, ac,
+ 						     airtime, true, mcast);
+-		if (wake && local->ops->wake_tx_queue == ieee80211_handle_wake_tx_queue &&
+-		    !READ_ONCE(local->aql_wake_disabled))
+-			tasklet_schedule(&local->aql_txq_tasklet);
++		/* Every charge is retired in its original order, but one
++		 * wake is sufficient after a run of charges for the same hw.
++		 * The batch contract keeps all hardware alive until return.
++		 */
++		if (wake && wake_local != local) {
++			if (wake_local)
++				ieee80211_aql_wake_local(wake_local);
++			wake_local = local;
++		}
+ put:
+ 		ieee80211_tx_aql_put_many(owner, n);
+ 		entries += n;
+ 		count -= n;
+ 	}
++
++	if (wake_local)
++		ieee80211_aql_wake_local(wake_local);
+ }
+ EXPORT_SYMBOL(ieee80211_tx_aql_complete_batch);
+ 
