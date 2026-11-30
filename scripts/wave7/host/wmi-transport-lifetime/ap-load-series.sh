@@ -14,8 +14,17 @@ healthy() {
 }
 # read_debugfs is prepended by the host; retain the actual read window.
 
+aql_policy(){
+    printf 'AQL_POLICY_BEGIN\n'
+    cat /sys/kernel/debug/ieee80211/phy0/aql_enable
+    cat /sys/kernel/debug/ieee80211/phy0/aql_threshold
+    cat /sys/kernel/debug/ieee80211/phy0/aql_txq_limit
+    printf 'AQL_POLICY_END\n'
+}
+
 healthy
-printf 'LOAD_SERIES_BEGIN boot=%s samples=120\n' "$boot"
+printf 'LOAD_SERIES_BEGIN boot=%s samples=120 schema=2\n' "$boot"
+aql_policy
 i=0
 while [ "$i" -lt 120 ]; do
     healthy
@@ -27,6 +36,8 @@ while [ "$i" -lt 120 ]; do
         printf '==== %s\n' "$f"
         read_debugfs "$f"
     done
+    printf '==== AQL\n'
+    read_debugfs /sys/kernel/debug/ieee80211/phy0/aql_pending
     printf '==== SRNG\n'
     read_debugfs /sys/kernel/debug/ath12k/ahb-c000000.wifi/srng_state
     healthy
@@ -36,4 +47,7 @@ while [ "$i" -lt 120 ]; do
     i=$((i + 1))
     if [ "$i" -lt 120 ]; then sleep 1; fi
 done
+healthy
+aql_policy
+healthy
 printf 'LOAD_SERIES_END boot=%s samples=%s\n' "$boot" "$i"

@@ -296,6 +296,20 @@ def read_run(path, band):
     group_irqs = None
     edma_irqs = None
     ppe_witnesses = []
+    series_path = Path(f'{prefix}.ap-load-series.txt')
+    series_module = None
+    prepared_series = None
+    if series_path.exists():
+        series_text = series_path.read_text()
+        # Old sealed observations predate AQL sampling. Requalify all new
+        # observations from the raw series, not the derived JSON alone.
+        if series_text.splitlines()[0].endswith(' schema=2'):
+            series_module = module('load-series')
+            prepared_series = series_module.prepare(series_text)
+            require(prepared_series[0] == boot and prepared_series[2] is not None,
+                    'AQL series identity')
+            identity['load_series_schema'] = 2
+            identity['aql_policy'] = prepared_series[2]
     for mode in load.MODES:
         pre = Path(f'{prefix}.load-{mode}-ap-before.txt').read_text()
         post = Path(f'{prefix}.load-{mode}-ap-after.txt').read_text()
@@ -358,6 +372,12 @@ def read_run(path, band):
                             tx_failed_per_1000=1000 * station['tx failed'] / station['tx packets'] if station['tx packets'] else None,
                             tx_airtime_us=station['tx duration'], cpu=d['cpu'], cpu_cost=d['cpu_cost'],
                             rates=d['station_rates'], irq_activity=activity)
+        if prepared_series is not None:
+            series_report = series_module.summarize_prepared(prepared_series, d)
+            saved = json.loads(Path(f'{prefix}.load-{mode}-series.json').read_text())
+            require(json.loads(json.dumps(series_report)) == saved,
+                    'derived load series differs from raw evidence')
+            phases[mode]['aql'] = series_report['aql']
         if 'rps' in extra:
             identity[f'rps_{mode}'] = extra['rps']['identity']
             phases[mode]['softnet'] = extra['rps']['cpus']
