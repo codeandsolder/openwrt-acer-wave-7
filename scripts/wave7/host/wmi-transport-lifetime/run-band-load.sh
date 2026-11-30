@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "BAND_LOAD_FAIL $*" >&2; exit 1; }
-[[ $# -ge 2 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic[=reo2|tx0|reo-all|reo-tx] | --edma-tx-diagnostic | --completion-affinity-both] [--flow-plan=a|b] [--require-ppe-seed=HEX32] [--require-reo-seed=SHA256] [--profile=perf|pmu] [--aql-be-high=MICROSECONDS]'
+[[ $# -ge 2 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic[=reo2|tx0|reo-all|reo-tx] | --edma-tx-diagnostic | --completion-affinity-both] [--flow-plan=NAME] [--require-ppe-seed=HEX32] [--require-reo-seed=SHA256] [--profile=perf|pmu] [--aql-be-high=MICROSECONDS]'
 run=$(realpath -e "$1")
 base=$(dirname "$(dirname "$run")")
 out=$(realpath -m "$2")

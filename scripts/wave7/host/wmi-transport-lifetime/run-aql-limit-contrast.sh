@@ -3,13 +3,15 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "AQL_LIMIT_CONTRAST_FAIL $*" >&2; exit 1; }
-[[ $# == 4 ]] || fail 'usage: RUN OUTPUT HIGH_US FLOW(a|b)'
+[[ $# == 4 ]] || fail 'usage: RUN OUTPUT HIGH_US FLOW'
 run=$(realpath -e "$1")
 base=$(dirname "$(dirname "$run")")
 out=$(realpath -m "$2")
 high=$3
 flow=$4
-[[ $high =~ ^[1-9][0-9]{0,8}$ && $flow =~ ^[ab]$ ]] || fail 'AQL limit or flow plan'
+[[ $high =~ ^[1-9][0-9]{0,8}$ ]] || fail 'AQL limit'
+source "$(dirname "$(realpath "$0")")/flow-plan-options.sh"
+resolve_flow_plan "$flow" >/dev/null || fail 'flow plan'
 lab=/home/jan/firmware/wave7/trials
 [[ "$run" == "$lab"/*/runs/native-* && "$out" == "$base"/harness-verification/* ]] || fail 'trial directory'
 [[ $(cat "$run/status") == SOAK_PASS && $(jq -er .band_profile "$base/native-manifest.json") == 6g160 ]] || fail 'AP soak/profile'

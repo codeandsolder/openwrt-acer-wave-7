@@ -125,20 +125,39 @@ def check_link(text, expected_active):
             "requested active link state lost")
 
 
-def flow_plans():
-    plans = json.loads(Path(__file__).with_name("flow-plans.json").read_text())
-    require(plans and all(set(p) == set(MODES) for p in plans.values()),
-            "invalid flow plan modes")
+def validate_flow_plans(plans):
+    require(type(plans) is dict and plans, "invalid flow plan registry")
     seen = set()
-    for plan in plans.values():
-        for mode, port in plan.items():
-            n = 8 if mode == "bidirectional" else 4
+    for name, plan in plans.items():
+        require(re.fullmatch(r"[a-z][a-z0-9-]*", name) and
+                type(plan) is dict and set(plan) == {"streams", "ports"} and
+                type(plan["streams"]) is int and 1 <= plan["streams"] <= 32 and
+                type(plan["ports"]) is dict and set(plan["ports"]) == set(MODES),
+                "invalid flow plan schema")
+        for mode, port in plan["ports"].items():
+            n = plan["streams"] * (2 if mode == "bidirectional" else 1)
             require(type(port) is int and 1024 <= port <= 65536-n,
                     "invalid flow port")
             ports = set(range(port, port+n))
             require(not ports & seen, "overlapping flow plan ports")
             seen.update(ports)
     return plans
+
+
+def flow_plans():
+    return validate_flow_plans(json.loads(Path(__file__).with_name("flow-plans.json").read_text()))
+
+
+def flow_ports(plan):
+    n = plan["streams"]
+    ports = plan["ports"]
+    return {
+        "uplink": {"uplink": list(range(ports["uplink"], ports["uplink"]+n))},
+        "downlink": {"downlink": list(range(ports["downlink"], ports["downlink"]+n))},
+        "bidirectional": {
+            "downlink": list(range(ports["bidirectional"], ports["bidirectional"]+n)),
+            "uplink": list(range(ports["bidirectional"]+n, ports["bidirectional"]+2*n))},
+    }
 
 
 def iperf(text, server_text, mode, target, *, source="192.168.76.2", port=52231,
@@ -273,7 +292,8 @@ def summarize(path, tag, prefix, *, describe_unqualified=False):
                 "Asus iperf process failed")
         result[mode] = iperf(Path(f"{prefix}.load-{mode}.json").read_text(),
                              f[f"load-{mode}.server.json.txt"], mode, source,
-                             flow_base=plans[plan][mode] if plan is not None else None)
+                             flow_base=plans[plan]["ports"][mode] if plan is not None else None,
+                             streams=plans[plan]["streams"] if plan is not None else 4)
         result[mode]["latency"] = {
             family: ping(f[f"load-{mode}-latency-{family}.txt"], 100)
             for family in ("v4", "v6")}

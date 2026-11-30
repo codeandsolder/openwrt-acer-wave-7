@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "PROFILED_MODULE_AB_FAIL $*" >&2; exit 1; }
-[[ $# -ge 4 ]] || fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT [--tso] [--loads=default|irq|both] [--irq-plan=spread|reo-all|reo2|tx0|reo-tx] [--flow-plan=a|b] [--require-reo-seed=SHA256] [--require-ppe-seed=HEX32] [--resume-restore PRIOR_OUTPUT | --reuse-control PRIOR_OUTPUT]'
+[[ $# -ge 4 ]] || fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT [--tso] [--loads=default|irq|both] [--irq-plan=spread|reo-all|reo2|tx0|reo-tx] [--flow-plan=NAME] [--require-reo-seed=SHA256] [--require-ppe-seed=HEX32] [--resume-restore PRIOR_OUTPUT | --reuse-control PRIOR_OUTPUT]'
 candidate=$(realpath -e "$1")
 parent=$(realpath -e "$2")
 prev=$(realpath -e "$3")
@@ -24,7 +24,7 @@ while (( $# )); do
         --loads=default|--loads=irq|--loads=both) loads=${1#*=} ;;
         --tso) a_mode=--tso-payload=off; b_mode=--tso-payload=on ;;
         --irq-plan=spread|--irq-plan=reo-all|--irq-plan=reo2|--irq-plan=tx0|--irq-plan=reo-tx) irq_plan=${1#*=} ;;
-        --flow-plan=a|--flow-plan=b) flow_plan=${1#*=} ;;
+        --flow-plan=*) flow_plan=${1#*=} ;;
         --require-reo-seed=*) reo_seed=${1#*=}; [[ $reo_seed =~ ^[0-9a-f]{64}$ ]] || fail 'REO seed pin' ;;
         --require-ppe-seed=*) ppe_seed=${1#*=}; [[ $ppe_seed =~ ^[0-9a-f]{8}$ ]] || fail 'PPE seed pin' ;;
         --resume-restore) (( $# >= 2 )) || fail 'missing resume output'; resume=$(realpath -e "$2"); shift ;;
@@ -33,6 +33,8 @@ while (( $# )); do
     esac
     shift
 done
+source "$(dirname "$(realpath "$0")")/flow-plan-options.sh"
+resolve_flow_plan "$flow_plan" >/dev/null || fail "invalid flow plan"
 [[ -z $resume || -z $reuse ]] || fail 'restore resume and control reuse are exclusive'
 [[ -z $reuse || ( -n $reo_seed && -n $ppe_seed && $a_mode == --single-link ) ]] ||
     fail 'control reuse requires both seed pins and non-TSO loads'

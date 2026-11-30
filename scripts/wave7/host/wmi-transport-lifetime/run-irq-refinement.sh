@@ -3,9 +3,10 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "IRQ_REFINEMENT_FAIL $*" >&2; exit 1; }
-[[ $# -ge 2 && $# -le 4 ]] || fail 'usage: RUN OUTPUT [a|b] [reo-all|tx0|both]'
+[[ $# -ge 2 && $# -le 4 ]] || fail 'usage: RUN OUTPUT [FLOW] [reo-all|tx0|both]'
 flow_plan=${3:-a}
-[[ $flow_plan == a || $flow_plan == b ]] || fail 'flow plan'
+source "$(dirname "$(realpath "$0")")/flow-plan-options.sh"
+resolve_flow_plan "$flow_plan" >/dev/null || fail 'flow plan'
 refinement=${4:-both}
 case "$refinement" in reo-all|tx0|both) ;; *) fail 'IRQ contrast';; esac
 lab=/home/jan/firmware/wave7/trials

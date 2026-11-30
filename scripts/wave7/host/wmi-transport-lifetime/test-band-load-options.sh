@@ -37,3 +37,7 @@ reject --aql-be-high=18000 --profile=perf
 reject --aql-be-high=18000 --tso-payload=on
 reject --aql-be-high=18000 --rate-diagnostic
 echo AQL_LIMIT_OPTIONS_PASS
+parse_band_load_options --irq-diagnostic=reo-all --flow-plan=c
+[[ $flow_plan == c && $(resolve_flow_plan c | jq -er .streams) == 8 ]]
+reject --flow-plan=nonexistent
+echo FLOW_PLAN_OPTIONS_PASS

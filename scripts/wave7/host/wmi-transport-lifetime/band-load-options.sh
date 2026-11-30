@@ -1,3 +1,4 @@
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/flow-plan-options.sh"
 # Parse independent measurement and observer controls; caller provides fail().
 parse_band_load_options(){
     resume=''
@@ -15,7 +16,7 @@ parse_band_load_options(){
     local mode='' observer='' flow_set=0 arg
     for arg in "$@"; do
         case "$arg" in
-            --flow-plan=a|--flow-plan=b)
+            --flow-plan=*)
                 (( ! flow_set )) || fail 'duplicate flow plan'
                 flow_plan=${arg#*=}; flow_set=1 ;;
             --require-ppe-seed=*)
@@ -40,6 +41,7 @@ parse_band_load_options(){
                 [[ "$resume" == "$base"/harness-verification/* && "$resume" != "$out" ]] || fail 'resume matrix' ;;
         esac
     done
+    resolve_flow_plan "$flow_plan" >/dev/null || fail "invalid flow plan"
     case "$mode" in
         '') ;;
         --single-link) single_link=1 ;;

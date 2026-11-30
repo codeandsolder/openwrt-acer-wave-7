@@ -82,7 +82,7 @@ for arg in "$@"; do
         --client-reconnect) dual_hold=1; dual_reconnect=1 ;;
         --client-reconnect-twice) dual_hold=1; dual_reconnect=1; reconnect_count=2 ;;
         --reconnect-datapath) reconnect_datapath=1 ;;
-        --flow-plan=a|--flow-plan=b)
+        --flow-plan=*)
             (( !flow_plan_selected )) || fail 'one TCP flow plan'
             flow_plan=${arg#--flow-plan=}
             flow_plan_selected=1 ;;
@@ -201,6 +201,11 @@ boundary_profiles=()
 if (( dhcp_boundaries )); then boundary_profiles+=(dhcp4); fi
 if (( icmp_boundaries )); then boundary_profiles+=(echo4); fi
 if (( flow_plan_selected && !dual_load )); then fail 'flow plan requires TCP load'; fi
+if (( dual_load )); then
+    source "$(dirname "$(realpath "$0")")/flow-plan-options.sh"
+    flow_spec=$(resolve_flow_plan "$flow_plan") || fail 'invalid TCP flow plan'
+    streams=$(jq -er .streams <<< "$flow_spec")
+fi
 if [[ $ap_irq_plan != none ]] && (( !dual_load )); then fail "IRQ profile requires isolated TCP load trial"; fi
 if (( ap_edma_tx && (!dual_load || ${#bands[@]} != 1) )); then fail "EDMA TX profile requires single-band load"; fi
 if [[ $ap_rps_mask != none ]] && (( !dual_load || ${#bands[@]} != 1 )); then fail "RPS profile requires single-band load"; fi
@@ -1170,10 +1175,10 @@ for band in "${bands[@]}"; do
                 uplink) args=(-R) ;;
                 bidirectional) args=(--bidir) ;;
             esac
-            port=$(jq -er --arg p "$flow_plan" --arg m "$direction" '.[$p][$m] | select(type == "number" and . == floor and . >= 1024 and . <= 65528)' "$(dirname "$helper")/flow-plans.json")
+            port=$(jq -er --arg m "$direction" '.ports[$m]' <<< "$flow_spec")
             load_rc=0
             timeout --signal=TERM --kill-after=2s 30s iperf3 -4 -c "$target" \
-                -B 192.168.76.2 --bind-dev enp4s0f4u2u4 -p 52231 --cport "$port" -P 4 -t 15 -O 2 \
+                -B 192.168.76.2 --bind-dev enp4s0f4u2u4 -p 52231 --cport "$port" -P "$streams" -t 15 -O 2 \
                 --connect-timeout 4000 -J "${args[@]}" > "$prefix.load-$direction.json" \
                 2>"$prefix.load-$direction-errors.txt" || load_rc=$?
             printf '%s\n' "$load_rc" > "$prefix.load-$direction-exit.txt"

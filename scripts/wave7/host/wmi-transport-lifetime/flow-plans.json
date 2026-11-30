@@ -1,4 +1,26 @@
 {
-  "a": {"uplink": 22000, "downlink": 22016, "bidirectional": 22032},
-  "b": {"uplink": 23000, "downlink": 23016, "bidirectional": 23032}
+  "a": {
+    "streams": 4,
+    "ports": {
+      "uplink": 22000,
+      "downlink": 22016,
+      "bidirectional": 22032
+    }
+  },
+  "b": {
+    "streams": 4,
+    "ports": {
+      "uplink": 23000,
+      "downlink": 23016,
+      "bidirectional": 23032
+    }
+  },
+  "c": {
+    "streams": 8,
+    "ports": {
+      "uplink": 24000,
+      "downlink": 24032,
+      "bidirectional": 24064
+    }
+  }
 }

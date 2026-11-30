@@ -555,7 +555,7 @@ def check_ppe_seed(run, seed):
             'required PPE RSS register seed not attested')
 
 
-def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=False, compare_rps=False, compare_edma_tx=False, compare_aql_limit=False, require_reo_seed=None, require_ppe_seed=None):
+def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=False, compare_rps=False, compare_edma_tx=False, compare_aql_limit=False, compare_flow=False, require_reo_seed=None, require_ppe_seed=None):
     seeds = [r['identity'].get('reo_seed_witness') for r in (a, b)]
     same_boot = bool(a.get('boot')) and a.get('boot') == b.get('boot')
     if require_reo_seed is not None:
@@ -582,6 +582,17 @@ def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=Fal
         require(mismatches == ['pm', 'pm_control_profile'] and all(
             x['identity'].get('pm_control_profile') in iperf.PM_POLICIES for x in (a,b)),
                 f'PM contrast has uncontrolled differences: {mismatches}')
+    elif compare_flow:
+        require(same_boot and a.get('image_sha256') == b.get('image_sha256'),
+                'flow contrast requires same image and boot')
+        require(mismatches == ['flow_plan','tcp_source_ports'],
+                f'flow contrast uncontrolled differences: {mismatches}')
+        plans = iperf.flow_plans()
+        for r in (a,b):
+            ident = r['identity']
+            name = ident['flow_plan']
+            require(name in plans and ident['tcp_source_ports'] == iperf.flow_ports(plans[name]),
+                    'flow contrast differs from registered tuples')
     elif compare_aql_limit:
         require(same_boot and a.get('image_sha256') == b.get('image_sha256'),
                 'AQL limit contrast requires same image and boot')
@@ -656,7 +667,7 @@ def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=Fal
                 'before': p['latency'][family]['rtt_ms'], 'after': q['latency'][family]['rtt_ms']}
                 for family in ('v4', 'v6')},
             reo_placement=reo_placement_change(p.get('reo', {}), q.get('reo', {})))
-    return dict(reo_seed_status=seed_status, ppe_rss_status=ppe_status, matched=not mismatches, matched_except_pm=compare_pm, matched_except_irq=compare_irq, matched_except_rps=compare_rps, matched_except_edma_tx=compare_edma_tx, matched_except_aql_limit=compare_aql_limit, mismatches=mismatches,
+    return dict(reo_seed_status=seed_status, ppe_rss_status=ppe_status, matched=not mismatches, matched_except_pm=compare_pm, matched_except_irq=compare_irq, matched_except_rps=compare_rps, matched_except_edma_tx=compare_edma_tx, matched_except_aql_limit=compare_aql_limit, matched_except_flow=compare_flow, mismatches=mismatches,
                 baseline=a, candidate=b, changes=changes)
 
 
@@ -677,14 +688,15 @@ def main():
     parser.add_argument('--compare-rps', action='store_true', help='compare an attested reversible Ethernet RPS profile on the same AP boot')
     parser.add_argument('--compare-edma-tx', action='store_true', help='compare an attested EDMA completion-only profile on the same AP boot')
     parser.add_argument('--compare-aql-limit', action='store_true', help='compare a reversible same-boot BE high limit')
+    parser.add_argument('--compare-flow', action='store_true', help='compare distinct registered TCP tuple/stream plans on the same boot')
     parser.add_argument('--require-reo-seed', help='require identical boot-log witness of submitted lab seed')
     parser.add_argument('--require-ppe-seed', help='require identical PPE RSS hardware seed')
     args = parser.parse_args()
-    require(sum((args.compare_pm, args.compare_irq, args.compare_rps, args.compare_edma_tx, args.compare_aql_limit, args.describe_unmatched)) <= 1, 'choose one comparison mode')
+    require(sum((args.compare_pm, args.compare_irq, args.compare_rps, args.compare_edma_tx, args.compare_aql_limit, args.compare_flow, args.describe_unmatched)) <= 1, 'choose one comparison mode')
     require(args.candidate_band is None or (args.describe_unmatched and not args.describe_run),
             'cross-band contrast must be explicitly unmatched')
     if args.describe_run:
-        require(args.candidate is None and not args.describe_unmatched and not args.compare_pm and not args.compare_irq and not args.compare_rps and not args.compare_edma_tx and not args.compare_aql_limit, 'baseline mode takes one run')
+        require(args.candidate is None and not args.describe_unmatched and not args.compare_pm and not args.compare_irq and not args.compare_rps and not args.compare_edma_tx and not args.compare_aql_limit and not args.compare_flow, 'baseline mode takes one run')
         result = read_run(args.baseline.resolve(), args.band)
         if args.require_reo_seed:
             seed = result['identity'].get('reo_seed_witness')
@@ -698,7 +710,7 @@ def main():
     print(json.dumps(compare(read_run(args.baseline.resolve(), args.band),
                              read_run(args.candidate.resolve(), args.candidate_band or args.band),
                              describe_unmatched=args.describe_unmatched, compare_pm=args.compare_pm,
-                             compare_irq=args.compare_irq, compare_rps=args.compare_rps, compare_edma_tx=args.compare_edma_tx, compare_aql_limit=args.compare_aql_limit, require_reo_seed=args.require_reo_seed, require_ppe_seed=args.require_ppe_seed), indent=2))
+                             compare_irq=args.compare_irq, compare_rps=args.compare_rps, compare_edma_tx=args.compare_edma_tx, compare_aql_limit=args.compare_aql_limit, compare_flow=args.compare_flow, require_reo_seed=args.require_reo_seed, require_ppe_seed=args.require_ppe_seed), indent=2))
 
 
 if __name__ == '__main__':

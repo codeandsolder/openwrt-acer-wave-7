@@ -8,6 +8,8 @@ import runpy
 
 base_metrics = runpy.run_path(str(Path(__file__).with_name('completion-factorial.py')))['metrics']
 MODES = ('uplink', 'downlink', 'bidirectional')
+flow = runpy.run_path(str(Path(__file__).with_name('load-result.py')))
+flow_plans = flow['flow_plans']
 EDGES = (('ab', 'a', 'b'), ('drift', 'a', 'a2'), ('a2b', 'a2', 'b'))
 
 
@@ -37,13 +39,13 @@ def collect_edges(directory, suffix, validate):
     return runs
 
 
-def qualified(edge, report, treatment=None):
+def qualified(edge, report, treatment=None, mismatches=None):
     excepts = {k for k,v in report.items() if k.startswith('matched_except_') and v}
     if treatment and edge != 'drift':
         require(report.get('matched') is False and excepts == {treatment} and
                 report.get(treatment) is True and
-                report.get('mismatches') == ['aql_limit_profile', 'aql_policy', 'diagnostic_profiles'],
-                f'unqualified AQL contrast {edge}')
+                report.get('mismatches') == mismatches,
+                f'unqualified treatment contrast {edge}')
     else:
         require(report.get('matched') is True and report.get('mismatches') == [] and
                 not excepts, f'unqualified contrast {edge}')
@@ -53,6 +55,8 @@ def collect(directory, profile):
     plan = json.loads((directory / 'contrast-plan.json').read_text())
     if profile == 'aql':
         return plan, collect_aql(directory, plan)
+    if profile == 'flow':
+        return plan, collect_flow(directory, plan)
     require(profile in ('default', 'spread') and
             plan.get('loads') in (('both', 'default') if profile == 'default' else ('both', 'irq')),
             'profile not selected in contrast plan')
@@ -87,10 +91,11 @@ def collect(directory, profile):
 def collect_aql(directory, plan):
     require(set(plan) == {'high_us','flow_plan','irq_plan'} and
             type(plan['high_us']) is int and plan['high_us'] > 0 and
-            plan['flow_plan'] in ('a','b') and plan['irq_plan'] == 'reo-all',
+            plan['flow_plan'] in flow_plans() and plan['irq_plan'] == 'reo-all',
             'invalid AQL contrast plan')
     def validate(edge, report):
-        qualified(edge, report, 'matched_except_aql_limit')
+        qualified(edge, report, 'matched_except_aql_limit',
+                  ['aql_limit_profile', 'aql_policy', 'diagnostic_profiles'])
         require(report['reo_seed_status'] == report['ppe_rss_status'] == 'same_boot',
                 'AQL contrast must be same boot')
     runs = collect_edges(directory, '', validate)
@@ -112,6 +117,29 @@ def collect_aql(directory, plan):
                                  aql_limit_profile=treatment,
                                  diagnostic_profiles=sorted(before['diagnostic_profiles']+['aql-limit-profile.txt'])),
             'AQL treatment changes unrelated identity')
+    return runs
+
+
+def collect_flow(directory, plan):
+    plans = flow_plans()
+    require(set(plan) == {'control','treatment','irq_plan'} and
+            plan['control'] != plan['treatment'] and
+            all(plan[k] in plans for k in ('control','treatment')) and
+            plan['irq_plan'] == 'reo-all', 'invalid flow contrast plan')
+    def validate(edge, report):
+        qualified(edge, report, 'matched_except_flow', ['flow_plan','tcp_source_ports'])
+        require(report['reo_seed_status'] == report['ppe_rss_status'] == 'same_boot',
+                'flow contrast must be same boot')
+    runs = collect_edges(directory, '', validate)
+    require(len({r['boot'] for r in runs.values()}) == 1 and
+            len({r['image_sha256'] for r in runs.values()}) == 1,
+            'flow contrast must be same image and boot')
+    a, b = runs['a']['identity'], runs['b']['identity']
+    require(a == runs['a2']['identity'] and a['flow_plan'] == plan['control'] and
+            a['tcp_source_ports'] == flow['flow_ports'](plans[plan['control']]) and
+            b == a | dict(flow_plan=plan['treatment'],
+                          tcp_source_ports=flow['flow_ports'](plans[plan['treatment']])),
+            'flow contrast identity or planned tuples changed')
     return runs
 
 
@@ -175,6 +203,6 @@ def summarize(plan, runs):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
-    parser.add_argument('profile', choices=('default', 'spread', 'aql'))
+    parser.add_argument('profile', choices=('default', 'spread', 'aql', 'flow'))
     args = parser.parse_args()
     print(json.dumps(summarize(*collect(args.directory, args.profile)), indent=2, allow_nan=False))

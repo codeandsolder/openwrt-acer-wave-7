@@ -3,12 +3,13 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "COMPLETION_AFFINITY_FAIL $*" >&2; exit 1; }
-[[ $# == 3 || $# == 4 ]] || fail 'usage: RUN OUTPUT wifi|edma|factorial [a|b]'
+[[ $# == 3 || $# == 4 ]] || fail 'usage: RUN OUTPUT wifi|edma|factorial [FLOW]'
 run=$(realpath -e "$1")
 base=$(dirname "$(dirname "$run")")
 out=$(realpath -m "$2")
 flow=${4:-a}
-[[ $flow == a || $flow == b ]] || fail 'flow plan'
+source "$(dirname "$(realpath "$0")")/flow-plan-options.sh"
+resolve_flow_plan "$flow" >/dev/null || fail 'flow plan'
 case "$3" in
     wifi) candidate=--irq-diagnostic=reo-tx; contrast=--compare-irq; flag=matched_except_irq ;;
     edma) candidate=--edma-tx-diagnostic; contrast=--compare-edma-tx; flag=matched_except_edma_tx ;;
