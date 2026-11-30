@@ -1,0 +1,69 @@
+Subject: wifi: ath12k: copy WBM completion batches in contiguous spans
+
+Retain the coherent ring lock and DMA ordering. Copy only entries below
+the cached producer pointer, at most two spans across the ring boundary.
+Keep status callbacks outside the ring lock.
+
+---
+
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+@@ -1582,20 +1582,48 @@
+ 			      unsigned int limit)
+ {
+ 	struct ath12k_base *ab = dp->ab;
++	const u32 words = sizeof(*batch) / sizeof(u32);
++	u32 hp, tp, end, first, second = 0;
+ 	unsigned int count = 0;
+-	void *desc;
++
++	BUILD_BUG_ON(sizeof(*batch) != sizeof(struct hal_wbm_release_ring));
++	BUILD_BUG_ON(sizeof(*batch) % sizeof(u32));
+ 
+ 	spin_lock_bh(&status_ring->lock);
+ 	ath12k_hal_srng_access_begin(ab, status_ring);
+ 
+-	while (count < limit) {
+-		desc = ath12k_hal_srng_dst_get_next_entry(ab, status_ring);
+-		if (!desc)
+-			break;
+-
+-		memcpy(&batch[count++], desc, sizeof(*batch));
+-	}
+-
++	/* Both pointers are in 32-bit words. The cached producer pointer
++	 * bounds the DMA-visible entries; the ring tail is published only
++	 * after copying all of them, including the wrapped span.
++	 */
++	hp = status_ring->u.dst_ring.cached_hp;
++	tp = status_ring->u.dst_ring.tp;
++	if (WARN_ON_ONCE(status_ring->entry_size != words ||
++			 status_ring->ring_size % words ||
++			 hp >= status_ring->ring_size ||
++			 tp >= status_ring->ring_size ||
++			 hp % words || tp % words))
++		goto out;
++
++	end = hp >= tp ? hp : status_ring->ring_size;
++	first = min_t(u32, limit, (end - tp) / words);
++	if (first)
++		memcpy(batch, status_ring->ring_base_vaddr + tp,
++		       first * sizeof(*batch));
++	tp += first * words;
++
++	if (tp == status_ring->ring_size) {
++		tp = 0;
++		second = min_t(u32, limit - first, hp / words);
++		if (second)
++			memcpy(batch + first, status_ring->ring_base_vaddr,
++			       second * sizeof(*batch));
++		tp = second * words;
++	}
++
++	count = first + second;
++	status_ring->u.dst_ring.tp = tp;
++out:
+ 	ath12k_hal_srng_access_end(ab, status_ring);
+ 	spin_unlock_bh(&status_ring->lock);
+ 
