@@ -25,6 +25,8 @@ case "$original" in 0|1) ;; *) exit 2 ;; esac
 # AQL pending is an independently sampled set of atomic counters. Do
 # not demand their sum match mid-flight: the snapshot isn't atomic.
 sample(){
+    local snapshot
+    snapshot=$(read_debugfs_once "$phy/aql_pending") || return 1
     vo='' vi='' be='' bk='' bc='' total=''
     while read -r ac value unit rest; do
         [ "$ac" != AC ] || continue
@@ -40,7 +42,9 @@ sample(){
             total) [ -z "$total" ] || return 1; total=$value ;;
             *) return 1 ;;
         esac
-    done < "$phy/aql_pending"
+    done <<EOF
+$snapshot
+EOF
     [ -n "$vo" ] && [ -n "$vi" ] && [ -n "$be" ] && [ -n "$bk" ] &&
         [ -n "$bc" ] && [ -n "$total" ] || return 1
 }

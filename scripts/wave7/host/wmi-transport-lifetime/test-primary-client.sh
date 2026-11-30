@@ -582,7 +582,7 @@ snapshot_load(){
             cat \"\$f\"
         done
         echo ==== AQL
-        cat /sys/kernel/debug/ieee80211/phy0/aql_pending
+        read_debugfs_once /sys/kernel/debug/ieee80211/phy0/aql_pending
         if [ -e /sys/kernel/debug/ieee80211/phy0/txq_arrival ]; then
             echo ==== TXQ_ARRIVAL
             cat /sys/kernel/debug/ieee80211/phy0/txq_arrival
@@ -931,7 +931,8 @@ for band in "${bands[@]}"; do
         done
     fi
     if [[ $ap_aql != none ]]; then
-        remote_stream "sh -s -- $boot 335 $ap_aql" < "$(dirname "$helper")/ap-aql-profile.sh" \
+        { printf '%s\n' "$debugfs_reader"; cat "$(dirname "$helper")/ap-aql-profile.sh"; } |
+            remote_stream "sh -s -- $boot 335 $ap_aql" \
             > "$prefix.ap-aql-profile.txt" 2>&1 &
         ap_aql_pid=$!
         deadline=$((SECONDS + 15))
@@ -942,7 +943,8 @@ for band in "${bands[@]}"; do
         done
     fi
     if [[ -n $ap_aql_high ]]; then
-        remote_stream "sh -s -- $boot 335 $ap_aql_high" < "$(dirname "$helper")/ap-aql-limit-profile.sh" \
+        { printf '%s\n' "$debugfs_reader"; cat "$(dirname "$helper")/ap-aql-limit-profile.sh"; } |
+            remote_stream "sh -s -- $boot 335 $ap_aql_high" \
             > "$prefix.ap-aql-limit-profile.txt" 2>&1 &
         ap_aql_pid=$!
         deadline=$((SECONDS + 15))

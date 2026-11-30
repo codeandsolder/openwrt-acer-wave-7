@@ -2,6 +2,7 @@
 # Execute the actual AP policy transaction against a mock debugfs writer.
 set -Eeuo pipefail
 cd "$(dirname "$(realpath "$0")")"
+source ap-debugfs-reader.sh
 script=$PWD/ap-aql-limit-profile.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

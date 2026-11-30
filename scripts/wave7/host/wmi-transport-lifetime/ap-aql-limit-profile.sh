@@ -25,10 +25,12 @@ policy(){
     printf 'AQL_POLICY_END\n'
 }
 drained(){
-    awk 'BEGIN {split("VO VI BE BK BC/MC total", names, " ")}
+    local snapshot
+    snapshot=$(read_debugfs_once "$phy/aql_pending") || return 1
+    printf '%s\n' "$snapshot" | awk 'BEGIN {split("VO VI BE BK BC/MC total", names, " ")}
          NR==1 {if ($1!="AC" || $2!="AQL" || $3!="pending" || NF!=3) exit 1;next}
          NF!=3 || $1!=names[NR-1] || $2!="0" || $3!="us" {exit 1}
-         END {if (NR!=7) exit 1}' "$phy/aql_pending"
+         END {if (NR!=7) exit 1}'
 }
 wait_drain(){
     for _ in 1 2 3 4 5 6 7 8 9 10; do

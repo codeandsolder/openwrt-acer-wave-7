@@ -56,3 +56,29 @@ cat: read error: Resource busy' ;;
     fi
 done
 printf 'AP_DEBUGFS_RETRY_PASS\n'
+# A one-shot reader must never invoke cat or retry after a successful short
+# read. Mock dd so the second read would return a regenerated tail.
+dd(){
+    [ "$*" = 'if=/fixture/counter bs=4096 count=1' ] || return 99
+    read -r n < "$tmp/reads"
+    printf '%s\n' "$((n + 1))" > "$tmp/reads"
+    case "$bounded" in
+        clean) [ "$n" = 0 ] || return 99
+            printf '%s\n' 'AC AQL pending' 'BE 60 us' ;;
+        empty) ;;
+        long) awk 'BEGIN{for(i=0;i<4096;i++)printf "x"}' ;;
+        failed) printf 'partial'; return 1 ;;
+    esac
+}
+for bounded in clean empty long failed; do
+    printf '0\n' > "$tmp/reads"
+    rc=0
+    read_debugfs_once /fixture/counter > "$tmp/result" 2> "$tmp/error" || rc=$?
+    [ "$(command cat "$tmp/reads")" = 1 ]
+    if [ "$bounded" = clean ]; then
+        [ "$rc" = 0 ] && [ "$(command cat "$tmp/result")" = "$(printf '%s\n' 'AC AQL pending' 'BE 60 us')" ]
+    else
+        [ "$rc" = 1 ] && [ ! -s "$tmp/result" ] && [ -s "$tmp/error" ]
+    fi
+done
+printf 'AP_DEBUGFS_BOUNDED_READ_PASS\n'

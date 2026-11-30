@@ -37,7 +37,7 @@ while [ "$i" -lt 120 ]; do
         read_debugfs "$f"
     done
     printf '==== AQL\n'
-    read_debugfs /sys/kernel/debug/ieee80211/phy0/aql_pending
+    read_debugfs_once /sys/kernel/debug/ieee80211/phy0/aql_pending
     printf '==== SRNG\n'
     read_debugfs /sys/kernel/debug/ath12k/ahb-c000000.wifi/srng_state
     healthy

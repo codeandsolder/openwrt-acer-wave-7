@@ -21,3 +21,19 @@ read_debugfs(){
         return 1
     done
 }
+
+# simple_read_from_buffer() files may regenerate their payload for every
+# read, including the EOF read. Use one read for short, bounded snapshots.
+# Do not use for seq_file or payloads that can exceed this bound.
+read_debugfs_once(){
+    local f="$1" data
+    if ! data=$(dd if="$f" bs=4096 count=1 2>/dev/null); then
+        printf 'debugfs %s: bounded read failed\n' "$f" >&2
+        return 1
+    fi
+    if [ -z "$data" ] || [ "${#data}" -ge 4095 ]; then
+        printf 'debugfs %s: empty or oversized bounded read\n' "$f" >&2
+        return 1
+    fi
+    printf '%s\n' "$data"
+}

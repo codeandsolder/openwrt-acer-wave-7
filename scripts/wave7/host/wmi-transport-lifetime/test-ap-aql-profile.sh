@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 cd "$(dirname "$0")"
+source ap-debugfs-reader.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 phy=$tmp
