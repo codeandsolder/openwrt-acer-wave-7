@@ -28,6 +28,7 @@ reconnect_count=1
 reconnect_datapath=0
 ap_irq_plan=none
 ap_rps_mask=none
+ap_edma_tx=0
 flow_plan=a
 flow_plan_selected=0
 ap_aql=none
@@ -84,12 +85,13 @@ for arg in "$@"; do
             (( !flow_plan_selected )) || fail 'one TCP flow plan'
             flow_plan=${arg#--flow-plan=}
             flow_plan_selected=1 ;;
-        --ap-irq-plan=spread|--ap-irq-plan=reo2|--ap-irq-plan=tx0|--ap-irq-plan=reo-all)
+        --ap-irq-plan=spread|--ap-irq-plan=reo2|--ap-irq-plan=tx0|--ap-irq-plan=reo-all|--ap-irq-plan=reo-tx)
             [[ $ap_irq_plan == none ]] || fail 'one IRQ plan'
             ap_irq_plan=${arg#--ap-irq-plan=} ;;
         --ap-ethernet-rps=0|--ap-ethernet-rps=f)
             [[ $ap_rps_mask == none ]] || fail 'one Ethernet RPS profile'
             ap_rps_mask=${arg#--ap-ethernet-rps=} ;;
+        --ap-edma-tx-spread) ap_edma_tx=1 ;;
         --ap-pmu) ap_pmu=1 ;;
         --ap-perf) ap_perf=1 ;;
         --ap-load-series) ap_load_series=1 ;;
@@ -196,6 +198,7 @@ if (( dhcp_boundaries )); then boundary_profiles+=(dhcp4); fi
 if (( icmp_boundaries )); then boundary_profiles+=(echo4); fi
 if (( flow_plan_selected && !dual_load )); then fail 'flow plan requires TCP load'; fi
 if [[ $ap_irq_plan != none ]] && (( !dual_load )); then fail "IRQ profile requires isolated TCP load trial"; fi
+if (( ap_edma_tx && (!dual_load || ${#bands[@]} != 1) )); then fail "EDMA TX profile requires single-band load"; fi
 if [[ $ap_rps_mask != none ]] && (( !dual_load || ${#bands[@]} != 1 )); then fail "RPS profile requires single-band load"; fi
 if (( (ap_pmu || ap_perf) && !dual_load )); then fail "PMU profile requires isolated TCP load trial"; fi
 if (( ap_pmu && ap_perf )); then fail "PMU counters and sampling require separate trials"; fi
@@ -702,6 +705,7 @@ boundary_errors=()
 load_client_pid=''
 ap_irq_pid=''
 ap_rps_pid=''
+ap_edma_tx_pid=''
 ap_aql_pid=''
 ap_pmu_pid=''
 ap_series_pid=''
@@ -763,6 +767,7 @@ cleanup(){
     for pid in "${boundary_pids[@]}"; do wait "$pid" || :; done
     if [[ -n $ap_irq_pid ]]; then wait "$ap_irq_pid" || rc=1; fi
     if [[ -n $ap_rps_pid ]]; then wait "$ap_rps_pid" || rc=1; fi
+    if [[ -n $ap_edma_tx_pid ]]; then wait "$ap_edma_tx_pid" || rc=1; fi
     if [[ -n $ap_aql_pid ]]; then wait "$ap_aql_pid" || rc=1; fi
     if [[ -n $ap_pmu_pid ]]; then wait "$ap_pmu_pid" || rc=1; fi
     if [[ -n $ap_series_pid ]]; then wait "$ap_series_pid" || rc=1; fi
@@ -873,6 +878,17 @@ for band in "${bands[@]}"; do
         until [[ -s $prefix.ap-rps-profile.txt ]] && rg -q '^RPS_PROFILE_READY ' "$prefix.ap-rps-profile.txt"; do
             kill -0 "$ap_rps_pid" 2>/dev/null || fail 'RPS profile failed'
             (( SECONDS < deadline )) || fail 'RPS profile readiness timeout'
+            sleep .25
+        done
+    fi
+    if (( ap_edma_tx )); then
+        remote_stream "sh -s -- $boot 335" < "$(dirname "$helper")/ap-edma-tx-profile.sh" \
+            > "$prefix.ap-edma-tx-profile.txt" 2>&1 &
+        ap_edma_tx_pid=$!
+        deadline=$((SECONDS + 15))
+        until [[ -s $prefix.ap-edma-tx-profile.txt ]] && rg -q '^EDMA_TX_READY ' "$prefix.ap-edma-tx-profile.txt"; do
+            kill -0 "$ap_edma_tx_pid" 2>/dev/null || fail 'EDMA TX profile failed'
+            (( SECONDS < deadline )) || fail 'EDMA TX profile readiness timeout'
             sleep .25
         done
     fi
@@ -1239,6 +1255,11 @@ for band in "${bands[@]}"; do
         wait "$ap_rps_pid" || cases_failed=1
         ap_rps_pid=''
         rg -qx 'RPS_PROFILE_END rc=0' "$prefix.ap-rps-profile.txt" || cases_failed=1
+    fi
+    if (( ap_edma_tx )); then
+        wait "$ap_edma_tx_pid" || cases_failed=1
+        ap_edma_tx_pid=''
+        rg -qx 'EDMA_TX_END rc=0' "$prefix.ap-edma-tx-profile.txt" || cases_failed=1
     fi
     if [[ $ap_irq_plan != none ]]; then
         wait "$ap_irq_pid" || cases_failed=1

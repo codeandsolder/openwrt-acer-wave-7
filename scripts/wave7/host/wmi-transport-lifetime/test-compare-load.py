@@ -116,6 +116,7 @@ plans = m.irq_plans()
 assert plans['reo2'] == plans['spread'] | {6:'1'}
 assert plans['tx0'] == plans['spread'] | {0:'1'}
 assert plans['reo-all'] == plans['spread'] | {6:'1', 7:'1'}
+assert plans['reo-tx'] == plans['reo-all'] | {1:'1',2:'2',11:'3'}
 
 def witness(name):
     plan = plans[name]
@@ -153,17 +154,17 @@ for name in plans:
         else: raise AssertionError('damaged profile accepted')
 
 spread = described('spread')
-for name in ('reo2','tx0','reo-all'):
+for name in ('reo2','tx0','reo-all','reo-tx'):
     candidate = described(name)
     assert m.compare(spread,candidate,compare_irq=True)['matched_except_irq']
     assert m.compare(candidate,spread,compare_irq=True)['matched_except_irq']
     assert m.compare(a,candidate,compare_irq=True)['matched_except_irq']
     for mode in m.load.MODES:
         bad = copy.deepcopy(candidate)
-        bad['identity'][f'affinity_{mode}'][89]='3'
+        bad['identity'][f'affinity_{mode}'][88]='3'
         try: m.compare(spread,bad,compare_irq=True)
         except ValueError: pass
-        else: raise AssertionError('unattested fourth group accepted')
+        else: raise AssertionError('unattested extra group accepted')
     bad = copy.deepcopy(candidate)
     bad['boot'] = 'another boot'
     try: m.compare(spread,bad,compare_irq=True)

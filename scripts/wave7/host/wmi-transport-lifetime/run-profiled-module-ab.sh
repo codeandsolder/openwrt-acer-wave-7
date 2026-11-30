@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "PROFILED_MODULE_AB_FAIL $*" >&2; exit 1; }
-[[ $# -ge 4 ]] || fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT [--tso] [--irq-plan=spread|reo-all|reo2|tx0] [--flow-plan=a|b] [--require-reo-seed=SHA256] [--resume-restore PRIOR_OUTPUT]'
+[[ $# -ge 4 ]] || fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT [--tso] [--irq-plan=spread|reo-all|reo2|tx0|reo-tx] [--flow-plan=a|b] [--require-reo-seed=SHA256] [--resume-restore PRIOR_OUTPUT]'
 candidate=$(realpath -e "$1")
 parent=$(realpath -e "$2")
 prev=$(realpath -e "$3")
@@ -19,7 +19,7 @@ resume=''
 while (( $# )); do
     case "$1" in
         --tso) a_mode=--tso-payload=off; b_mode=--tso-payload=on ;;
-        --irq-plan=spread|--irq-plan=reo-all|--irq-plan=reo2|--irq-plan=tx0) irq_plan=${1#*=} ;;
+        --irq-plan=spread|--irq-plan=reo-all|--irq-plan=reo2|--irq-plan=tx0|--irq-plan=reo-tx) irq_plan=${1#*=} ;;
         --flow-plan=a|--flow-plan=b) flow_plan=${1#*=} ;;
         --require-reo-seed=*) reo_seed=${1#*=}; [[ $reo_seed =~ ^[0-9a-f]{64}$ ]] || fail 'REO seed pin' ;;
         --resume-restore) (( $# >= 2 )) || fail 'missing resume output'; resume=$(realpath -e "$2"); shift ;;

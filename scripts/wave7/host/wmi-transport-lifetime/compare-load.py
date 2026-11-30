@@ -104,6 +104,51 @@ def irq_profile(text, boot, requested=None, group_irqs=None):
     return applied
 
 
+def edma_tx_profile(text, boot, irq_inventory):
+    """Prove exact completion affinity application and restoration."""
+    lines = text.splitlines()
+    require(len(lines) == 32, 'incomplete EDMA TX profile')
+    original = {}
+    changed = {}
+    for line in lines[:12]:
+        m = re.fullmatch(r'EDMA_TX_ORIGINAL ring=(\d+) irq=(\d+) configured=0-3 effective=0', line)
+        require(m, 'invalid original EDMA TX affinity')
+        ring, irq = map(int, m.groups())
+        require(4 <= ring < 16 and ring not in original and irq not in original.values()
+                and irq_inventory.get(f'txcmpl_{ring}') == irq, 'EDMA TX IRQ identity mismatch')
+        original[ring] = irq
+    expected = {ring: (ring-4)%4 for ring in original if (ring-4)%4}
+    for line in lines[12:21]:
+        m = re.fullmatch(r'EDMA_TX_APPLIED ring=(\d+) irq=(\d+) cpu=([1-3])', line)
+        require(m, 'invalid applied EDMA TX affinity')
+        ring, irq, cpu = map(int, m.groups())
+        require(ring in expected and ring not in changed and original[ring] == irq
+                and expected[ring] == cpu, 'unexpected EDMA TX mapping')
+        changed[ring] = cpu
+    require(changed == expected, 'incomplete EDMA TX application')
+    require(lines[21] == f'EDMA_TX_READY boot={boot} seconds=335', 'EDMA TX profile boot mismatch')
+    restored = set()
+    for line in lines[22:31]:
+        m = re.fullmatch(r'EDMA_TX_RESTORE ring=(\d+) irq=(\d+) configured=0-3 effective=0', line)
+        require(m, 'invalid restored EDMA TX affinity')
+        ring, irq = map(int, m.groups())
+        require(ring in expected and ring not in restored and original[ring] == irq,
+                'EDMA TX restoration identity mismatch')
+        restored.add(ring)
+    require(restored == expected.keys() and lines[-1] == 'EDMA_TX_END rc=0',
+            'EDMA TX restore not attested')
+    return {f'txcmpl_{ring}': cpu for ring,cpu in changed.items()}
+
+
+def edma_tx_expected(original, plan):
+    require(set(plan) == {f'txcmpl_{i}' for i in range(4,16) if i%4}
+            and all(plan[k] == int(k.split('_')[1])%4 for k in plan),
+            'invalid EDMA TX affinity plan')
+    require(all(original.get(f'txcmpl_{i}') == dict(configured=[0,1,2,3], effective=[0])
+                for i in range(4,16)), 'unexpected original EDMA TX state')
+    return original | {name: dict(configured=[cpu], effective=[cpu]) for name,cpu in plan.items()}
+
+
 def irq_activity(delta, affinity):
     """Report the actual IRQ distribution without equating IRQs to packets."""
     groups, edma = {}, {}
@@ -249,6 +294,7 @@ def read_run(path, band):
     phases = {}
     intervals = {}
     group_irqs = None
+    edma_irqs = None
     for mode in load.MODES:
         pre = Path(f'{prefix}.load-{mode}-ap-before.txt').read_text()
         post = Path(f'{prefix}.load-{mode}-ap-after.txt').read_text()
@@ -274,6 +320,9 @@ def read_run(path, band):
         current_irqs = {group: entry['irq'] for group, entry in activity['qcn6432'].items()}
         require(group_irqs is None or current_irqs == group_irqs, 'QCN6432 IRQ groups changed between phases')
         group_irqs = current_irqs
+        current_edma = {name: entry['irq'] for name,entry in activity['edma'].items()}
+        require(edma_irqs is None or edma_irqs == current_edma, 'EDMA IRQ inventory changed')
+        edma_irqs = current_edma
         identity[f'link_stats_{mode}'] = 'link_station' in extra
         identity[f'rx_error_stats_{mode}'] = 'rx_error_attribution' in extra
         identity[f'channel_survey_{mode}'] = 'channel_survey' in extra
@@ -367,6 +416,17 @@ def read_run(path, band):
             require(applied.keys() <= affinity.keys() and
                     affinity == (dict.fromkeys(affinity, '0') | applied),
                     'measured affinity does not match applied IRQ profile')
+    edma_trace = Path(f'{prefix}.ap-edma-tx-profile.txt')
+    edma_applied = None
+    if edma_trace.exists():
+        edma_applied = edma_tx_profile(edma_trace.read_text(), boot, edma_irqs)
+        for mode in load.MODES:
+            affinity = identity.get(f'edma_affinity_{mode}')
+            require(affinity is not None, 'missing measured EDMA affinity')
+            original = affinity | {name: dict(configured=[0,1,2,3], effective=[0])
+                                   for name in edma_applied}
+            require(edma_tx_expected(original, edma_applied) == affinity,
+                    'EDMA profile differs from measured affinity')
     rps_trace = Path(f'{prefix}.ap-rps-profile.txt')
     rps_plan = Path(f'{prefix}.rps-plan.txt')
     require(rps_trace.exists() == rps_plan.exists(), 'incomplete RPS profile evidence')
@@ -381,7 +441,7 @@ def read_run(path, band):
                     ('0','1','2','3'), {'mask':rps_mask,'flows':0}),
                     'RPS profile differs from measured steering')
     return dict(path=str(path), boot=boot, revision=state['rev'], image_sha256=manifest['image_sha256'],
-                identity=identity, phases=phases, irq_profile=applied, rps_profile=rps_mask)
+                identity=identity, phases=phases, irq_profile=applied, rps_profile=rps_mask, edma_tx_profile=edma_applied)
 
 
 def doorbell_summary(tx_delta):
@@ -445,7 +505,7 @@ def retirement_summary(tx_delta):
                            rings={r: summary((r,)) for r in sorted(rings)})
     return result
 
-def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=False, compare_rps=False, require_reo_seed=None):
+def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=False, compare_rps=False, compare_edma_tx=False, require_reo_seed=None):
     seeds = [r['identity'].get('reo_seed_witness') for r in (a, b)]
     same_boot = bool(a.get('boot')) and a.get('boot') == b.get('boot')
     if require_reo_seed is not None:
@@ -463,6 +523,20 @@ def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=Fal
         require(mismatches == ['pm', 'pm_control_profile'] and all(
             x['identity'].get('pm_control_profile') in iperf.PM_POLICIES for x in (a,b)),
                 f'PM contrast has uncontrolled differences: {mismatches}')
+    elif compare_edma_tx:
+        require(same_boot and a.get('image_sha256') == b.get('image_sha256'),
+                'EDMA TX contrast requires same image and boot')
+        plan = b.get('edma_tx_profile')
+        require(a.get('edma_tx_profile') is None and plan, 'missing EDMA TX profile')
+        expected = ['diagnostic_profiles', *(f'edma_affinity_{mode}' for mode in load.MODES)]
+        require(mismatches == sorted(expected), f'EDMA TX contrast uncontrolled differences: {mismatches}')
+        before, after = a['identity'], b['identity']
+        require('edma-tx-profile.txt' not in before['diagnostic_profiles'] and
+                sorted(before['diagnostic_profiles']+['edma-tx-profile.txt']) == after['diagnostic_profiles'],
+                'unexpected diagnostic profile changes')
+        for mode in load.MODES:
+            require(edma_tx_expected(before[f'edma_affinity_{mode}'], plan) ==
+                    after[f'edma_affinity_{mode}'], 'unexpected EDMA affinity change')
     elif compare_rps:
         require(same_boot and a.get('image_sha256') == b.get('image_sha256'),
                 'RPS contrast requires same image and boot')
@@ -510,7 +584,7 @@ def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=Fal
                 'before': p['latency'][family]['rtt_ms'], 'after': q['latency'][family]['rtt_ms']}
                 for family in ('v4', 'v6')},
             reo_placement=reo_placement_change(p.get('reo', {}), q.get('reo', {})))
-    return dict(reo_seed_status=seed_status, matched=not mismatches, matched_except_pm=compare_pm, matched_except_irq=compare_irq, matched_except_rps=compare_rps, mismatches=mismatches,
+    return dict(reo_seed_status=seed_status, matched=not mismatches, matched_except_pm=compare_pm, matched_except_irq=compare_irq, matched_except_rps=compare_rps, matched_except_edma_tx=compare_edma_tx, mismatches=mismatches,
                 baseline=a, candidate=b, changes=changes)
 
 
@@ -529,13 +603,14 @@ def main():
     parser.add_argument('--compare-irq', action='store_true',
                         help='compare an attested reversible IRQ profile on the same AP boot')
     parser.add_argument('--compare-rps', action='store_true', help='compare an attested reversible Ethernet RPS profile on the same AP boot')
+    parser.add_argument('--compare-edma-tx', action='store_true', help='compare an attested EDMA completion-only profile on the same AP boot')
     parser.add_argument('--require-reo-seed', help='require identical boot-log witness of submitted lab seed')
     args = parser.parse_args()
-    require(sum((args.compare_pm, args.compare_irq, args.compare_rps, args.describe_unmatched)) <= 1, 'choose one comparison mode')
+    require(sum((args.compare_pm, args.compare_irq, args.compare_rps, args.compare_edma_tx, args.describe_unmatched)) <= 1, 'choose one comparison mode')
     require(args.candidate_band is None or (args.describe_unmatched and not args.describe_run),
             'cross-band contrast must be explicitly unmatched')
     if args.describe_run:
-        require(args.candidate is None and not args.describe_unmatched and not args.compare_pm and not args.compare_irq and not args.compare_rps, 'baseline mode takes one run')
+        require(args.candidate is None and not args.describe_unmatched and not args.compare_pm and not args.compare_irq and not args.compare_rps and not args.compare_edma_tx, 'baseline mode takes one run')
         result = read_run(args.baseline.resolve(), args.band)
         if args.require_reo_seed:
             seed = result['identity'].get('reo_seed_witness')
@@ -547,7 +622,7 @@ def main():
     print(json.dumps(compare(read_run(args.baseline.resolve(), args.band),
                              read_run(args.candidate.resolve(), args.candidate_band or args.band),
                              describe_unmatched=args.describe_unmatched, compare_pm=args.compare_pm,
-                             compare_irq=args.compare_irq, compare_rps=args.compare_rps, require_reo_seed=args.require_reo_seed), indent=2))
+                             compare_irq=args.compare_irq, compare_rps=args.compare_rps, compare_edma_tx=args.compare_edma_tx, require_reo_seed=args.require_reo_seed), indent=2))
 
 
 if __name__ == '__main__':
