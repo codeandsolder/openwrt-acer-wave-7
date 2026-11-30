@@ -29,3 +29,11 @@ reject --require-ppe-seed=BAD
 reject --require-reo-seed=bad
 reject --unknown
 echo BAND_LOAD_OPTIONS_PASS
+parse_band_load_options --irq-diagnostic=reo-all --flow-plan=b --aql-be-high=18000
+[[ $single_link == 1 && $irq_plan == reo-all && $flow_plan == b && ${profile_args[0]} == --ap-aql-be-high=18000 ]]
+reject --aql-be-high=0
+reject --aql-be-high=18000 --aql-be-high=20000
+reject --aql-be-high=18000 --profile=perf
+reject --aql-be-high=18000 --tso-payload=on
+reject --aql-be-high=18000 --rate-diagnostic
+echo AQL_LIMIT_OPTIONS_PASS

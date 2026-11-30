@@ -11,6 +11,7 @@ parse_band_load_options(){
     flow_plan=a
     ppe_seed=''
     reo_seed=''
+    aql_be_high=''
     local mode='' observer='' flow_set=0 arg
     for arg in "$@"; do
         case "$arg" in
@@ -23,6 +24,9 @@ parse_band_load_options(){
             --require-reo-seed=*)
                 [[ -z $reo_seed && $arg =~ ^--require-reo-seed=([a-f0-9]{64})$ ]] || fail 'REO seed pin'
                 reo_seed=${BASH_REMATCH[1]} ;;
+            --aql-be-high=*)
+                [[ -z $aql_be_high && $arg =~ ^--aql-be-high=([1-9][0-9]{0,8})$ ]] || fail 'AQL high limit'
+                aql_be_high=${BASH_REMATCH[1]} ;;
             --profile=perf|--profile=pmu)
                 [[ -z $observer ]] || fail 'one profiler per load'
                 observer=${arg#*=} ;;
@@ -52,6 +56,12 @@ parse_band_load_options(){
             irq_diagnostic=1
             if [[ $mode == *=* ]]; then irq_plan=${mode#*=}; fi ;;
     esac
+    if [[ -n $aql_be_high ]]; then
+        [[ -z $resume && $rate_diagnostic == 0 && $tso_payload == none && -z $observer ]] ||
+            fail 'AQL limit requires an independent TCP load'
+        single_link=1
+        profile_args+=("--ap-aql-be-high=$aql_be_high")
+    fi
     if [[ -n $observer ]]; then
         [[ -z $resume && $rate_diagnostic == 0 && $tso_payload == none ]] ||
             fail 'profiler requires an independent TCP load'

@@ -433,6 +433,11 @@ def read_run(path, band):
         m = re.search(r'^AQL_PROFILE_READY .* enabled=([01]) ', aql.read_text(), re.M)
         require(m, 'missing AQL profile state')
         identity['aql_enabled'] = int(m[1])
+    aql_limit = Path(f'{prefix}.ap-aql-limit-profile.txt')
+    if aql_limit.exists():
+        require(not aql.exists() and 'aql_policy' in identity, 'AQL limit requires series and no enable toggle')
+        identity['aql_limit_profile'] = module('aql-limit-profile').parse(
+            aql_limit.read_text(), boot, intervals, identity['aql_policy'])
     irq = Path(f'{prefix}.ap-irq-profile.txt')
     plan = Path(f'{prefix}.irq-plan.txt')
     require(not plan.exists() or irq.exists(), 'requested IRQ plan without attestation')
@@ -550,7 +555,7 @@ def check_ppe_seed(run, seed):
             'required PPE RSS register seed not attested')
 
 
-def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=False, compare_rps=False, compare_edma_tx=False, require_reo_seed=None, require_ppe_seed=None):
+def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=False, compare_rps=False, compare_edma_tx=False, compare_aql_limit=False, require_reo_seed=None, require_ppe_seed=None):
     seeds = [r['identity'].get('reo_seed_witness') for r in (a, b)]
     same_boot = bool(a.get('boot')) and a.get('boot') == b.get('boot')
     if require_reo_seed is not None:
@@ -577,6 +582,19 @@ def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=Fal
         require(mismatches == ['pm', 'pm_control_profile'] and all(
             x['identity'].get('pm_control_profile') in iperf.PM_POLICIES for x in (a,b)),
                 f'PM contrast has uncontrolled differences: {mismatches}')
+    elif compare_aql_limit:
+        require(same_boot and a.get('image_sha256') == b.get('image_sha256'),
+                'AQL limit contrast requires same image and boot')
+        before, after = a['identity'], b['identity']
+        require(mismatches == ['aql_limit_profile', 'aql_policy', 'diagnostic_profiles'],
+                f'AQL limit contrast uncontrolled differences: {mismatches}')
+        treatment = after['aql_limit_profile']
+        require(treatment['original'] == before['aql_policy'] and
+                module('aql-limit-profile').expected_policy(before['aql_policy'], treatment['requested_high_us']) ==
+                after['aql_policy'], 'AQL limit treatment differs from control')
+        require('aql-limit-profile.txt' not in before['diagnostic_profiles'] and
+                sorted(before['diagnostic_profiles']+['aql-limit-profile.txt']) == after['diagnostic_profiles'],
+                'unexpected diagnostic profile changes')
     elif compare_edma_tx:
         require(same_boot and a.get('image_sha256') == b.get('image_sha256'),
                 'EDMA TX contrast requires same image and boot')
@@ -638,7 +656,7 @@ def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=Fal
                 'before': p['latency'][family]['rtt_ms'], 'after': q['latency'][family]['rtt_ms']}
                 for family in ('v4', 'v6')},
             reo_placement=reo_placement_change(p.get('reo', {}), q.get('reo', {})))
-    return dict(reo_seed_status=seed_status, ppe_rss_status=ppe_status, matched=not mismatches, matched_except_pm=compare_pm, matched_except_irq=compare_irq, matched_except_rps=compare_rps, matched_except_edma_tx=compare_edma_tx, mismatches=mismatches,
+    return dict(reo_seed_status=seed_status, ppe_rss_status=ppe_status, matched=not mismatches, matched_except_pm=compare_pm, matched_except_irq=compare_irq, matched_except_rps=compare_rps, matched_except_edma_tx=compare_edma_tx, matched_except_aql_limit=compare_aql_limit, mismatches=mismatches,
                 baseline=a, candidate=b, changes=changes)
 
 
@@ -658,14 +676,15 @@ def main():
                         help='compare an attested reversible IRQ profile on the same AP boot')
     parser.add_argument('--compare-rps', action='store_true', help='compare an attested reversible Ethernet RPS profile on the same AP boot')
     parser.add_argument('--compare-edma-tx', action='store_true', help='compare an attested EDMA completion-only profile on the same AP boot')
+    parser.add_argument('--compare-aql-limit', action='store_true', help='compare a reversible same-boot BE high limit')
     parser.add_argument('--require-reo-seed', help='require identical boot-log witness of submitted lab seed')
     parser.add_argument('--require-ppe-seed', help='require identical PPE RSS hardware seed')
     args = parser.parse_args()
-    require(sum((args.compare_pm, args.compare_irq, args.compare_rps, args.compare_edma_tx, args.describe_unmatched)) <= 1, 'choose one comparison mode')
+    require(sum((args.compare_pm, args.compare_irq, args.compare_rps, args.compare_edma_tx, args.compare_aql_limit, args.describe_unmatched)) <= 1, 'choose one comparison mode')
     require(args.candidate_band is None or (args.describe_unmatched and not args.describe_run),
             'cross-band contrast must be explicitly unmatched')
     if args.describe_run:
-        require(args.candidate is None and not args.describe_unmatched and not args.compare_pm and not args.compare_irq and not args.compare_rps and not args.compare_edma_tx, 'baseline mode takes one run')
+        require(args.candidate is None and not args.describe_unmatched and not args.compare_pm and not args.compare_irq and not args.compare_rps and not args.compare_edma_tx and not args.compare_aql_limit, 'baseline mode takes one run')
         result = read_run(args.baseline.resolve(), args.band)
         if args.require_reo_seed:
             seed = result['identity'].get('reo_seed_witness')
@@ -679,7 +698,7 @@ def main():
     print(json.dumps(compare(read_run(args.baseline.resolve(), args.band),
                              read_run(args.candidate.resolve(), args.candidate_band or args.band),
                              describe_unmatched=args.describe_unmatched, compare_pm=args.compare_pm,
-                             compare_irq=args.compare_irq, compare_rps=args.compare_rps, compare_edma_tx=args.compare_edma_tx, require_reo_seed=args.require_reo_seed, require_ppe_seed=args.require_ppe_seed), indent=2))
+                             compare_irq=args.compare_irq, compare_rps=args.compare_rps, compare_edma_tx=args.compare_edma_tx, compare_aql_limit=args.compare_aql_limit, require_reo_seed=args.require_reo_seed, require_ppe_seed=args.require_ppe_seed), indent=2))
 
 
 if __name__ == '__main__':

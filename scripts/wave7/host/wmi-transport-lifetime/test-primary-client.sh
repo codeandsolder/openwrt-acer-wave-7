@@ -32,6 +32,7 @@ ap_edma_tx=0
 flow_plan=a
 flow_plan_selected=0
 ap_aql=none
+ap_aql_high=''
 ap_pmu=0
 ap_perf=0
 ap_load_series=0
@@ -96,8 +97,11 @@ for arg in "$@"; do
         --ap-perf) ap_perf=1 ;;
         --ap-load-series) ap_load_series=1 ;;
         --ap-rx-error-stats) ap_rx_error_stats=1 ;;
+        --ap-aql-be-high=*)
+            [[ $ap_aql == none && -z $ap_aql_high && $arg =~ ^--ap-aql-be-high=([1-9][0-9]{0,8})$ ]] || fail 'one AQL limit profile'
+            ap_aql_high=${BASH_REMATCH[1]} ;;
         --ap-aql-on|--ap-aql-off)
-            [[ $ap_aql == none ]] || fail 'one AQL profile'
+            [[ $ap_aql == none && -z $ap_aql_high ]] || fail 'one AQL profile'
             if [[ $arg == --ap-aql-on ]]; then ap_aql=1; else ap_aql=0; fi ;;
         --ap-ring3-probe) ap_ring3_probe=1 ;;
         --ap-link-stats) ap_link_stats=1 ;;
@@ -206,6 +210,10 @@ if (( ap_perf && ${#bands[@]} != 1 )); then fail "perf sampling requires one ban
 if (( ap_load_series && !dual_load )); then fail "load series requires isolated TCP load trial"; fi
 if (( ap_rx_error_stats && !dual_load )); then fail "RX error statistics require isolated TCP load trial"; fi
 if [[ $ap_aql != none ]] && (( !dual_load )); then fail "AQL profile requires isolated TCP load trial"; fi
+if [[ -n $ap_aql_high ]]; then
+    (( dual_load && ap_load_series && !ap_pmu && !ap_perf && ${#bands[@]} == 1 )) ||
+        fail 'AQL limit requires isolated single-band TCP load with series'
+fi
 if (( ap_ring3_probe )); then
     [[ ${#bands[@]} == 1 && ${bands[0]} == 24 && $variant == upstream-prefix22-authorize-single-link-trace ]] || fail "ring3 probe requires single-link 2.4 GHz case"
     (( !dual_hold && !dual_load && !dual_reconnect )) || fail "ring3 probe requires short isolated hold"
@@ -933,6 +941,17 @@ for band in "${bands[@]}"; do
             sleep .25
         done
     fi
+    if [[ -n $ap_aql_high ]]; then
+        remote_stream "sh -s -- $boot 335 $ap_aql_high" < "$(dirname "$helper")/ap-aql-limit-profile.sh" \
+            > "$prefix.ap-aql-limit-profile.txt" 2>&1 &
+        ap_aql_pid=$!
+        deadline=$((SECONDS + 15))
+        until [[ -s $prefix.ap-aql-limit-profile.txt ]] && rg -q '^AQL_LIMIT_READY ' "$prefix.ap-aql-limit-profile.txt"; do
+            kill -0 "$ap_aql_pid" 2>/dev/null || fail 'AQL limit profile failed'
+            (( SECONDS < deadline )) || fail 'AQL limit profile readiness timeout'
+            sleep .25
+        done
+    fi
     if (( ap_pmu )); then
         remote "exec '$ap_pmu_dir/pmu' '$boot'" > "$prefix.ap-pmu-profile.txt" 2>&1 &
         ap_pmu_pid=$!
@@ -1285,6 +1304,11 @@ for band in "${bands[@]}"; do
         wait "$ap_aql_pid" || cases_failed=1
         ap_aql_pid=''
         rg -qx 'AQL_PROFILE_END rc=0' "$prefix.ap-aql-profile.txt" || cases_failed=1
+    fi
+    if [[ -n $ap_aql_high ]]; then
+        wait "$ap_aql_pid" || cases_failed=1
+        ap_aql_pid=''
+        rg -qx 'AQL_LIMIT_END rc=0' "$prefix.ap-aql-limit-profile.txt" || cases_failed=1
     fi
     if (( ap_pmu )); then
         wait "$ap_pmu_pid" || cases_failed=1
