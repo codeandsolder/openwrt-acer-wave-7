@@ -93,7 +93,7 @@ def clock_pair(line, kind):
     return max(0, b-c), b-a, b
 
 
-def parse(profile, header, samples, symbols, boot, intervals, count, resolver=None):
+def parse(profile, header, samples, symbols, boot, intervals, count, resolver=None, observer=None):
     lines = profile.splitlines()
     require(len(lines) == 5 and lines[-1] == 'PERF_END rc=0', 'incomplete perf profile')
     begin = re.fullmatch(r'PERF_READY boot=([0-9a-f-]{36}) uptime=(\d+\.\d{2}) period=5000000', lines[1])
@@ -152,7 +152,7 @@ def parse(profile, header, samples, symbols, boot, intervals, count, resolver=No
         last[cpu] = time
         seen += 1
         non_kernel += cpumode == "U"
-        for lo, hi, by_cpu, by_dso, outside in phases.values():
+        for mode, (lo, hi, by_cpu, by_dso, outside) in phases.items():
             if lo <= time+offset_low and time+offset_high < hi:
                 if cpumode == "U":
                     outside[cpu] += 1
@@ -160,6 +160,8 @@ def parse(profile, header, samples, symbols, boot, intervals, count, resolver=No
                 key = attribute(ip, symbol, dso)
                 by_cpu[cpu][key] += period
                 by_dso[key[0]] += period
+                if observer:
+                    observer(mode, cpu, ip, key, period)
     require(seen == count, 'raw and decoded perf sample counts differ')
 
     def describe(values):

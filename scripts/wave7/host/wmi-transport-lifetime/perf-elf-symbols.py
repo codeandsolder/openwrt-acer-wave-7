@@ -2,7 +2,7 @@
 """Resolve stripped module samples using exact, hash-verified full ELF symbols."""
 import argparse
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 import hashlib
 import json
 import os
@@ -69,7 +69,7 @@ def relocate(section_text, symbol_text, boot_symbols, dso):
         base = bases[0]
         require(base>0, 'invalid module relocation')
         evidence[sections[section][0]] = dict(base=hex(base), anchors=len(bases),
-                                                functions=len(symbols))
+                                                functions=len(symbols), size=sections[section][1])
         for start,end,name in symbols:
             mapped.append((base+start,base+end,name))
     require(mapped, f'no relocated executable functions: {dso}')
@@ -95,6 +95,60 @@ def relocate(section_text, symbol_text, boot_symbols, dso):
     return resolve,evidence
 
 
+def decode_lines(text, offsets):
+    """Parse addr2line -a -f -i, keeping all inline frames."""
+    result = {}
+    current = None
+    body = []
+    def finish():
+        require(current not in result and len(body) >= 2 and len(body)%2==0,
+                'invalid DWARF frame inventory')
+        result[current] = [dict(function=f, location=l)
+                           for f,l in zip(body[::2],body[1::2])]
+    for line in text.splitlines():
+        if re.fullmatch(r'0x[0-9a-fA-F]+',line):
+            if current is not None:
+                finish()
+            current = int(line,16)
+            body = []
+        else:
+            require(current is not None and line, 'missing DWARF address')
+            body.append(line)
+    if current is not None:
+        finish()
+    require(result.keys() == set(offsets), 'DWARF address inventory changed')
+    return result
+
+
+def instruction_report(positions, modules, sections, cross):
+    groups = defaultdict(set)
+    locations = {}
+    for dso, name, ip in positions:
+        hits = [(section,ip-int(v['base'],16)) for section,v in sections[dso].items()
+                if int(v['base'],16) <= ip < int(v['base'],16)+v['size']]
+        require(len(hits)==1, 'sample outside unique ELF section')
+        section, offset = hits[0]
+        groups[dso,section].add(offset)
+        locations[dso,name,ip] = (section,offset)
+    frames = {}
+    for (dso,section), offsets in sorted(groups.items()):
+        text = subprocess.check_output([cross+'addr2line','-a','-f','-i','-j',section,
+                                        '-e',str(modules[dso])],
+                                       input=''.join(f'{o:#x}\n' for o in sorted(offsets)),
+                                       text=True)
+        for offset, stack in decode_lines(text,offsets).items():
+            frames[dso,section,offset] = stack
+    result = []
+    for (dso,name,ip), counts in positions.items():
+        section, offset = locations[dso,name,ip]
+        stack = frames[dso,section,offset]
+        result.append(dict(dso=dso,symbol=name,section=section,offset=hex(offset),
+                           frames=stack,counts={mode:{str(cpu):n for cpu,n in sorted(by_cpu.items())}
+                                               for mode,by_cpu in counts.items()},
+                           samples=sum(sum(v.values()) for v in counts.values())))
+    return sorted(result,key=lambda r:(-r['samples'],r['dso'],r['section'],int(r['offset'],16)))
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('prefix',type=Path)
@@ -104,6 +158,7 @@ def main():
     parser.add_argument('--module',type=Path,action='append',required=True)
     parser.add_argument('--stripper',type=Path,required=True)
     parser.add_argument('--cross',required=True)
+    parser.add_argument('--source-lines',action='store_true',help='include per-instruction DWARF inline stacks and per-phase CPU counts')
     args=parser.parse_args()
     args.work.mkdir(parents=True,exist_ok=False)
     manifest=json.loads(args.manifest.read_text())
@@ -136,6 +191,7 @@ def main():
     count=perf['raw_sample_count'](path('perf.data'),path('kallsyms'))
     perf['verify_event_samples'](path('perf.data'),path('kallsyms'),samples)
     resolvers={}
+    modules={}
     evidence={}
     for full in args.module:
         filename=full.name
@@ -151,6 +207,7 @@ def main():
                                   subprocess.check_output(['readelf','-W','-s',str(full)],text=True),
                                   symbols,dso)
         resolvers[dso]=resolve
+        modules[dso]=full
         evidence[dso]=dict(full_sha256=digest(full),stripped_sha256=digest(stripped),sections=sections)
     remapped=defaultdict(lambda:defaultdict(int))
     def resolver(ip,name,dso):
@@ -164,7 +221,32 @@ def main():
         return dso,exact
     profile=Path(f'{args.prefix}.ap-perf-profile.txt').read_text()
     header=Path(f'{args.prefix}.perf.header').read_text()
-    result=perf['parse'](profile,header,samples,symbols,boot,intervals,count,resolver=resolver)
+    positions=defaultdict(lambda:defaultdict(Counter))
+    def observe(mode,cpu,ip,key,period):
+        dso,name=key
+        if dso in resolvers:
+            require(period==perf['PERIOD'], 'unexpected sample period')
+            positions[dso,name,ip][mode][cpu]+=1
+    result=perf['parse'](profile,header,samples,symbols,boot,intervals,count,resolver=resolver,
+                         observer=observe if args.source_lines else None)
+    if args.source_lines:
+        instructions=instruction_report(positions,modules,{k:v['sections'] for k,v in evidence.items()},args.cross)
+        # Exact agreement with the primary function aggregation for every
+        # CPU and phase; no independent timestamp or filtering logic.
+        counts=Counter()
+        for row in instructions:
+            for mode,cpus in row['counts'].items():
+                for cpu,n in cpus.items():
+                    counts[mode,cpu,row['dso'],row['symbol']]+=n
+        expected=Counter()
+        for mode,phase in result['phases'].items():
+            for cpu,entry in phase['cpus'].items():
+                for f in entry['functions']:
+                    if f['dso'] in resolvers:
+                        expected[mode,cpu,f['dso'],f['symbol']]=f['sampled_cycles']//perf['PERIOD']
+        require(counts==expected,'instruction and function sample counts differ')
+        result['instructions']=instructions
+        result['instruction_note']='Sampled instruction pointers; PMU skid means this is not a measured per-instruction latency.'
     result['image_sha256']=manifest['image_sha256']
     result['capture_sha256']={path(suffix).name:seal[path(suffix).name] for suffix in needed}
     result['unrefined_modules_note']='Other DSOs retain kallsyms attribution, not ELF-range certification'
