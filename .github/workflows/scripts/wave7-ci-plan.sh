@@ -15,13 +15,8 @@ sha=$(git rev-parse HEAD)
 printf 'sha=%s\n' "$sha" >> "$output"
 
 if ! git cat-file -e HEAD:target/linux/qualcommbe/ipq53xx/target.mk 2>/dev/null; then
-    if [[ "$event" == workflow_dispatch ]]; then
-        echo "The requested source has no qualcommbe/ipq53xx target" >&2
-        exit 1
-    fi
-    echo "No Wave 7 target in this source revision; skipping board build rather than selecting ipq95xx."
-    printf 'mode=none\npackages=\n' >> "$output"
-    exit 0
+    echo "The requested source has no qualcommbe/ipq53xx target" >&2
+    exit 1
 fi
 
 if [[ "$event" == workflow_dispatch ]]; then
@@ -31,7 +26,7 @@ if [[ "$event" == workflow_dispatch ]]; then
         *) echo "Invalid Wave 7 mode: $mode" >&2; exit 2 ;;
     esac
 else
-    mode=kernel
+    mode=none
     packages=
     if [[ "$event" == pull_request ]]; then
         before=$(git rev-parse HEAD^1)
@@ -48,6 +43,12 @@ else
         git diff --no-renames --name-only -z "$before" HEAD > "$changed"
         while IFS= read -r -d '' file; do
             case "$file" in
+                .github/workflows/wave7-kernel.yml|.github/workflows/scripts/wave7-ci-build.sh|.github/workflows/scripts/wave7-toolchain-key.sh)
+                    [[ "$mode" != none ]] || mode=kernel
+                    ;;
+                scripts/wave7/*|*.md|.github/*|renovate.json|LICENSE*|COPYING*)
+                    # The independent harness job qualifies lab/tooling changes.
+                    ;;
                 config/*|include/*|tools/*|toolchain/*|scripts/*|Makefile|rules.mk|Config.in|feeds.conf.default|target/Makefile|target/toolchain/*|package/Makefile)
                     mode=packages
                     packages=all
@@ -70,6 +71,9 @@ else
                     else
                         packages=all
                     fi
+                    ;;
+                *)
+                    [[ "$mode" != none ]] || mode=kernel
                     ;;
             esac
         done < "$changed"

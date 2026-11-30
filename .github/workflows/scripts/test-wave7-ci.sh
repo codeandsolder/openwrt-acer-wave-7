@@ -22,6 +22,15 @@ git commit -qm kernel
 bash "$scripts/wave7-ci-plan.sh" "$repo" push '' "$base" "$tmp/plan"
 grep -Fxq mode=kernel "$tmp/plan"
 test "$key" = "$(bash "$scripts/wave7-toolchain-key.sh" "$repo" "$tmp/config")"
+harness_base=$(git rev-parse HEAD)
+mkdir -p scripts/wave7/host
+echo fixture > scripts/wave7/host/test.py
+git add .
+git commit -qm harness
+: > "$tmp/plan"
+bash "$scripts/wave7-ci-plan.sh" "$repo" push '' "$harness_base" "$tmp/plan"
+grep -Fxq mode=none "$tmp/plan"
+test "$key" = "$(bash "$scripts/wave7-toolchain-key.sh" "$repo" "$tmp/config")"
 echo change > package/example/Makefile
 git add .
 git commit -qm package
@@ -34,10 +43,10 @@ git commit -qm toolchain
 test "$key" != "$(bash "$scripts/wave7-toolchain-key.sh" "$repo" "$tmp/config")"
 git rm -q target/linux/qualcommbe/ipq53xx/target.mk
 git commit -qm missing
-bash "$scripts/wave7-ci-plan.sh" "$repo" push '' "$base" "$tmp/plan"
-grep -Fxq mode=none "$tmp/plan"
-if bash "$scripts/wave7-ci-plan.sh" "$repo" workflow_dispatch kernel '' "$tmp/plan"; then
-    echo 'Missing target was accepted' >&2
-    exit 1
-fi
+for event in push pull_request workflow_dispatch; do
+    if bash "$scripts/wave7-ci-plan.sh" "$repo" "$event" kernel "$base" "$tmp/plan"; then
+        echo "Missing target was accepted for $event" >&2
+        exit 1
+    fi
+done
 echo 'Wave 7 CI scope and toolchain provenance tests passed'

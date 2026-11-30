@@ -2,38 +2,9 @@ name: Wave 7 validation
 
 on:
   pull_request:
-    paths:
-      - '.github/workflows/wave7-kernel.yml'
-      - '.github/workflows/scripts/wave7-*.sh'
-      - '.github/workflows/scripts/test-wave7-ci.sh'
-      - 'Makefile'
-      - 'rules.mk'
-      - 'Config.in'
-      - 'feeds.conf.default'
-      - 'config/**'
-      - 'include/**'
-      - 'package/**'
-      - 'scripts/**'
-      - 'tools/**'
-      - 'toolchain/**'
-      - 'target/**'
+    branches: [main]
   push:
     branches: [main]
-    paths:
-      - '.github/workflows/wave7-kernel.yml'
-      - '.github/workflows/scripts/wave7-*.sh'
-      - '.github/workflows/scripts/test-wave7-ci.sh'
-      - 'Makefile'
-      - 'rules.mk'
-      - 'Config.in'
-      - 'feeds.conf.default'
-      - 'config/**'
-      - 'include/**'
-      - 'package/**'
-      - 'scripts/**'
-      - 'tools/**'
-      - 'toolchain/**'
-      - 'target/**'
   workflow_dispatch:
     inputs:
       mode:
@@ -99,7 +70,8 @@ jobs:
     needs: plan
     if: needs.plan.outputs.mode != 'none'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # Cold toolchain preparation and package validation can exceed two hours.
+    timeout-minutes: 360
     container:
       image: ghcr.io/openwrt/buildbot/buildworker-v3.11.8@sha256:3d9edeb63c9bee5151b314f9620d9565657abba6e1450b2959e66bdeade286fe
       options: --privileged --pid=host
@@ -193,6 +165,44 @@ jobs:
             openwrt/qualcommbe-ipq53xx-refreshed
             openwrt/packages-fixed
           retention-days: 7
+
+  harness:
+    name: Wave 7 harness fixtures
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: |
+            .github/workflows/scripts
+            scripts/wave7
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+      - run: bash .github/workflows/scripts/test-wave7-harness.sh
+
+  gate:
+    name: Wave 7 gate
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'push')
+    needs: [plan, board, harness]
+    runs-on: ubuntu-slim
+    steps:
+      - name: Require complete selected validation
+        shell: bash
+        env:
+          PLAN: ${{ needs.plan.result }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          BOARD: ${{ needs.board.result }}
+          HARNESS: ${{ needs.harness.result }}
+        run: |
+          [[ "$PLAN" == success && "$HARNESS" == success ]]
+          case "$MODE" in
+            none) [[ "$BOARD" == skipped ]] ;;
+            kernel|packages) [[ "$BOARD" == success ]] ;;
+            *) exit 1 ;;
+          esac
 
   full-kernel-matrix:
     name: Explicit upstream kernel matrix

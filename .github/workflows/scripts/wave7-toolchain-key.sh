@@ -18,6 +18,12 @@ recipe=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
         package/Makefile package/libs/toolchain \
         target/Makefile target/toolchain \
         target/linux/qualcommbe/Makefile \
-        target/linux/qualcommbe/ipq53xx/target.mk
+        target/linux/qualcommbe/ipq53xx/target.mk |
+        while IFS= read -r -d '' entry; do
+            case "${entry#*$'\t'}" in
+                scripts/wave7/*) ;; # Board lab tools are not compiler inputs.
+                *) printf '%s\0' "$entry" ;;
+            esac
+        done
     sha256sum "$config" "$recipe/wave7-ci-build.sh" "$recipe/wave7-toolchain-key.sh" | cut -d' ' -f1
 } | sha256sum | cut -d' ' -f1
