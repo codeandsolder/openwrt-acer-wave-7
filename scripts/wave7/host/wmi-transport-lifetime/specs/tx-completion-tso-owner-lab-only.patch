@@ -1,0 +1,43 @@
+From: Wave7 development
+Subject: wifi: ath12k: use retired TSO ownership for attempt accounting
+
+Avoid a redundant shared-info load after DMA retirement. All GSO
+submissions use the TSO descriptor path or fail before publication.
+Keep per-segment accounting and the existing status delivery order.
+
+---
+
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+@@ -1187,7 +1187,7 @@
+ 
+ static void ath12k_wifi7_dp_tx_complete_msdu(struct ath12k_pdev_dp *dp_pdev,
+ 					     struct ath12k_tx_desc_params *desc_params,
+-					     struct hal_tx_status *ts)
++					     struct hal_tx_status *ts, bool tso)
+ {
+ 	struct ath12k_dp *dp = dp_pdev->dp;
+ 	struct ath12k_base *ab = dp->ab;
+@@ -1204,7 +1204,10 @@
+ 	/* skip tx rate update from ieee80211_status*/
+ 	info->status.rates[0].idx = -1;
+ 
+-	if (!skb_is_gso(msdu))
++	/* TSO attempts were counted for each retired descriptor. The
++	 * completion record retains this ownership state after ext is freed.
++	 */
++	if (!tso)
+ 		ath12k_wifi7_dp_tx_count_attempts(dp->tx_attempt_stats, ts);
+ 
+ 	switch (ts->status) {
+@@ -1496,7 +1499,8 @@
+ 	} else if (record->release_status >= MAX_TQM_RELEASE_REASON) {
+ 		ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev), params->skb);
+ 	} else {
+-		ath12k_wifi7_dp_tx_complete_msdu(dp_pdev, params, &record->ts);
++		ath12k_wifi7_dp_tx_complete_msdu(dp_pdev, params, &record->ts,
++						 record->tso);
+ 	}
+ }
+ 
