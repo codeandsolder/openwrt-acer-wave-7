@@ -1,0 +1,16 @@
+{
+  "parent_sha": "48aaec6317fd30053a073353f70d2035371e7de2c650b780cbc669400c8baaf4",
+  "parent_rev": "r0+39019-7b43c595b3-ap-dhcp-guard8",
+  "parent_builder": "7b43c595b31b23da9192f9e6ed628b5e514fdfd5",
+  "fit_sha": "59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e",
+  "kernel": "6.18.64",
+  "modules": {
+    "qcom-ppe.ko": [
+      "9ff9b4bc69774114733c8489d6aeb958227d058b2eeda19f11402cb49e87d6de",
+      "04e6033cb5b179f10152b42df3ec394f852b7ce2b66b2a3b5d1a5b406b515ac3"
+    ]
+  },
+  "patch_commit": "41da17c7b493c66e116a00838f955d15503f3894",
+  "patch_key": "trial_ppe_rss_seed_commit",
+  "filename": "wave7-lab-6g160-ppe-rss-sysupgrade.bin"
+}
