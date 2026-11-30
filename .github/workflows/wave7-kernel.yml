@@ -184,6 +184,14 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
+      - name: Install harness dependencies
+        run: |
+          if ! command -v rg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ripgrep
+          fi
+          command -v jq
+          command -v rg
       - run: bash .github/workflows/scripts/test-wave7-cmake.sh
       - run: bash .github/workflows/scripts/test-wave7-harness.sh
 

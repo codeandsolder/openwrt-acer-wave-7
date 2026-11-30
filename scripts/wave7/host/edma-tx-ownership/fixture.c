@@ -50,12 +50,29 @@ typedef int irqreturn_t;
 #define cpu_to_le32s(p) ((void)(p))
 #endif
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
-#define smp_load_acquire(p) (*(p))
+static u32 *stop_clean_probe;
+static u32 stop_clean_advance, stop_stage;
+static u32 load_acquire(u32 *p)
+{
+    if (p==stop_clean_probe) {
+        assert(stop_stage==2);
+        stop_stage=3;
+    }
+    return *p;
+}
+#define smp_load_acquire(p) load_acquire(p)
 #define smp_store_release(p,v) (*(p)=(v))
 #define dma_rmb() ((void)0)
 #define dma_wmb() ((void)0)
 #define smp_mb() ((void)0)
-#define smp_mb__after_atomic() ((void)0)
+static void smp_mb__after_atomic(void)
+{
+    if (stop_clean_probe) {
+        assert(stop_stage==1);
+        *stop_clean_probe+=stop_clean_advance;
+        stop_stage=2;
+    }
+}
 #define netdev_info(dev,...) ((void)(dev))
 #define dev_warn(dev,...) ((void)(dev))
 #define pr_debug(...) do { if (0) printf(__VA_ARGS__); } while (0)
@@ -84,7 +101,8 @@ struct sk_buff {
 struct netdev_queue { bool stopped; };
 struct ppe_port { int port_id; };
 struct edma_port_priv { struct ppe_port *ppe_port; };
-struct net_device { struct edma_port_priv *priv; struct netdev_queue nq; };
+#define MAX_QUEUES 8
+struct net_device { struct edma_port_priv *priv; struct netdev_queue nq[MAX_QUEUES]; };
 struct napi_struct { struct net_device *dev; };
 struct edma_port_tx_stats {
     struct u64_stats_sync syncp;
@@ -120,7 +138,9 @@ static struct edma_port_priv priv={&port};
 static struct net_device netdev={.priv=&priv};
 static struct edma_port_tx_stats stats;
 static u32 hw_prod, hw_cmpl_prod, published, wake_count, napi_completed, irq_unmasked;
-static bool napi_complete_ok=true;
+static bool napi_complete_ok=true, device_running=true, carrier=true;
+static u32 possible_cpus=4, completion_cpu;
+static struct netdev_queue *locked_queue;
 static u32 map_calls, fail_at, high_at, cross_at, unmaps, live;
 static struct mapping { dma_addr_t dma; u32 len; bool page, live; } maps[4096];
 static dma_addr_t map(u32 len, bool page)
@@ -190,18 +210,37 @@ static int regmap_write(struct regmap *r,u32 reg,u32 data)
     return 0;
 }
 static bool net_ratelimit(void) { return false; }
-static u32 num_possible_cpus(void) { return 4; }
-static u32 smp_processor_id(void) { return 0; }
+static u32 num_possible_cpus(void) { return possible_cpus; }
+static u32 smp_processor_id(void) { return completion_cpu; }
 static struct netdev_queue *netdev_get_tx_queue(struct net_device *n,u32 q)
-{ assert(q==0); return &n->nq; }
+{ assert(q<possible_cpus && q<MAX_QUEUES); return &n->nq[q]; }
 static bool netif_tx_queue_stopped(struct netdev_queue *q) { return q->stopped; }
-static bool netif_running(struct net_device *n) { return n==&netdev; }
-static bool netif_carrier_ok(struct net_device *n) { return n==&netdev; }
-static void __netif_tx_lock(struct netdev_queue *q,u32 cpu) { (void)q; (void)cpu; }
-static void __netif_tx_unlock(struct netdev_queue *q) { (void)q; }
-static void netif_tx_wake_queue(struct netdev_queue *q) { assert(q->stopped); q->stopped=false; wake_count++; }
-static void netif_tx_stop_queue(struct netdev_queue *q) { q->stopped=true; }
-static void netif_tx_start_queue(struct netdev_queue *q) { q->stopped=false; }
+static bool netif_running(struct net_device *n) { return n==&netdev && device_running; }
+static bool netif_carrier_ok(struct net_device *n) { return n==&netdev && carrier; }
+static void __netif_tx_lock(struct netdev_queue *q,u32 cpu)
+{ assert(!locked_queue && cpu==completion_cpu); locked_queue=q; }
+static void __netif_tx_unlock(struct netdev_queue *q)
+{ assert(locked_queue==q); locked_queue=NULL; }
+static void netif_tx_wake_queue(struct netdev_queue *q)
+{ assert(locked_queue==q && q->stopped); q->stopped=false; wake_count++; }
+static void netif_tx_stop_queue(struct netdev_queue *q)
+{
+    assert(!q->stopped);
+    q->stopped=true;
+    if (stop_clean_probe) {
+        assert(!stop_stage);
+        stop_stage=1;
+    }
+}
+static void netif_tx_start_queue(struct netdev_queue *q)
+{
+    assert(q->stopped);
+    if (stop_clean_probe) {
+        assert(stop_stage==3);
+        stop_stage=4;
+    }
+    q->stopped=false;
+}
 static bool napi_complete_done(struct napi_struct *n,int done)
 { assert(n==&cmpl.napi && done>=0); napi_completed++; return napi_complete_ok; }
 static bool napi_schedule_prep(struct napi_struct *n) { (void)n; return true; }
@@ -218,7 +257,11 @@ static void reset(u32 seq)
     cmpl=(struct edma_txcmpl_ring){.id=4,.tx_ring=&tx,.count=EDMA_TX_RING_SIZE,
         .desc=completions,.napi={&netdev}};
     hw_prod=seq&EDMA_TX_RING_SIZE_MASK; hw_cmpl_prod=0; published=0;
-    wake_count=napi_completed=irq_unmasked=0; netdev.nq.stopped=false;
+    wake_count=napi_completed=irq_unmasked=0;
+    memset(netdev.nq,0,sizeof(netdev.nq));
+    ri.ring_start=4; possible_cpus=4; completion_cpu=0;
+    device_running=carrier=true;
+    assert(!locked_queue && !stop_clean_probe);
     map_calls=unmaps=0; fail_at=high_at=cross_at=UINT32_MAX;
     memset(maps,0,sizeof(maps)); napi_complete_ok=true;
 }
@@ -285,7 +328,7 @@ int main(void)
         assert(edma_tx_napi_poll(&cmpl.napi,64)==5);
         assert(tx.clean_seq==start && live==4 && y.freed==1 && !x.freed && !z.freed);
         assert(cmpl.txcmpl_stats.invalid_buffer==4);
-        netdev.nq.stopped=true;
+        netdev.nq[0].stopped=true;
         submit_completion(edma_tx_cookie(start),false);
         assert(edma_tx_napi_poll(&cmpl.napi,0)==0);
         assert(tx.clean_seq==start+7 && live==1 && x.freed==1 && wake_count==1);
@@ -294,6 +337,63 @@ int main(void)
         assert(!live && z.freed==1 && tx.clean_seq==tx.prod_seq);
         cases++;
     }
+    /* Completion IRQ placement is independent of the queue that owns
+     * the ring. Wake only the stopped queue, and only on a live port.
+     */
+    for (u32 queues=1;queues<=MAX_QUEUES;queues*=2)
+        for (u32 base=0;base<32;base+=7)
+            for (u32 p=0;p<6;p++)
+                for (u32 q=0;q<queues;q++)
+                    for (u32 cpu=0;cpu<queues;cpu++) {
+                        reset(2047);
+                        possible_cpus=queues;
+                        completion_cpu=cpu;
+                        ri.ring_start=base;
+                        tx.id=cmpl.id=base+p*queues+q;
+                        struct sk_buff skb=packet(60,0);
+                        assert(edma_tx_ring_xmit(&netdev,&skb,&tx,&stats)==EDMA_TX_OK);
+                        for (u32 j=0;j<queues;j++) netdev.nq[j].stopped=true;
+                        submit_completion(edma_tx_cookie(2047),false);
+                        assert(edma_tx_napi_poll(&cmpl.napi,1)==1);
+                        assert(wake_count==1 && !locked_queue && !live && skb.freed==1);
+                        for (u32 j=0;j<queues;j++) assert(netdev.nq[j].stopped==(j!=q));
+                        cases++;
+                    }
+    for (u32 state=0;state<4;state++) {
+        reset(2047);
+        completion_cpu=0; tx.id=cmpl.id=7;
+        device_running=!!(state&1); carrier=!!(state&2);
+        struct sk_buff skb=packet(60,0);
+        assert(edma_tx_ring_xmit(&netdev,&skb,&tx,&stats)==EDMA_TX_OK);
+        netdev.nq[3].stopped=true;
+        submit_completion(edma_tx_cookie(2047),false);
+        assert(edma_tx_napi_poll(&cmpl.napi,1)==1 && !live && skb.freed==1);
+        assert(wake_count==(state==3) && netdev.nq[3].stopped==(state!=3));
+        cases++;
+    }
+
+    /* The stop-side barrier must observe a newly retired chain rather
+     * than hardware fetch or stale cached availability. Cover every
+     * occupancy, every legal descriptor requirement, and sequence wrap.
+     */
+    for (u32 n=1;n<=EDMA_TX_TSO_SEG_MAX;n++) {
+        struct sk_buff skb=packet(60,n-1);
+        assert(edma_tx_num_descs_for_sg(&skb)==n);
+        for (u32 available=0;available<EDMA_TX_RING_SIZE;available++)
+            for (u32 i=0;i<sizeof(starts)/sizeof(*starts);i++) {
+                struct edma_txdesc_ring r={.prod_seq=starts[i],
+                    .clean_seq=starts[i]-(EDMA_TX_RING_SIZE-1),.avail_desc=0};
+                struct netdev_queue nq={0};
+                stop_clean_probe=&r.clean_seq;
+                stop_clean_advance=available;
+                stop_stage=0;
+                bool stopped=edma_tx_stop_if_full(&nq,&r,&skb);
+                assert(stopped==(available<n) && nq.stopped==stopped);
+                assert(r.avail_desc==available && stop_stage==(stopped?3u:4u));
+                stop_clean_probe=NULL;
+                cases++;
+            }
+    }
     /* Full ring cannot reuse a HW-fetched descriptor before its completion. */
     reset(2047);
     static struct sk_buff full[EDMA_TX_RING_SIZE];
@@ -301,10 +401,10 @@ int main(void)
     for (u32 i=0;i<EDMA_TX_RING_SIZE-1;i++)
         assert(edma_tx_ring_xmit(&netdev,&full[i],&tx,&stats)==EDMA_TX_OK);
     assert(edma_tx_ring_xmit(&netdev,&full[2047],&tx,&stats)==EDMA_TX_FAIL_NO_DESC);
-    assert(edma_tx_stop_if_full(&netdev.nq,&tx,&full[2047]));
+    assert(edma_tx_stop_if_full(&netdev.nq[0],&tx,&full[2047]));
     submit_completion(edma_tx_cookie(2047),false);
     assert(edma_tx_napi_poll(&cmpl.napi,1)==1);
-    assert(!netdev.nq.stopped && !napi_completed && wake_count==1);
+    assert(!netdev.nq[0].stopped && !napi_completed && wake_count==1);
     assert(edma_tx_ring_xmit(&netdev,&full[2047],&tx,&stats)==EDMA_TX_OK);
     edma_tx_drain(&tx); assert(!live);
     for (u32 i=0;i<EDMA_TX_RING_SIZE;i++) assert(full[i].freed==1);
