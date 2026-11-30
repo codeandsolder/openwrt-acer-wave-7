@@ -3,67 +3,15 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "BAND_LOAD_FAIL $*" >&2; exit 1; }
-[[ $# -ge 2 && $# -le 5 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic[=reo2|tx0|reo-all|reo-tx] | --edma-tx-diagnostic | --completion-affinity-both | --pmu-diagnostic | --perf-diagnostic | --perf-irq-diagnostic[=reo2|tx0|reo-all|reo-tx]] [--flow-plan=a|--flow-plan=b] [--require-ppe-seed=HEX32]'
+[[ $# -ge 2 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic[=reo2|tx0|reo-all|reo-tx] | --edma-tx-diagnostic | --completion-affinity-both] [--flow-plan=a|b] [--require-ppe-seed=HEX32] [--require-reo-seed=SHA256] [--profile=perf|pmu]'
 run=$(realpath -e "$1")
 base=$(dirname "$(dirname "$run")")
 out=$(realpath -m "$2")
 lab=/home/jan/firmware/wave7/trials
 [[ "$run" == "$lab"/*/runs/native-* && "$out" == "$base"/harness-verification/* ]] || fail 'trial directory'
-resume=''
-rate_diagnostic=0
-irq_diagnostic=0
-irq_plan=spread
-single_link=0
-tso_payload=none
-rps_mask=none
-profile_args=()
-flow_plan=a
-ppe_seed=''
-if [[ $# -ge 4 ]]; then
-    [[ $4 == --flow-plan=a || $4 == --flow-plan=b ]] || fail 'flow plan'
-    flow_plan=${4#--flow-plan=}
-fi
-if [[ $# == 5 ]]; then
-    [[ $5 =~ ^--require-ppe-seed=([a-f0-9]{8})$ ]] || fail 'PPE seed pin'
-    ppe_seed=${BASH_REMATCH[1]}
-fi
-if [[ $# -ge 3 ]]; then
-    if [[ $3 == --rate-diagnostic ]]; then
-        rate_diagnostic=1
-    elif [[ $3 == --pmu-diagnostic ]]; then
-        single_link=1
-        profile_args=(--ap-pmu)
-    elif [[ $3 == --perf-diagnostic || $3 == --perf-irq-diagnostic || $3 == --perf-irq-diagnostic=reo2 || $3 == --perf-irq-diagnostic=tx0 || $3 == --perf-irq-diagnostic=reo-all || $3 == --perf-irq-diagnostic=reo-tx ]]; then
-        single_link=1
-        profile_args=(--ap-perf)
-        if [[ $3 == --perf-irq-diagnostic* ]]; then
-            irq_diagnostic=1
-            if [[ $3 == *=* ]]; then irq_plan=${3#*=}; fi
-        fi
-    elif [[ $3 == --edma-tx-diagnostic || $3 == --completion-affinity-both ]]; then
-        single_link=1
-        irq_diagnostic=1
-        irq_plan=reo-all
-        [[ $3 != --completion-affinity-both ]] || irq_plan=reo-tx
-        profile_args=(--ap-edma-tx-spread)
-    elif [[ $3 == --rps-diagnostic=0 || $3 == --rps-diagnostic=f ]]; then
-        single_link=1
-        irq_diagnostic=1
-        irq_plan=reo-all
-        rps_mask=${3#*=}
-    elif [[ $3 == --single-link ]]; then
-        single_link=1
-    elif [[ $3 == --tso-payload=on || $3 == --tso-payload=off ]]; then
-        single_link=1
-        tso_payload=${3#--tso-payload=}
-    elif [[ $3 == --irq-diagnostic || $3 == --irq-diagnostic=reo2 || $3 == --irq-diagnostic=tx0 || $3 == --irq-diagnostic=reo-all || $3 == --irq-diagnostic=reo-tx ]]; then
-        irq_diagnostic=1
-        if [[ $3 == *=* ]]; then irq_plan=${3#*=}; fi
-    else
-        resume=$(realpath -e "$3")
-        [[ "$resume" == "$base"/harness-verification/* && "$resume" != "$out" ]] || fail 'resume matrix'
-    fi
-fi
+source "$(dirname "$(realpath "$0")")/band-load-options.sh"
+shift 2
+parse_band_load_options "$@"
 h=$(dirname "$(dirname "$(realpath "$0")")")
 lock="$lab/20261120-secondary-ap-guard8/.lab-control.lock"
 [[ -f $lock && ! -L $lock && -O $lock ]] || fail 'lab lock'
@@ -127,6 +75,18 @@ attest_netifd_scripts(){
 
 attest_module_closure
 attest_netifd_scripts
+seed_args=()
+if [[ -n $reo_seed ]]; then
+    seed_args+=(--require-reo-seed "$reo_seed")
+    boot=$(sed -n 's/^boot=//p' "$run/last-state.txt")
+    remote 'set -eu; cat /proc/sys/kernel/random/boot_id; dmesg; cat /proc/sys/kernel/random/boot_id' \
+        > "$out/reo-seed-preflight.txt" || fail 'REO seed boot-log read'
+    uv run --offline --no-project python -B "$h/wmi-transport-lifetime/reo-seed-preflight.py" \
+        "$out/reo-seed-preflight.txt" "$boot" "$reo_seed" > "$out/reo-seed-preflight.json" ||
+        fail 'REO seed preflight qualification'
+    echo "REO_SEED_PREFLIGHT_PASS $(date -Is)"
+fi
+if [[ -n $ppe_seed ]]; then seed_args+=(--require-ppe-seed "$ppe_seed"); fi
 if [[ -n $ppe_seed ]]; then
     boot=$(sed -n 's/^boot=//p' "$run/last-state.txt")
     [[ $boot =~ ^[0-9a-f-]{36}$ ]] || fail 'boot identity'
@@ -236,7 +196,7 @@ for id in "${ids[@]}"; do
         a=$(realpath -e "$(cat "$resume/$id-dir.txt")")
         [[ "$a" == "$run"/client-ab-* && $(cat "$a/status") == exit=0 ]] || fail 'resume case identity'
         (cd "$a"; sha256sum -c SHA256SUMS >/dev/null) || fail 'resume case seal'
-        uv run --offline --no-project python -B "$h/wmi-transport-lifetime/compare-load.py" --band "$select_band" --describe-run "$a" > "$out/$id-qualified.json"
+        uv run --offline --no-project python -B "$h/wmi-transport-lifetime/compare-load.py" --band "$select_band" --describe-run "${seed_args[@]}" "$a" > "$out/$id-qualified.json"
         jq -e --arg p "$flow_plan" '.identity.flow_plan == $p' "$out/$id-qualified.json" >/dev/null || fail 'resume flow plan'
         attest_ppe_load "$out/$id-qualified.json"
         printf '%s\n' "$a" > "$out/$id-dir.txt"
@@ -255,7 +215,7 @@ for id in "${ids[@]}"; do
     rg -q STACK_ORIGINAL_PASS "$a/client-original-after.txt" || fail 'client restoration'
     attest "$out/$id-after.txt"
     if [[ $rc != 0 ]]; then echo "UNQUALIFIED $id rc=$rc"; failed+=("$id"); continue; fi
-    uv run --offline --no-project python -B "$h/wmi-transport-lifetime/compare-load.py" --band "$select_band" --describe-run "$a" > "$out/$id-qualified.json"
+    uv run --offline --no-project python -B "$h/wmi-transport-lifetime/compare-load.py" --band "$select_band" --describe-run "${seed_args[@]}" "$a" > "$out/$id-qualified.json"
     jq -e --arg p "$flow_plan" '.identity.flow_plan == $p' "$out/$id-qualified.json" >/dev/null || fail 'load flow plan'
     attest_ppe_load "$out/$id-qualified.json"
     if [[ $tso_payload != none ]]; then

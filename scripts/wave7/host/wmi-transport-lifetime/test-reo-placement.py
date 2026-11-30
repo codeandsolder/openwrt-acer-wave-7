@@ -64,3 +64,15 @@ for pin in ('0'*64,'invalid'):
     except ValueError: pass
     else: raise AssertionError('wrong seed pin accepted')
 print('REO_PLACEMENT_PASS 1792 distribution checks, lab seed and cross-boot qualification')
+
+import runpy
+preflight = runpy.run_path(str(root/'reo-seed-preflight.py'))['preflight']
+assert preflight(valid+'\n'+boot,boot,seed_id)==w
+for capture,pin in ((valid,seed_id),(valid+'\nother',seed_id),
+                    (valid+'\n'+boot,'0'*64),
+                    (boot+'\n'+line('c000000.wifi',1)+'\n'+boot,seed_id),
+                    (boot+'\n'+boot,seed_id)):
+    try: preflight(capture,boot,pin)
+    except ValueError: pass
+    else: raise AssertionError('unattested REO preflight')
+print('REO_SEED_PREFLIGHT_PASS')

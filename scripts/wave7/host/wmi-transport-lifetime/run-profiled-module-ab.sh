@@ -33,7 +33,7 @@ irq_mode=--irq-diagnostic
 [[ $irq_plan == spread ]] || irq_mode="--irq-diagnostic=$irq_plan"
 seed_args=()
 load_seed_args=()
-[[ -z $reo_seed ]] || seed_args=(--require-reo-seed "$reo_seed")
+[[ -z $reo_seed ]] || { seed_args+=(--require-reo-seed "$reo_seed"); load_seed_args+=("--require-reo-seed=$reo_seed"); }
 [[ -z $ppe_seed ]] || { seed_args+=(--require-ppe-seed "$ppe_seed"); load_seed_args+=("--require-ppe-seed=$ppe_seed"); }
 plan=$(jq -cn --arg ppe "$ppe_seed" --arg seed "$reo_seed" --arg a "$a_mode" --arg b "$b_mode" --arg irq "$irq_plan" --arg flow "$flow_plan" '{a_mode:$a,b_mode:$b,irq_plan:$irq,flow_plan:$flow,reo_seed:$seed,ppe_seed:$ppe}')
 lab=/home/jan/firmware/wave7/trials

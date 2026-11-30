@@ -5,10 +5,9 @@ cd "$(dirname "$(realpath "$0")")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fail(){ echo "fixture failure: $*" >&2; exit 1; }
+source band-load-options.sh
 for option in --edma-tx-diagnostic --completion-affinity-both; do
-    set -- run out "$option"
-    single_link=0 irq_diagnostic=0 irq_plan=spread profile_args=()
-    source <(sed -n '/^if \[\[ \$# -ge 3 \]\]; then$/,/^fi$/p' run-band-load.sh)
+    parse_band_load_options "$option"
     [[ $single_link == 1 && $irq_diagnostic == 1 && ${profile_args[*]} == --ap-edma-tx-spread ]]
     if [[ $option == --edma-tx-diagnostic ]]; then
         [[ $irq_plan == reo-all ]]
