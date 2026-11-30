@@ -64,7 +64,16 @@ def aql_policy(lines):
     return dict(enabled=int(enabled), threshold_us=int(threshold), limits_us=limits)
 
 
-def sample(boot, start, end, lines, schema=1):
+def doorbell_counts(lines):
+    rows = [m for line in lines if (m := load.MATRIX.fullmatch(line)) and m[1] == 'tx_doorbells']
+    require(len(rows) == 1, 'missing or duplicate TX doorbell matrix')
+    pairs = [tuple(map(int, p.split(':'))) for p in rows[0][2].split()]
+    require([i for i, _ in pairs] == list(range(4)) and
+            all(0 <= v < 2**64 for _, v in pairs), 'invalid TX doorbell matrix')
+    return dict(pairs)
+
+
+def sample(boot, start, end, lines, schema=1, with_doorbells=False):
     sections, section = {}, None
     for line in lines:
         if line.startswith('==== '):
@@ -94,10 +103,13 @@ def sample(boot, start, end, lines, schema=1):
                   release=release, mapping=mapping, rings=rings)
     if schema == 2:
         result['aql_pending_us'] = aql_pending(sections['AQL'])
+    if with_doorbells:
+        result['doorbells'] = {d: doorbell_counts(sections[f'/sys/kernel/debug/ath12k/{d}/device_dp_stats'])
+                               for d in DEVICES}
     return result
 
 
-def parse(text):
+def parse(text, with_doorbells=False):
     lines = iter(text.splitlines())
     begin = re.fullmatch(r'LOAD_SERIES_BEGIN boot=([0-9a-f-]{36}) samples=120(?: schema=(2))?', next(lines, ''))
     require(begin and load.rx.BOOT.fullmatch(begin[1]), 'missing load series identity')
@@ -121,7 +133,7 @@ def parse(text):
         require(0 <= a <= b and b - a <= .5, 'sample read window too wide')
         if samples:
             require(.9 <= a - samples[-1]['end_s'] <= 2, 'sample discontinuity')
-        samples.append(sample(boot, a, b, body, schema))
+        samples.append(sample(boot, a, b, body, schema, with_doorbells))
         if i == 0:
             require(next(lines, '') == 'LOAD_SERIES_READY', 'missing readiness')
     if schema == 2:
