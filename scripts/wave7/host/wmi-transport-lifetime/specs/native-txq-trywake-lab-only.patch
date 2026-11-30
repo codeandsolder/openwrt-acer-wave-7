@@ -1,0 +1,401 @@
+From: Wave7 development
+Subject: mac80211: avoid waiting on a busy TXQ scheduler in fast arrivals
+
+Lab-only contrast with synchronous uncontended admission and per-CPU
+contended retry. Retain the scheduler lock, existing order and AQL wake.
+
+diff --git a/net/mac80211/ieee80211_i.h b/net/mac80211/ieee80211_i.h
+--- a/net/mac80211/ieee80211_i.h
++++ b/net/mac80211/ieee80211_i.h
+@@ -15,6 +15,7 @@
+ #include <linux/device.h>
+ #include <linux/if_ether.h>
+ #include <linux/interrupt.h>
++#include <linux/percpu.h>
+ #include <linux/list.h>
+ #include <linux/netdevice.h>
+ #include <linux/skbuff.h>
+@@ -40,6 +41,15 @@
+ 
+ struct ieee80211_local;
+ struct ieee80211_mesh_fast_tx;
++
++struct ieee80211_txq_arrival {
++	struct ieee80211_local *local;
++	struct tasklet_struct tasklet;
++	atomic_t acs;
++	atomic64_t immediate;
++	atomic64_t contended;
++	atomic64_t rounds;
++};
+ 
+ /* Maximum number of broadcast/multicast frames to buffer when some of the
+  * associated stations are using power saving. */
+@@ -1655,6 +1665,7 @@
+ 	int sta_generation;
+ 
+ 	struct sk_buff_head pending[IEEE80211_MAX_QUEUES];
++	struct ieee80211_txq_arrival __percpu *txq_arrival;
+ 	struct tasklet_struct aql_txq_tasklet;
+ 	bool aql_wake_disabled;
+ 	struct tasklet_struct tx_pending_tasklet;
+@@ -2329,6 +2340,9 @@
+ void ieee80211_clear_tx_pending(struct ieee80211_local *local);
+ void ieee80211_tx_pending(struct tasklet_struct *t);
+ void ieee80211_aql_wake_txqs(struct tasklet_struct *t);
++void ieee80211_arrival_wake_txqs(struct tasklet_struct *t);
++void ieee80211_try_txq_arrival(struct ieee80211_local *local, u8 ac);
++void ieee80211_stop_txq_arrivals(struct ieee80211_local *local);
+ netdev_tx_t ieee80211_monitor_start_xmit(struct sk_buff *skb,
+ 					 struct net_device *dev);
+ netdev_tx_t ieee80211_subif_start_xmit(struct sk_buff *skb,
+diff --git a/net/mac80211/main.c b/net/mac80211/main.c
+--- a/net/mac80211/main.c
++++ b/net/mac80211/main.c
+@@ -929,6 +929,12 @@
+ 
+ 	local = wiphy_priv(wiphy);
+ 
++	if (ops->txq_push) {
++		local->txq_arrival = alloc_percpu(struct ieee80211_txq_arrival);
++		if (!local->txq_arrival)
++			goto err_free;
++	}
++
+ 	if (sta_info_init(local))
+ 		goto err_free;
+ 
+@@ -1035,6 +1041,19 @@
+ 		skb_queue_head_init(&local->pending[i]);
+ 		atomic_set(&local->agg_queue_stop[i], 0);
+ 	}
++	if (local->txq_arrival) {
++		for_each_possible_cpu(i) {
++			struct ieee80211_txq_arrival *arrival;
++
++			arrival = per_cpu_ptr(local->txq_arrival, i);
++			arrival->local = local;
++			atomic_set(&arrival->acs, 0);
++			atomic64_set(&arrival->immediate, 0);
++			atomic64_set(&arrival->contended, 0);
++			atomic64_set(&arrival->rounds, 0);
++			tasklet_setup(&arrival->tasklet, ieee80211_arrival_wake_txqs);
++		}
++	}
+ 	tasklet_setup(&local->aql_txq_tasklet, ieee80211_aql_wake_txqs);
+ 	tasklet_setup(&local->tx_pending_tasklet, ieee80211_tx_pending);
+ 	tasklet_setup(&local->wake_txqs_tasklet, ieee80211_wake_txqs);
+@@ -1052,6 +1071,7 @@
+ 
+ 	return &local->hw;
+  err_free:
++	free_percpu(local->txq_arrival);
+ 	wiphy_free(wiphy);
+ 	return NULL;
+ }
+@@ -1687,8 +1707,7 @@
+ {
+ 	struct ieee80211_local *local = hw_to_local(hw);
+ 
+-	WRITE_ONCE(local->aql_wake_disabled, true);
+-	tasklet_kill(&local->aql_txq_tasklet);
++	ieee80211_stop_txq_arrivals(local);
+ 	tasklet_kill(&local->tx_pending_tasklet);
+ 	tasklet_kill(&local->tasklet);
+ 
+@@ -1748,8 +1767,7 @@
+ 	struct ieee80211_local *local = hw_to_local(hw);
+ 	enum nl80211_band band;
+ 
+-	WRITE_ONCE(local->aql_wake_disabled, true);
+-	tasklet_kill(&local->aql_txq_tasklet);
++	ieee80211_stop_txq_arrivals(local);
+ 	mutex_destroy(&local->iflist_mtx);
+ 
+ 	idr_for_each(&local->ack_status_frames,
+@@ -1766,6 +1784,7 @@
+ 		kfree(local->hw.wiphy->bands[band]);
+ 	}
+ 
++	free_percpu(local->txq_arrival);
+ 	wiphy_free(local->hw.wiphy);
+ }
+ EXPORT_SYMBOL(ieee80211_free_hw);
+diff --git a/net/mac80211/util.c b/net/mac80211/util.c
+--- a/net/mac80211/util.c
++++ b/net/mac80211/util.c
+@@ -305,13 +305,13 @@
+ 	}
+ }
+ 
+-static void ieee80211_handle_wake_tx_queue_ac(struct ieee80211_local *local,
+-					      u8 ac, bool completion)
++static void ieee80211_txq_drain_ac(struct ieee80211_local *local,
++				   u8 ac, bool completion)
+ {
+ 	struct ieee80211_hw *hw = &local->hw;
+ 	struct ieee80211_txq *queue;
+ 
+-	spin_lock(&local->handle_wake_tx_queue_lock);
++	lockdep_assert_held(&local->handle_wake_tx_queue_lock);
+ 
+ 	ieee80211_txq_schedule_start(hw, ac);
+ 	while ((queue = ieee80211_next_txq(hw, ac))) {
+@@ -336,6 +336,13 @@
+ 		ieee80211_return_txq(hw, queue, false);
+ 	}
+ 	ieee80211_txq_schedule_end(hw, ac);
++}
++
++static void ieee80211_handle_wake_tx_queue_ac(struct ieee80211_local *local,
++					      u8 ac, bool completion)
++{
++	spin_lock(&local->handle_wake_tx_queue_lock);
++	ieee80211_txq_drain_ac(local, ac, completion);
+ 	spin_unlock(&local->handle_wake_tx_queue_lock);
+ }
+ 
+@@ -346,6 +353,70 @@
+ 	ieee80211_handle_wake_tx_queue_ac(hw_to_local(hw), txq->ac, false);
+ }
+ EXPORT_SYMBOL(ieee80211_handle_wake_tx_queue);
++
++/*
++ * Ordinary fast-path data has already been enqueued and scheduled.
++ * Drain immediately on the ingress CPU when the scheduler is free.
++ * On contention, never spin per arrival: publish a retry on the local
++ * tasklet even if the current owner might already consume the queue.
++ * The retry covers the race where that owner ends its scheduling round
++ * before seeing the newly scheduled TXQ.
++ */
++void ieee80211_try_txq_arrival(struct ieee80211_local *local, u8 ac)
++{
++	struct ieee80211_txq_arrival *arrival;
++
++	rcu_read_lock();
++	if (!READ_ONCE(local->aql_wake_disabled)) {
++		arrival = this_cpu_ptr(local->txq_arrival);
++		if (spin_trylock(&local->handle_wake_tx_queue_lock)) {
++			atomic64_inc(&arrival->immediate);
++			ieee80211_txq_drain_ac(local, ac, false);
++			spin_unlock(&local->handle_wake_tx_queue_lock);
++		} else {
++			atomic64_inc(&arrival->contended);
++			atomic_or(BIT(ac), &arrival->acs);
++			tasklet_schedule(&arrival->tasklet);
++		}
++	}
++	rcu_read_unlock();
++}
++
++void ieee80211_arrival_wake_txqs(struct tasklet_struct *t)
++{
++	struct ieee80211_txq_arrival *arrival = from_tasklet(arrival, t, tasklet);
++	struct ieee80211_local *local = arrival->local;
++	unsigned int acs;
++	u8 ac;
++
++	rcu_read_lock();
++	if (!READ_ONCE(local->aql_wake_disabled)) {
++		acs = atomic_xchg(&arrival->acs, 0);
++		if (acs)
++			atomic64_inc(&arrival->rounds);
++		for (ac = 0; ac < IEEE80211_NUM_ACS; ac++)
++			if (acs & BIT(ac))
++				ieee80211_handle_wake_tx_queue_ac(local, ac, true);
++	}
++	rcu_read_unlock();
++}
++
++void ieee80211_stop_txq_arrivals(struct ieee80211_local *local)
++{
++	int cpu;
++
++	WRITE_ONCE(local->aql_wake_disabled, true);
++	/* Prevent a scheduler from publishing work after tasklet_kill(). */
++	synchronize_rcu();
++	if (local->txq_arrival)
++		for_each_possible_cpu(cpu) {
++			struct ieee80211_txq_arrival *arrival;
++
++			arrival = per_cpu_ptr(local->txq_arrival, cpu);
++			tasklet_kill(&arrival->tasklet);
++		}
++	tasklet_kill(&local->aql_txq_tasklet);
++}
+ 
+ void ieee80211_aql_wake_txqs(struct tasklet_struct *t)
+ {
+diff --git a/net/mac80211/sta_info.c b/net/mac80211/sta_info.c
+--- a/net/mac80211/sta_info.c
++++ b/net/mac80211/sta_info.c
+@@ -2709,9 +2709,12 @@
+ 
+ 		ieee80211_aql_update_pending_airtime(local, owner, ac,
+ 						     airtime, true, mcast);
+-		if (wake && local->ops->wake_tx_queue == ieee80211_handle_wake_tx_queue &&
+-		    !READ_ONCE(local->aql_wake_disabled))
+-			tasklet_schedule(&local->aql_txq_tasklet);
++		if (wake && local->ops->wake_tx_queue == ieee80211_handle_wake_tx_queue) {
++			rcu_read_lock();
++			if (!READ_ONCE(local->aql_wake_disabled))
++				tasklet_schedule(&local->aql_txq_tasklet);
++			rcu_read_unlock();
++		}
+ put:
+ 		ieee80211_tx_aql_put_many(owner, n);
+ 		entries += n;
+diff --git a/net/mac80211/driver-ops.h b/net/mac80211/driver-ops.h
+--- a/net/mac80211/driver-ops.h
++++ b/net/mac80211/driver-ops.h
+@@ -1376,8 +1376,8 @@
+ 	trace_drv_return_void(local);
+ }
+ 
+-static inline void drv_wake_tx_queue(struct ieee80211_local *local,
+-				     struct txq_info *txq)
++static inline void drv_wake_tx_queue_mode(struct ieee80211_local *local,
++					  struct txq_info *txq, bool try_wake)
+ {
+ 	struct ieee80211_sub_if_data *sdata = vif_to_sdata(txq->txq.vif);
+ 
+@@ -1391,7 +1391,16 @@
+ 		return;
+ 
+ 	trace_drv_wake_tx_queue(local, sdata, txq);
+-	local->ops->wake_tx_queue(&local->hw, &txq->txq);
++	if (try_wake)
++		ieee80211_try_txq_arrival(local, txq->txq.ac);
++	else
++		local->ops->wake_tx_queue(&local->hw, &txq->txq);
++}
++
++static inline void drv_wake_tx_queue(struct ieee80211_local *local,
++				     struct txq_info *txq)
++{
++	drv_wake_tx_queue_mode(local, txq, false);
+ }
+ 
+ static inline void schedule_and_wake_txq(struct ieee80211_local *local,
+diff --git a/net/mac80211/tx.c b/net/mac80211/tx.c
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -1775,6 +1775,48 @@
+ 	spin_unlock_bh(&fq->lock);
+ }
+ 
++/*
++ * Only ordinary fast-path data may avoid a contended scheduler wake.
++ * Native fast TX is important on devices without firmware 802.3 encap.
++ * Keep status, control, PS, explicitly ordered and off-channel frames
++ * synchronous; the retry drain rechecks station lifetime.
++ */
++static bool ieee80211_txq_try_arrival(struct ieee80211_local *local,
++				      struct sta_info *sta, struct sk_buff *skb)
++{
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	struct ieee80211_hdr *hdr = (void *)skb->data;
++
++	if (!local->txq_arrival || !sta || !in_serving_softirq())
++		return false;
++
++	if (info->flags & (IEEE80211_TX_CTL_REQ_TX_STATUS |
++			   IEEE80211_TX_CTL_CLEAR_PS_FILT |
++			   IEEE80211_TX_CTL_SEND_AFTER_DTIM |
++			   IEEE80211_TX_CTL_INJECTED |
++			   IEEE80211_TX_CTL_RATE_CTRL_PROBE |
++			   IEEE80211_TX_INTFL_OFFCHAN_TX_OK |
++			   IEEE80211_TX_INTFL_RETRIED |
++			   IEEE80211_TX_CTL_NO_PS_BUFFER |
++			   IEEE80211_TX_INTFL_RETRANSMISSION |
++			   IEEE80211_TX_INTFL_MLME_CONN_TX |
++			   IEEE80211_TX_INTFL_NL80211_FRAME_TX |
++			   IEEE80211_TX_CTL_TX_OFFCHAN |
++			   IEEE80211_TX_STATUS_EOSP))
++		return false;
++
++	if (info->control.flags & (IEEE80211_TX_CTRL_PORT_CTRL_PROTO |
++				   IEEE80211_TX_CTRL_PS_RESPONSE |
++				   IEEE80211_TX_CTRL_RATE_INJECT |
++				   IEEE80211_TX_CTRL_DONT_REORDER |
++				   IEEE80211_TX_CTRL_DONT_USE_RATE_MASK))
++		return false;
++
++	return info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP ||
++	       ((info->control.flags & IEEE80211_TX_CTRL_FAST_XMIT) &&
++		ieee80211_is_data_present(hdr->frame_control));
++}
++
+ static bool ieee80211_queue_skb(struct ieee80211_local *local,
+ 				struct ieee80211_sub_if_data *sdata,
+ 				struct sta_info *sta,
+@@ -1782,6 +1824,7 @@
+ {
+ 	struct ieee80211_vif *vif;
+ 	struct txq_info *txqi;
++	bool try_wake;
+ 
+ 	if (sdata->vif.type == NL80211_IFTYPE_MONITOR)
+ 		return false;
+@@ -1796,9 +1839,11 @@
+ 	if (!txqi)
+ 		return false;
+ 
++	try_wake = ieee80211_txq_try_arrival(local, sta, skb);
+ 	ieee80211_txq_enqueue(local, txqi, skb);
+ 
+-	schedule_and_wake_txq(local, txqi);
++	ieee80211_schedule_txq(&local->hw, &txqi->txq);
++	drv_wake_tx_queue_mode(local, txqi, try_wake);
+ 
+ 	return true;
+ }
+diff --git a/net/mac80211/debugfs.c b/net/mac80211/debugfs.c
+--- a/net/mac80211/debugfs.c
++++ b/net/mac80211/debugfs.c
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include <linux/debugfs.h>
++#include <linux/seq_file.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/vmalloc.h>
+ #include "ieee80211_i.h"
+@@ -666,6 +667,27 @@
+ DEBUGFS_DEVSTATS_FILE(dot11FCSErrorCount);
+ DEBUGFS_DEVSTATS_FILE(dot11RTSSuccessCount);
+ 
++static int txq_trywake_show(struct seq_file *m, void *data)
++{
++	struct ieee80211_local *local = m->private;
++	int cpu;
++
++	if (!local->txq_arrival)
++		return 0;
++
++	for_each_possible_cpu(cpu) {
++		struct ieee80211_txq_arrival *arrival;
++
++		arrival = per_cpu_ptr(local->txq_arrival, cpu);
++		seq_printf(m, "%d %lld %lld %lld\n", cpu,
++			   atomic64_read(&arrival->immediate),
++			   atomic64_read(&arrival->contended),
++			   atomic64_read(&arrival->rounds));
++	}
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(txq_trywake);
++
+ void debugfs_hw_add(struct ieee80211_local *local)
+ {
+ 	struct dentry *phyd = local->hw.wiphy->debugfsdir;
+@@ -691,6 +713,9 @@
+ 	DEBUGFS_ADD_MODE(force_tx_status, 0600);
+ 	DEBUGFS_ADD_MODE(aql_enable, 0600);
+ 	DEBUGFS_ADD(aql_pending);
++	if (local->txq_arrival)
++		debugfs_create_file("txq_trywake", 0400, phyd, local,
++				    &txq_trywake_fops);
+ 	DEBUGFS_ADD_MODE(aqm, 0600);
+ 
+ 	DEBUGFS_ADD_MODE(airtime_flags, 0600);

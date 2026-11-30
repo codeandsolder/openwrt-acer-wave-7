@@ -362,6 +362,8 @@ def read_run(path, band):
             phases[mode]['softnet'] = extra['rps']['cpus']
         if "txq_arrival" in extra:
             phases[mode]["txq_arrival"] = extra["txq_arrival"]
+        if "txq_trywake" in extra:
+            phases[mode]["txq_trywake"] = extra["txq_trywake"]
         if lab_before:
             phases[mode]['lab_reo_hash'] = lab_hash.delta(lab_before, lab_after)
             identity[f'lab_reo_hash_{mode}'] = True

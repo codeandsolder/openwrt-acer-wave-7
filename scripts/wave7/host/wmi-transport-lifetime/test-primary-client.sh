@@ -570,6 +570,10 @@ snapshot_load(){
             echo ==== TXQ_ARRIVAL
             cat /sys/kernel/debug/ieee80211/phy0/txq_arrival
         fi
+        if [ -e /sys/kernel/debug/ieee80211/phy0/txq_trywake ]; then
+            echo ==== TXQ_TRYWAKE
+            cat /sys/kernel/debug/ieee80211/phy0/txq_trywake
+        fi
         for f in /sys/kernel/debug/ath12k/*/device_dp_stats; do
             echo ==== \"\$f\"
             read_debugfs \"\$f\"

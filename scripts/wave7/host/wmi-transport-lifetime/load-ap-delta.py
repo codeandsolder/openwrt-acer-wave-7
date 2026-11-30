@@ -391,6 +391,9 @@ def parse(text):
     extra = {}
     if "TXQ_ARRIVAL" in sections_:
         extra["txq_arrival"] = parse_txq_arrival(sections_["TXQ_ARRIVAL"], cpus)
+    if "TXQ_TRYWAKE" in sections_:
+        require("TXQ_ARRIVAL" not in sections_, "mixed TXQ wake experiments")
+        extra["txq_trywake"] = parse_txq_trywake(sections_["TXQ_TRYWAKE"], cpus)
     if steering := rps.snapshot(sections_):
         extra["rps"] = steering
     if mon := parse_monitor_refill(radio):
@@ -513,29 +516,58 @@ def cpu_cost(cpu_ticks, station, elapsed_s):
     }
 
 
-def parse_txq_arrival(lines, cpus):
+def parse_txq_counters(lines, cpus, fields, deferred):
     result = {}
+    pattern = re.compile(r"(\d+)" + r" (\d+)" * len(fields))
     for line in lines:
-        match = re.fullmatch(r"(\d+) (\d+) (\d+)", line)
-        require(match, "invalid TXQ arrival counter")
-        cpu, arrivals, rounds = map(int, match.groups())
-        require(cpu not in result and rounds <= arrivals, "invalid TXQ arrival CPU/counters")
-        result[cpu] = dict(arrivals=arrivals, rounds=rounds)
-    require(set(result) == set(cpus), "TXQ arrival CPU closure mismatch")
+        match = pattern.fullmatch(line)
+        require(match, "invalid TXQ wake counter")
+        cpu, *values = map(int, match.groups())
+        counters = dict(zip(fields, values))
+        require(cpu not in result and counters["rounds"] <= counters[deferred],
+                "invalid TXQ wake CPU/counters")
+        result[cpu] = counters
+    require(set(result) == set(cpus), "TXQ wake CPU closure mismatch")
+    return result
+
+
+def parse_txq_arrival(lines, cpus):
+    return parse_txq_counters(lines, cpus, ("arrivals", "rounds"), "arrivals")
+
+
+def parse_txq_trywake(lines, cpus):
+    return parse_txq_counters(lines, cpus, ("immediate", "contended", "rounds"), "contended")
+
+
+def txq_counter_delta(before, after):
+    require(before.keys() == after.keys(), "TXQ wake CPU closure changed")
+    result = {}
+    for cpu, old in before.items():
+        new = after[cpu]
+        require(old.keys() == new.keys() and all(new[k] >= old[k] for k in old),
+                "TXQ wake counter reset/schema change")
+        result[cpu] = {k: new[k] - old[k] for k in old}
     return result
 
 
 def txq_arrival_delta(before, after):
-    require(before.keys() == after.keys(), "TXQ arrival CPU closure changed")
-    result = {}
-    for cpu, old in before.items():
-        new = after[cpu]
-        require(all(new[k] >= old[k] for k in old), "TXQ arrival counter reset")
-        result[cpu] = {k: new[k] - old[k] for k in old}
+    result = txq_counter_delta(before, after)
     arrivals = sum(v["arrivals"] for v in result.values())
     rounds = sum(v["rounds"] for v in result.values())
     return dict(cpus=result, arrivals=arrivals, rounds=rounds,
                 arrivals_per_round=arrivals / rounds if rounds else None)
+
+
+def txq_trywake_delta(before, after):
+    result = txq_counter_delta(before, after)
+    immediate = sum(v["immediate"] for v in result.values())
+    contended = sum(v["contended"] for v in result.values())
+    rounds = sum(v["rounds"] for v in result.values())
+    arrivals = immediate + contended
+    return dict(cpus=result, immediate=immediate, contended=contended, rounds=rounds,
+                arrivals=arrivals,
+                contention_fraction=contended / arrivals if arrivals else None,
+                contended_per_round=contended / rounds if rounds else None)
 
 
 def compare(before, after):
@@ -554,6 +586,8 @@ def compare(before, after):
     extra = {}
     if "txq_arrival" in a["extra"]:
         extra["txq_arrival"] = txq_arrival_delta(a["extra"]["txq_arrival"], b["extra"]["txq_arrival"])
+    if "txq_trywake" in a["extra"]:
+        extra["txq_trywake"] = txq_trywake_delta(a["extra"]["txq_trywake"], b["extra"]["txq_trywake"])
     if "rps" in a["extra"]:
         extra["rps"] = rps.delta(a["extra"]["rps"], b["extra"]["rps"])
     if "channel_survey" in a["extra"]:
