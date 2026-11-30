@@ -268,13 +268,23 @@ for (let path in glob(`${dt}/*/phandle`, `${dt}/*/*/phandle`)) {
 }
 
 // Interrupts of a PCI device, or of a device tree node wired to a GIC
-function dev_irqs(path)
+function dev_irqs(dev)
 {
-	let irqs = map(glob(`${path}/msi_irqs/*`), (v) => basename(v));
-	if (length(irqs) > 0)
-		return irqs;
+	let node = realpath(`${dev.path}/of_node`);
+	let irqs = [];
 
-	let node = realpath(`${path}/of_node`);
+	// qcom_ppe owns the Ethernet netdevices, but its EDMA interrupt
+	// controller resources are on the ethernet-dma child node. The
+	// parent has no interrupts property. Do not treat other children
+	// (ports, PHYs, etc.) as the device's receive interrupt source.
+	if (dev.driver == "qcom_ppe")
+		node = node ? realpath(`${node}/ethernet-dma`) : null;
+	else {
+		irqs = map(glob(`${dev.path}/msi_irqs/*`), (v) => basename(v));
+		if (length(irqs) > 0)
+			return irqs;
+	}
+
 	let spec = node ? readfile(`${node}/interrupts`) : null;
 	if (!spec || length(spec) % 12)
 		return [];
@@ -303,12 +313,17 @@ function dev_irqs(path)
 
 // CPUs the receive interrupts of a device are pinned to; transmit
 // completions do not say where received packets are handled
-function dev_irq_cpus(path)
+function dev_irq_cpus(dev)
 {
 	let pinned = {};
-	for (let irq in dev_irqs(path)) {
+	for (let irq in dev_irqs(dev)) {
 		let name = readfile(`/sys/kernel/irq/${irq}/actions`) ?? "";
-		if (match(name, /tx/i) && !match(name, /rx/i))
+		// EDMA's misc and TX completion IRQs do not poll RX rings.
+		if (dev.driver == "qcom_ppe") {
+			if (!match(trim(name), /^rxdesc_[0-9]+$/))
+				continue;
+		}
+		else if (match(name, /tx/i) && !match(name, /rx/i))
 			continue;
 
 		let cpu = trim(readfile(`/proc/irq/${irq}/effective_affinity_list`));
@@ -323,7 +338,7 @@ function assign_dev_cpu(dev) {
 		length(dev.rx_tasks) > 1)
 		return assign_dev_queues_cpu(dev);
 
-	let irq_cpus = dev_irq_cpus(dev.path);
+	let irq_cpus = dev_irq_cpus(dev);
 
 	// Hardware RSS with a softirq NAPI per queue or ring already spreads
 	// the load over every CPU when the interrupts are spread too, and
