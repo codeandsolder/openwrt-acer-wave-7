@@ -93,7 +93,7 @@ def clock_pair(line, kind):
     return max(0, b-c), b-a, b
 
 
-def parse(profile, header, samples, symbols, boot, intervals, count):
+def parse(profile, header, samples, symbols, boot, intervals, count, resolver=None):
     lines = profile.splitlines()
     require(len(lines) == 5 and lines[-1] == 'PERF_END rc=0', 'incomplete perf profile')
     begin = re.fullmatch(r'PERF_READY boot=([0-9a-f-]{36}) uptime=(\d+\.\d{2}) period=5000000', lines[1])
@@ -131,7 +131,7 @@ def parse(profile, header, samples, symbols, boot, intervals, count):
             return UNRESOLVED, 'unknown_symbol_or_dso'
         if offset > ip or ip - offset not in entries[owner, name]:
             return UNRESOLVED, 'symbol_address_mismatch'
-        return owner, name
+        return resolver(ip, name, owner) if resolver else (owner, name)
     phases = {}
     for mode, (a, b) in intervals.items():
         lo, hi = ns(a) + NS//100, ns(b)
