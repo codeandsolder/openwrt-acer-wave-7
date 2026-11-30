@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "PROFILED_MODULE_AB_FAIL $*" >&2; exit 1; }
-[[ $# -ge 4 ]] || fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT [--tso] [--loads=default|irq|both] [--irq-plan=spread|reo-all|reo2|tx0|reo-tx] [--flow-plan=a|b] [--require-reo-seed=SHA256] [--require-ppe-seed=HEX32] [--resume-restore PRIOR_OUTPUT]'
+[[ $# -ge 4 ]] || fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT [--tso] [--loads=default|irq|both] [--irq-plan=spread|reo-all|reo2|tx0|reo-tx] [--flow-plan=a|b] [--require-reo-seed=SHA256] [--require-ppe-seed=HEX32] [--resume-restore PRIOR_OUTPUT | --reuse-control PRIOR_OUTPUT]'
 candidate=$(realpath -e "$1")
 parent=$(realpath -e "$2")
 prev=$(realpath -e "$3")
@@ -18,6 +18,7 @@ flow_plan=a
 reo_seed=''
 ppe_seed=''
 resume=''
+reuse=''
 while (( $# )); do
     case "$1" in
         --loads=default|--loads=irq|--loads=both) loads=${1#*=} ;;
@@ -27,10 +28,14 @@ while (( $# )); do
         --require-reo-seed=*) reo_seed=${1#*=}; [[ $reo_seed =~ ^[0-9a-f]{64}$ ]] || fail 'REO seed pin' ;;
         --require-ppe-seed=*) ppe_seed=${1#*=}; [[ $ppe_seed =~ ^[0-9a-f]{8}$ ]] || fail 'PPE seed pin' ;;
         --resume-restore) (( $# >= 2 )) || fail 'missing resume output'; resume=$(realpath -e "$2"); shift ;;
+        --reuse-control) (( $# >= 2 )) || fail 'missing prior output'; reuse=$(realpath -e "$2"); shift ;;
         *) fail "unknown option $1" ;;
     esac
     shift
 done
+[[ -z $resume || -z $reuse ]] || fail 'restore resume and control reuse are exclusive'
+[[ -z $reuse || ( -n $reo_seed && -n $ppe_seed && $a_mode == --single-link ) ]] ||
+    fail 'control reuse requires both seed pins and non-TSO loads'
 irq_mode=--irq-diagnostic
 [[ $irq_plan == spread ]] || irq_mode="--irq-diagnostic=$irq_plan"
 case "$loads" in
@@ -141,7 +146,18 @@ if [[ -n "$resume" ]]; then
     run=$prev
     rc=0
 else
-    load_selected "$prev" a
+    if [[ -n $reuse ]]; then
+        uv run --offline --no-project python -B "$h/reuse-module-control.py" "$reuse" "$prev" "$candidate" "$out/contrast-plan.json" "$band" > "$out/reused-control.json"
+        for profile in "${profiles[@]}"; do
+            case_path=$(jq -er --arg profile "$profile" '.controls[$profile]' "$out/reused-control.json")
+            [[ "$case_path" == "$prev"/client-ab-* && $(cat "$case_path/status") == exit=0 ]] || fail 'reused control provenance'
+            printf '%s\n' "$case_path" > "$out/a-$profile-dir.txt"
+        done
+    else
+        load_selected "$prev" a
+    fi
+    # The independent supervisor still verifies the live predecessor boot,
+    # image, health and runtime module closure before any candidate flash.
     bash "$t" --run-native "$candidate" "$parent" "$prev" | tee "$out/candidate-native.log"
     run=$(sed -n 's/^RUN_DIR=//p' "$out/candidate-native.log" | tail -1)
     [[ "$run" == "$candidate"/runs/native-* && $(cat "$run/status") == SOAK_PASS ]] || fail 'candidate soak'

@@ -22,6 +22,7 @@ for selection in default irq both; do
         b_mode=--single-link
         irq_mode=--irq-diagnostic=reo-all
         resume=''
+        reuse=''
         t=fixture/native
         h=fixture
         uv(){

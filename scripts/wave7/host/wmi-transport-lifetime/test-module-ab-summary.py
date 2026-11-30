@@ -137,3 +137,51 @@ with tempfile.TemporaryDirectory() as td:
         for edge,left,right in s['EDGES']:
             (d/f'{edge}.json').write_text(json.dumps(compare(same[left],same[right],compare_aql_limit=edge!='drift')))
 print('AQL_AB_SUMMARY_PASS exact policy, same boot/image, three edge qualification and latency')
+
+# Immediate chaining must not silently reuse a stale or unrelated control.
+from datetime import datetime,timedelta,timezone
+reuse=runpy.run_path(str(root/'reuse-module-control.py'))['controls']
+now=datetime.now(timezone.utc)
+with tempfile.TemporaryDirectory() as td:
+    lab=Path(td)
+    parent=lab/'parent'
+    previous=lab/'previous'
+    candidate=lab/'next'
+    candidate.mkdir()
+    prior=previous/'harness-verification'/'complete'
+    prior.mkdir(parents=True)
+    before=parent/'runs'/'native-a'
+    restored=parent/'runs'/'native-a2'
+    old=previous/'runs'/'native-b'
+    fixtures=copy.deepcopy(runs)
+    for name,p in (('a',before),('b',old),('a2',restored)):
+        c=p/'client-ab-fixture'
+        c.mkdir(parents=True)
+        (p/'status').write_text('SOAK_PASS\n')
+        fixtures[name]['path']=str(c)
+        (prior/f'{name}-spread-dir.txt').write_text(str(c)+'\n')
+    reuse_plan=plan|dict(a_mode='--single-link',b_mode='--single-link')
+    (prior/'contrast-plan.json').write_text(json.dumps(reuse_plan))
+    (prior/'wrapper.log').write_text(f'PROFILED_MODULE_AB_COMPLETE {now.isoformat()}\n')
+    (prior/'restored-run.txt').write_text(str(restored)+'\n')
+    (prior/'candidate-run.txt').write_text(str(old)+'\n')
+    (prior/'summary-spread.json').write_text('{}')
+    for edge,left,right in s['EDGES']:
+        (prior/f'{edge}-spread.json').write_text(json.dumps(compare(fixtures[left],fixtures[right],
+                   require_reo_seed=seed,require_ppe_seed=ppe['seed'])))
+    def read_run(path,band):
+        assert band=='6'
+        return next(r for r in fixtures.values() if r['path']==str(path))
+    def run(**kwargs):
+        return reuse(**(dict(prior=prior,parent_run=restored,candidate=candidate,plan=reuse_plan,
+                            band='6',now=now,read_run=read_run)|kwargs))
+    assert run()['controls']=={'spread':fixtures['a2']['path']}
+    reject(lambda:run(now=now+timedelta(seconds=301)))
+    reject(lambda:run(now=now-timedelta(seconds=1)))
+    reject(lambda:run(parent_run=before))
+    reject(lambda:run(candidate=previous))
+    reject(lambda:run(plan=reuse_plan|{'flow_plan':'b'}))
+    reject(lambda:run(read_run=lambda p,b:read_run(p,b)|{'image_sha256':'changed'}))
+    (prior/'wrapper.log').write_text('failed\n')
+    reject(run)
+print('MODULE_CONTROL_REUSE_PASS live predecessor provenance, fresh complete plan, all raw seals requalified')
