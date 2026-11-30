@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Wave7 lab PPE register readback and EDMA descriptor distribution."""
+import argparse
 import hashlib
 import json
+from pathlib import Path
 import re
 
 
@@ -67,3 +69,27 @@ def delta(a, b):
     return dict(identity=a['identity'], rings=rings, descriptors=total,
                 ring_shares=shares, dominant_share=max(shares.values()) if total else None,
                 effective_rings=1 / sum(x*x for x in shares.values()) if total else None)
+
+
+def preflight(lines, boot, seed):
+    require(re.fullmatch(r'[0-9a-f]{8}', seed) and
+            re.fullmatch(r'[0-9a-f-]{36}', boot), 'invalid PPE preflight pins')
+    require(len(lines) > 2 and lines[0] == lines[-1] == boot,
+            'PPE preflight boot mismatch')
+    witness = parse(lines[1:-1])['identity']
+    require(witness['seed'] == seed, 'required PPE seed not read back')
+    return witness
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('capture', type=Path)
+    parser.add_argument('--boot', required=True)
+    parser.add_argument('--seed', required=True)
+    args = parser.parse_args()
+    print(json.dumps(preflight(args.capture.read_text().splitlines(),
+                               args.boot, args.seed), indent=2))
+
+
+if __name__ == '__main__':
+    main()

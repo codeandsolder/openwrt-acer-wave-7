@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "BAND_LOAD_FAIL $*" >&2; exit 1; }
-[[ $# -ge 2 && $# -le 4 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic[=reo2|tx0|reo-all|reo-tx] | --edma-tx-diagnostic | --completion-affinity-both | --pmu-diagnostic | --perf-diagnostic | --perf-irq-diagnostic[=reo2|tx0|reo-all|reo-tx]] [--flow-plan=a|--flow-plan=b]'
+[[ $# -ge 2 && $# -le 5 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic[=reo2|tx0|reo-all|reo-tx] | --edma-tx-diagnostic | --completion-affinity-both | --pmu-diagnostic | --perf-diagnostic | --perf-irq-diagnostic[=reo2|tx0|reo-all|reo-tx]] [--flow-plan=a|--flow-plan=b] [--require-ppe-seed=HEX32]'
 run=$(realpath -e "$1")
 base=$(dirname "$(dirname "$run")")
 out=$(realpath -m "$2")
@@ -18,9 +18,14 @@ tso_payload=none
 rps_mask=none
 profile_args=()
 flow_plan=a
-if [[ $# == 4 ]]; then
+ppe_seed=''
+if [[ $# -ge 4 ]]; then
     [[ $4 == --flow-plan=a || $4 == --flow-plan=b ]] || fail 'flow plan'
     flow_plan=${4#--flow-plan=}
+fi
+if [[ $# == 5 ]]; then
+    [[ $5 =~ ^--require-ppe-seed=([a-f0-9]{8})$ ]] || fail 'PPE seed pin'
+    ppe_seed=${BASH_REMATCH[1]}
 fi
 if [[ $# -ge 3 ]]; then
     if [[ $3 == --rate-diagnostic ]]; then
@@ -122,6 +127,26 @@ attest_netifd_scripts(){
 
 attest_module_closure
 attest_netifd_scripts
+if [[ -n $ppe_seed ]]; then
+    boot=$(sed -n 's/^boot=//p' "$run/last-state.txt")
+    [[ $boot =~ ^[0-9a-f-]{36}$ ]] || fail 'boot identity'
+    remote 'set -eu
+        cat /proc/sys/kernel/random/boot_id
+        cat /sys/kernel/debug/ppe/lab_rss
+        cat /proc/sys/kernel/random/boot_id' > "$out/ppe-rss-preflight.txt" ||
+        fail 'PPE RSS register readback'
+    uv run --offline --no-project python -B "$h/wmi-transport-lifetime/ppe-rss.py" \
+        "$out/ppe-rss-preflight.txt" --boot "$boot" --seed "$ppe_seed" > "$out/ppe-rss-preflight.json" ||
+        fail 'PPE RSS preflight qualification'
+    echo "PPE_RSS_PREFLIGHT_PASS $(date -Is)"
+fi
+attest_ppe_load(){
+    if [[ -n $ppe_seed ]]; then
+        jq -e --slurpfile witness "$out/ppe-rss-preflight.json" \
+            '.identity.ppe_rss_witness == $witness[0]' "$1" >/dev/null ||
+            fail 'PPE RSS changed or missing during load'
+    fi
+}
 attest(){
     remote 'set -e
       iw dev ap-mld0 info
@@ -213,6 +238,7 @@ for id in "${ids[@]}"; do
         (cd "$a"; sha256sum -c SHA256SUMS >/dev/null) || fail 'resume case seal'
         uv run --offline --no-project python -B "$h/wmi-transport-lifetime/compare-load.py" --band "$select_band" --describe-run "$a" > "$out/$id-qualified.json"
         jq -e --arg p "$flow_plan" '.identity.flow_plan == $p' "$out/$id-qualified.json" >/dev/null || fail 'resume flow plan'
+        attest_ppe_load "$out/$id-qualified.json"
         printf '%s\n' "$a" > "$out/$id-dir.txt"
         echo "REUSE $id $a"
         echo "QUALIFIED $id $(date -Is)"
@@ -231,6 +257,7 @@ for id in "${ids[@]}"; do
     if [[ $rc != 0 ]]; then echo "UNQUALIFIED $id rc=$rc"; failed+=("$id"); continue; fi
     uv run --offline --no-project python -B "$h/wmi-transport-lifetime/compare-load.py" --band "$select_band" --describe-run "$a" > "$out/$id-qualified.json"
     jq -e --arg p "$flow_plan" '.identity.flow_plan == $p' "$out/$id-qualified.json" >/dev/null || fail 'load flow plan'
+    attest_ppe_load "$out/$id-qualified.json"
     if [[ $tso_payload != none ]]; then
         for family in 4 6; do
             jq -e --arg mode "$tso_payload" '.qualified == true and .mode == $mode' "$a/band-$select_band.tso-v$family.qualified.json" >/dev/null ||

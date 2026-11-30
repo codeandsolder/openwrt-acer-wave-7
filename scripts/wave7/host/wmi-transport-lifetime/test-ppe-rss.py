@@ -73,3 +73,13 @@ rejects(lambda: m.compare(left,right,require_ppe_seed='00000000'))
 right['identity']['ppe_rss_witness']['config_sha256']='bad'
 rejects(lambda: m.compare(left,right))
 print(f'PPE_RSS_SELFTEST_PASS registers_and_rings={len(raw)} negative_inventory={2*len(raw)}')
+
+boot='55bb3216-17e8-4026-b4a8-41c87a74e1c1'
+assert ppe.preflight([boot]+raw+[boot],boot,seed)==a['identity']
+for capture,pin in (([boot]+raw+[boot],'00000000'),
+                    ([boot]+raw+[boot],'not-seed'),
+                    ([boot]+raw,seed),
+                    (['other']+raw+[boot],seed),
+                    ([boot]+raw[:-1]+[boot],seed)):
+    rejects(lambda: ppe.preflight(capture,boot,pin))
+print('PPE_RSS_PREFLIGHT_PASS exact boot/seed/config, five negative cases')

@@ -32,8 +32,9 @@ done
 irq_mode=--irq-diagnostic
 [[ $irq_plan == spread ]] || irq_mode="--irq-diagnostic=$irq_plan"
 seed_args=()
+load_seed_args=()
 [[ -z $reo_seed ]] || seed_args=(--require-reo-seed "$reo_seed")
-[[ -z $ppe_seed ]] || seed_args+=(--require-ppe-seed "$ppe_seed")
+[[ -z $ppe_seed ]] || { seed_args+=(--require-ppe-seed "$ppe_seed"); load_seed_args+=("--require-ppe-seed=$ppe_seed"); }
 plan=$(jq -cn --arg ppe "$ppe_seed" --arg seed "$reo_seed" --arg a "$a_mode" --arg b "$b_mode" --arg irq "$irq_plan" --arg flow "$flow_plan" '{a_mode:$a,b_mode:$b,irq_plan:$irq,flow_plan:$flow,reo_seed:$seed,ppe_seed:$ppe}')
 lab=/home/jan/firmware/wave7/trials
 [[ "$candidate" == "$lab"/* && "$parent" == "$lab"/* && "$candidate" != "$parent" &&
@@ -74,7 +75,7 @@ run_load(){
     local run=$1 tag=$2 mode=$3 base directory case_path
     base=$(dirname "$(dirname "$run")")
     directory="$base/harness-verification/${out##*/}-$tag"
-    bash "$h/run-band-load.sh" "$run" "$directory" "$mode" "--flow-plan=$flow_plan" || return 1
+    bash "$h/run-band-load.sh" "$run" "$directory" "$mode" "--flow-plan=$flow_plan" "${load_seed_args[@]}" || return 1
     rg -q '^BAND_LOAD_COMPLETE ' "$directory/wrapper.log" || return 1
     case_path=$(realpath -e "$(cat "$directory/single-$band-dir.txt")") || return 1
     [[ "$case_path" == "$run"/client-ab-* && $(cat "$case_path/status") == exit=0 ]] || return 1
