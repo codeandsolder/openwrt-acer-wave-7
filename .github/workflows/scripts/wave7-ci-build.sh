@@ -106,20 +106,25 @@ CONFIG
             fi
             check_tree packages-fixed
         fi
-        make target/linux/refresh V=s
-        check_tree qualcommbe-ipq53xx-refreshed
-        # Quilt refresh prepares a patch-editing tree; compile the ordinary
-        # pristine patched kernel, not the quilt-mode work tree.
-        make target/linux/clean
-        build target/compile
+        # Test the actual ordered patch stack on pristine sources. Reject
+        # fuzzy hunks without making unrelated offset-only refreshes fail CI.
+        # Apply the same strict policy to the backports stack, including
+        # kernel-only changes which can affect its exported interfaces.
+        build target/linux/prepare PATCH="patch --fuzz=0"
+        build target/compile PATCH="patch --fuzz=0"
         build package/linux/compile
+        build package/kernel/mac80211/prepare PATCH="patch --fuzz=0"
+        build package/kernel/mac80211/compile PATCH="patch --fuzz=0"
         if TOPDIR="$PWD" make -C target/linux dtb -q >/dev/null 2>&1; then
             build target/linux/dtb
         else
             result=$?
             if (( result == 1 )); then build target/linux/dtb; fi
         fi
-        if [[ "$mode" == packages ]]; then build; fi
+        # Public CI lacks the intentionally private vendor radio payload.
+        # Compile selected packages, but never weaken the image recipe's
+        # firmware verification to synthesize a distributable image.
+        if [[ "$mode" == packages ]]; then build package/compile; fi
         staging_dir/host/bin/ccache -vv --show-stats
         ;;
     *) echo "usage: $0 identity|prepare|validate ..." >&2; exit 2 ;;

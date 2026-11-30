@@ -31,6 +31,13 @@ git commit -qm harness
 bash "$scripts/wave7-ci-plan.sh" "$repo" push '' "$harness_base" "$tmp/plan"
 grep -Fxq mode=none "$tmp/plan"
 test "$key" = "$(bash "$scripts/wave7-toolchain-key.sh" "$repo" "$tmp/config")"
+firmware_base=$(git rev-parse HEAD)
+echo fixture > scripts/wave7/stage-firmware.sh
+git add .
+git commit -qm firmware
+: > "$tmp/plan"
+bash "$scripts/wave7-ci-plan.sh" "$repo" push '' "$firmware_base" "$tmp/plan"
+grep -Fxq mode=packages "$tmp/plan"
 echo change > package/example/Makefile
 git add .
 git commit -qm package

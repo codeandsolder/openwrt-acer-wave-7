@@ -46,7 +46,7 @@ else
                 .github/workflows/wave7-kernel.yml|.github/workflows/scripts/wave7-ci-build.sh|.github/workflows/scripts/wave7-toolchain-key.sh)
                     [[ "$mode" != none ]] || mode=kernel
                     ;;
-                scripts/wave7/*|*.md|.github/*|renovate.json|LICENSE*|COPYING*)
+                scripts/wave7/host/*|*.md|.github/*|renovate.json|LICENSE*|COPYING*)
                     # The independent harness job qualifies lab/tooling changes.
                     ;;
                 config/*|include/*|tools/*|toolchain/*|scripts/*|Makefile|rules.mk|Config.in|feeds.conf.default|target/Makefile|target/toolchain/*|package/Makefile)

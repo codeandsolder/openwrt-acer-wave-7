@@ -48,8 +48,10 @@ endif
 # CMake's compiler-ID probes need the same single managed compiler command
 # as the actual host build. A launcher around an already wrapped staging
 # alias can recursively submit to the shared daemon.
-CMAKE_HOST_C_COMPILER_LAUNCHER:=$(CMAKE_C_COMPILER_LAUNCHER)
-CMAKE_HOST_CXX_COMPILER_LAUNCHER:=$(CMAKE_CXX_COMPILER_LAUNCHER)
+# Keep these defaults recursive: bootstrap tools clear the generic launchers
+# after including cmake.mk, before ccache itself can exist.
+CMAKE_HOST_C_COMPILER_LAUNCHER=$(CMAKE_C_COMPILER_LAUNCHER)
+CMAKE_HOST_CXX_COMPILER_LAUNCHER=$(CMAKE_CXX_COMPILER_LAUNCHER)
 ifneq ($(CONFIG_EXTERNAL_SCCACHE),)
   CMAKE_HOST_C_COMPILER:=$(CCACHE);$(EXTERNAL_SCCACHE_HOST_CC)
   CMAKE_HOST_CXX_COMPILER:=$(CCACHE);$(EXTERNAL_SCCACHE_HOST_CXX)
