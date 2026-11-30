@@ -1,0 +1,16 @@
+{
+  "parent_sha": "48aaec6317fd30053a073353f70d2035371e7de2c650b780cbc669400c8baaf4",
+  "parent_rev": "r0+39019-7b43c595b3-ap-dhcp-guard8",
+  "parent_builder": "7b43c595b31b23da9192f9e6ed628b5e514fdfd5",
+  "fit_sha": "59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e",
+  "kernel": "6.18.64",
+  "modules": {
+    "mac80211.ko": [
+      "0db2c5b24b768805197a37905f36e39d320d9648184f4aa36c642f0a9ae64281",
+      "061aa548ec2e6e5ee9d2293c98c45c446e6dd10dfbd8548d89272764ab7198db"
+    ]
+  },
+  "patch_commit": "c66f0d7b18a9c69ecba3a69fc1ddca9db70f8702",
+  "patch_key": "trial_native_txq_arrival_commit",
+  "filename": "wave7-lab-6g160-native-txq-arrival-sysupgrade.bin"
+}
