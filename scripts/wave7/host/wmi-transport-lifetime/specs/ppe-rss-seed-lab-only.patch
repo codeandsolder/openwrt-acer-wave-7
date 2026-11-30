@@ -1,0 +1,198 @@
+From: Wave7 development
+Subject: net: ppe: pin and observe lab Ethernet RSS placement
+
+Only for immutable Wave7 lab images. Keep production random RSS unchanged.
+Read actual register state and count RX descriptors per reap.
+
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_config.c b/drivers/net/ethernet/qualcomm/ppe/ppe_config.c
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_config.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_config.c
+@@ -2558,7 +2558,8 @@
+ 	struct ppe_rss_hash_cfg hash_cfg;
+ 	int i, ret;
+ 
+-	hash_cfg.hash_seed = get_random_u32();
++	/* Lab-only fixed seed for cross-boot datapath contrasts. */
++	hash_cfg.hash_seed = 0x106fa778;
+ 	hash_cfg.hash_mask = 0xfff;
+ 
+ 	/* Use 5 tuple as RSS hash key for the first fragment of TCP, UDP
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_debugfs.c b/drivers/net/ethernet/qualcomm/ppe/ppe_debugfs.c
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_debugfs.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_debugfs.c
+@@ -14,6 +14,7 @@
+ #include <linux/seq_file.h>
+ 
+ #include "edma.h"
++#include "edma_cfg_rx.h"
+ #include "ppe.h"
+ #include "ppe_config.h"
+ #include "ppe_debugfs.h"
+@@ -848,6 +849,90 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(ppe_port2_mac_regs);
+ 
++/*
++ * Lab-only readback. The seed alone does not establish ring placement:
++ * expose hash mixing, the complete CPU hash profile and queue-to-ring
++ * mapping, then count actual descriptor retirement independently.
++ */
++static int ppe_lab_rss_show(struct seq_file *seq, void *unused)
++{
++	static const struct {
++		const char *name;
++		u32 addr;
++		u32 entries;
++		u32 stride;
++		u32 mask;
++	} groups[] = {
++		{ "v4_mask", PPE_RSS_HASH_MASK_IPV4_ADDR, 1, 0,
++		  PPE_RSS_HASH_MASK_IPV4_HASH_MASK | PPE_RSS_HASH_MASK_IPV4_FRAGMENT },
++		{ "v4_seed", PPE_RSS_HASH_SEED_IPV4_ADDR, 1, 0,
++		  PPE_RSS_HASH_SEED_IPV4_VAL },
++		{ "v4_mix", PPE_RSS_HASH_MIX_IPV4_ADDR, PPE_RSS_HASH_MIX_IPV4_ENTRIES,
++		  PPE_RSS_HASH_MIX_IPV4_INC, PPE_RSS_HASH_MIX_IPV4_VAL },
++		{ "v4_fin", PPE_RSS_HASH_FIN_IPV4_ADDR, PPE_RSS_HASH_FIN_IPV4_ENTRIES,
++		  PPE_RSS_HASH_FIN_IPV4_INC,
++		  PPE_RSS_HASH_FIN_IPV4_INNER | PPE_RSS_HASH_FIN_IPV4_OUTER },
++		{ "v6_mask", PPE_RSS_HASH_MASK_ADDR, 1, 0,
++		  PPE_RSS_HASH_MASK_HASH_MASK | PPE_RSS_HASH_MASK_FRAGMENT },
++		{ "v6_seed", PPE_RSS_HASH_SEED_ADDR, 1, 0, PPE_RSS_HASH_SEED_VAL },
++		{ "v6_mix", PPE_RSS_HASH_MIX_ADDR, PPE_RSS_HASH_MIX_ENTRIES,
++		  PPE_RSS_HASH_MIX_INC, PPE_RSS_HASH_MIX_VAL },
++		{ "v6_fin", PPE_RSS_HASH_FIN_ADDR, PPE_RSS_HASH_FIN_ENTRIES,
++		  PPE_RSS_HASH_FIN_INC, PPE_RSS_HASH_FIN_INNER | PPE_RSS_HASH_FIN_OUTER },
++		{ "hash", PPE_UCAST_HASH_MAP_TBL_ADDR, PPE_QUEUE_HASH_NUM,
++		  PPE_UCAST_HASH_MAP_TBL_INC, PPE_UCAST_HASH_MAP_TBL_HASH },
++	};
++	struct ppe_device *ppe_dev = seq->private;
++	struct edma_ring_info *rx;
++	unsigned int i, j, val, start;
++	int ret;
++
++	if (!edma_ctx || edma_ctx->ppe_dev != ppe_dev)
++		return -ENODEV;
++
++	rx = edma_ctx->hw_info->rx;
++	for (i = 0; i < ARRAY_SIZE(groups); i++) {
++		for (j = 0; j < groups[i].entries; j++) {
++			ret = regmap_read(ppe_dev->regmap,
++					  groups[i].addr + j * groups[i].stride,
++					  &val);
++			if (ret)
++				return ret;
++			seq_printf(seq, "%s %u %08x\n", groups[i].name, j,
++				   val & groups[i].mask);
++		}
++	}
++
++	for (i = 0; i < num_possible_cpus() * EDMA_MAX_PRI_PER_CORE;
++	     i += EDMA_QID2RID_NUM_PER_REG) {
++		ret = regmap_read(ppe_dev->regmap, EDMA_BASE_OFFSET +
++				  EDMA_QID2RID_TABLE_MEM((i + EDMA_RX_QUEUE_START) /
++							EDMA_QID2RID_NUM_PER_REG),
++				  &val);
++		if (ret)
++			return ret;
++		seq_printf(seq, "queue %u %08x\n", i + EDMA_RX_QUEUE_START, val);
++	}
++
++	for (i = 0; i < rx->num_rings; i++) {
++		struct edma_rxdesc_ring *ring = &edma_ctx->rx_rings[i];
++		struct edma_rxdesc_stats *stats = &ring->rxdesc_stats;
++		u64 descriptors, reaps;
++
++		do {
++			start = u64_stats_fetch_begin(&stats->syncp);
++			descriptors = stats->lab_descriptors;
++			reaps = stats->lab_reaps;
++		} while (u64_stats_fetch_retry(&stats->syncp, start));
++
++		seq_printf(seq, "rxdesc %u %llu %llu\n", ring->ring_id,
++			   descriptors, reaps);
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ppe_lab_rss);
++
+ void ppe_debugfs_setup(struct ppe_device *ppe_dev)
+ {
+ 	struct ppe_debugfs_entry *entry;
+@@ -875,6 +960,8 @@
+ 
+ 	debugfs_create_file("port2_mac_regs", 0400, ppe_dev->debugfs_root,
+ 			    ppe_dev, &ppe_port2_mac_regs_fops);
++	debugfs_create_file("lab_rss", 0400, ppe_dev->debugfs_root,
++			    ppe_dev, &ppe_lab_rss_fops);
+ 
+ 	/* TODO: Do we have to be so agressive and remove __all__ debugfs entries? */
+ 	ret = edma_debugfs_setup(ppe_dev);
+diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_rx.h b/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
+@@ -141,12 +141,16 @@
+ 
+ /**
+  * struct edma_rxdesc_stats - RX descriptor ring stats.
++ * @lab_descriptors: Number of retired RX descriptors, including drops
++ * @lab_reaps: Number of reap invocations
+  * @src_port_inval: Invalid source port number
+  * @src_port_inval_type: Source type is not PORT ID
+  * @src_port_inval_netdev: Invalid net device for the source port
+  * @syncp: Synchronization pointer
+  */
+ struct edma_rxdesc_stats {
++	u64 lab_descriptors;
++	u64 lab_reaps;
+ 	u64 src_port_inval;
+ 	u64 src_port_inval_type;
+ 	u64 src_port_inval_netdev;
+diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_rx.c b/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
+@@ -559,6 +559,12 @@
+ 		edma_rx_alloc_buffer_list(rxdesc_ring->rxfill, work_leftover);
+ 	}
+ 
++	/* One update per reap; count descriptors, not reassembled packets. */
++	u64_stats_update_begin(&rxdesc_stats->syncp);
++	rxdesc_stats->lab_descriptors += work_done;
++	rxdesc_stats->lab_reaps++;
++	u64_stats_update_end(&rxdesc_stats->syncp);
++
+ 	return work_done;
+ }
+ 
+diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.h b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.h
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.h
+@@ -47,6 +47,12 @@
+ /* Rx mitigation packet count's maximum value */
+ #define EDMA_RX_MITIGATION_PKT_CNT_MAX	256
+ 
++/* EDMA Queue ID to Ring ID configuration. */
++#define EDMA_QID2RID_NUM_PER_REG	4
++
++/* EDMA Queue ID to Ring ID Table. */
++#define EDMA_QID2RID_TABLE_MEM(q)	(0xb9000 + (0x4 * (q)))
++
+ /* Default bitmap of cores for RPS to ARM cores */
+ #define EDMA_RX_DEFAULT_BITMAP	((1 << EDMA_MAX_CORE) - 1)
+ 
+diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c
+@@ -25,12 +25,6 @@
+ /* Rx EDMA maximum queue supported. */
+ #define EDMA_CPU_PORT_QUEUE_MAX(queue_start)	\
+ 			((queue_start) + (EDMA_MAX_PRI_PER_CORE * num_possible_cpus()) - 1)
+-
+-/* EDMA Queue ID to Ring ID configuration. */
+-#define EDMA_QID2RID_NUM_PER_REG	4
+-
+-/* EDMA Queue ID to Ring ID Table. */
+-#define EDMA_QID2RID_TABLE_MEM(q)	(0xb9000 + (0x4 * (q)))
+ 
+ int rx_queues[] = {0, 8, 16, 24};
+ 

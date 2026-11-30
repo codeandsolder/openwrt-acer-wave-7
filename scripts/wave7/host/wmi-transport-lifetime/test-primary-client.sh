@@ -559,6 +559,10 @@ snapshot_load(){
                 \"\$(cat /proc/irq/\$irq/smp_affinity_list)\" \
                 \"\$(cat /proc/irq/\$irq/effective_affinity_list)\"
         done
+        if [ -e /sys/kernel/debug/ppe/lab_rss ]; then
+            echo ==== PPE_RSS
+            read_debugfs /sys/kernel/debug/ppe/lab_rss
+        fi
         echo ==== CPUFREQ
         for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq; do
             printf '%s ' \"\$f\"

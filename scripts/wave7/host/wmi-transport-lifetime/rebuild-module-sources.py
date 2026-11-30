@@ -27,12 +27,13 @@ def main():
     parser.add_argument('--source', required=True, type=Path, action='append')
     parser.add_argument('--module', required=True, type=Path, action='append', help='module path without suffix')
     parser.add_argument('--jobs', type=int, default=8)
+    parser.add_argument('--openwrt-staging', type=Path, help='exact kernel build toolchain and staging directory')
     a = parser.parse_args()
     sources, modules = set(a.source), set(a.module)
     if len(sources) != len(a.source) or len(modules) != len(a.module):
         raise ValueError('duplicate selected source or module')
     for path in (*sources, *modules):
-        if path.is_absolute() or '..' in path.parts or (path.parts[:4] != ('drivers', 'net', 'wireless', 'ath') and path.parts[:2] != ('net', 'mac80211')):
+        if path.is_absolute() or '..' in path.parts or (path.parts[:4] != ('drivers', 'net', 'wireless', 'ath') and path.parts[:2] != ('net', 'mac80211') and path.parts[:5] != ('drivers','net','ethernet','qualcomm','ppe')):
             raise ValueError(f'invalid module source path: {path}')
     if any(source.suffix not in ('.c','.h') for source in sources) or any(m.suffix for m in modules) or a.jobs < 1:
         raise ValueError('expected C/header source, module without suffix, positive job count')
@@ -85,13 +86,23 @@ def main():
         raise ValueError(f'changed source/header consumers outside selected modules: {sorted(selected-allowed)}')
     print(f'CLOSURE objects={len(selected)} headers={consumers}', flush=True)
     old_symvers = digest(parent / 'Module.symvers')
+    env = os.environ.copy()
+    if a.openwrt_staging:
+        staging = a.openwrt_staging.resolve()
+        toolchains = sorted(staging.glob('toolchain-*/bin'))
+        targets = sorted(staging.glob('target-*'))
+        if len(toolchains) != 1 or len(targets) != 1:
+            raise ValueError('ambiguous OpenWrt toolchain/staging')
+        env['PATH'] = str(toolchains[0]) + ':' + env['PATH']
+        env['STAGING_DIR'] = str(targets[0])
+
     def rebuild(target):
         cmdfile = parent / target.parent / ('.' + target.name + '.cmd')
         cmd = cmdfile.read_text().splitlines()[0].split(':=', 1)[1].strip()
         argv = shlex.split(cmd.replace(str(parent), str(tree)))
         if '-c' in argv and Path(argv[0]).name != 'sccache':
             raise ValueError('compiler must use sccache')
-        subprocess.run(argv, cwd=tree, check=True)
+        subprocess.run(argv, cwd=tree, env=env, check=True)
         print(f'PASS {target}', flush=True)
 
     with ThreadPoolExecutor(max_workers=min(a.jobs,len(selected))) as executor:

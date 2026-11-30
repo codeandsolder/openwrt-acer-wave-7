@@ -38,6 +38,9 @@ rps_spec = importlib.util.spec_from_file_location(
     "rps_profile", Path(__file__).with_name("rps-profile.py"))
 rps = importlib.util.module_from_spec(rps_spec)
 rps_spec.loader.exec_module(rps)
+ppe_spec = importlib.util.spec_from_file_location("ppe_rss", Path(__file__).with_name("ppe-rss.py"))
+ppe_rss = importlib.util.module_from_spec(ppe_spec)
+ppe_spec.loader.exec_module(ppe_rss)
 MODES = ("uplink", "downlink", "bidirectional")
 CPU = re.compile(r"^cpu(\d+)\s+([\d ]+)$")
 IRQ = re.compile(r"^\s*(\d+):\s+(.*)$")
@@ -394,6 +397,8 @@ def parse(text):
     if "TXQ_TRYWAKE" in sections_:
         require("TXQ_ARRIVAL" not in sections_, "mixed TXQ wake experiments")
         extra["txq_trywake"] = parse_txq_trywake(sections_["TXQ_TRYWAKE"], cpus)
+    if "PPE_RSS" in sections_:
+        extra["ppe_rss"] = ppe_rss.parse(sections_["PPE_RSS"])
     if steering := rps.snapshot(sections_):
         extra["rps"] = steering
     if mon := parse_monitor_refill(radio):
@@ -588,6 +593,8 @@ def compare(before, after):
         extra["txq_arrival"] = txq_arrival_delta(a["extra"]["txq_arrival"], b["extra"]["txq_arrival"])
     if "txq_trywake" in a["extra"]:
         extra["txq_trywake"] = txq_trywake_delta(a["extra"]["txq_trywake"], b["extra"]["txq_trywake"])
+    if "ppe_rss" in a["extra"]:
+        extra["ppe_rss"] = ppe_rss.delta(a["extra"]["ppe_rss"], b["extra"]["ppe_rss"])
     if "rps" in a["extra"]:
         extra["rps"] = rps.delta(a["extra"]["rps"], b["extra"]["rps"])
     if "channel_survey" in a["extra"]:

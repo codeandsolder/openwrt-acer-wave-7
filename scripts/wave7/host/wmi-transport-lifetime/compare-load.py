@@ -295,6 +295,7 @@ def read_run(path, band):
     intervals = {}
     group_irqs = None
     edma_irqs = None
+    ppe_witnesses = []
     for mode in load.MODES:
         pre = Path(f'{prefix}.load-{mode}-ap-before.txt').read_text()
         post = Path(f'{prefix}.load-{mode}-ap-after.txt').read_text()
@@ -360,6 +361,10 @@ def read_run(path, band):
         if 'rps' in extra:
             identity[f'rps_{mode}'] = extra['rps']['identity']
             phases[mode]['softnet'] = extra['rps']['cpus']
+        ppe = extra.get("ppe_rss")
+        ppe_witnesses.append(ppe["identity"] if ppe else None)
+        if ppe:
+            phases[mode]["ppe_rss"] = ppe
         if "txq_arrival" in extra:
             phases[mode]["txq_arrival"] = extra["txq_arrival"]
         if "txq_trywake" in extra:
@@ -442,6 +447,10 @@ def read_run(path, band):
                 require(rps_state['devices'].get(dev) == dict.fromkeys(
                     ('0','1','2','3'), {'mask':rps_mask,'flows':0}),
                     'RPS profile differs from measured steering')
+    require(all(w == ppe_witnesses[0] for w in ppe_witnesses),
+            "PPE RSS witness changed or missing between phases")
+    if ppe_witnesses[0] is not None:
+        identity["ppe_rss_witness"] = ppe_witnesses[0]
     return dict(path=str(path), boot=boot, revision=state['rev'], image_sha256=manifest['image_sha256'],
                 identity=identity, phases=phases, irq_profile=applied, rps_profile=rps_mask, edma_tx_profile=edma_applied)
 
@@ -507,7 +516,21 @@ def retirement_summary(tx_delta):
                            rings={r: summary((r,)) for r in sorted(rings)})
     return result
 
-def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=False, compare_rps=False, compare_edma_tx=False, require_reo_seed=None):
+def ethernet_rps_off(run):
+    states = [run['identity'].get(f'rps_{mode}') for mode in load.MODES]
+    return all(state and state['sock_flow_entries'] == 0 and
+               all(set(state['devices'].get(dev, {})) == {'0', '1', '2', '3'} and
+                   all(q == {'mask': 0, 'flows': 0} for q in state['devices'][dev].values())
+                   for dev in ('lan', 'switch')) for state in states)
+
+
+def check_ppe_seed(run, seed):
+    witness = run['identity'].get('ppe_rss_witness')
+    require(re.fullmatch(r'[0-9a-f]{8}', seed) and witness and witness['seed'] == seed,
+            'required PPE RSS register seed not attested')
+
+
+def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=False, compare_rps=False, compare_edma_tx=False, require_reo_seed=None, require_ppe_seed=None):
     seeds = [r['identity'].get('reo_seed_witness') for r in (a, b)]
     same_boot = bool(a.get('boot')) and a.get('boot') == b.get('boot')
     if require_reo_seed is not None:
@@ -517,8 +540,17 @@ def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=Fal
     seed_status = ('same_boot' if same_boot else
                    'same_submitted_lab_seed' if seeds[0] and seeds[0] == seeds[1] else
                    'uncontrolled_across_boots')
+    ppe = [r['identity'].get('ppe_rss_witness') for r in (a, b)]
+    if require_ppe_seed is not None:
+        for run in (a, b):
+            check_ppe_seed(run, require_ppe_seed)
+    ppe_status = ('same_boot' if same_boot else
+                  'same_attested_config' if ppe[0] and ppe[0] == ppe[1] else
+                  'uncontrolled_across_boots')
     mismatches = sorted(k for k in a['identity'].keys() | b['identity'].keys()
                         if a['identity'].get(k) != b['identity'].get(k))
+    if ppe_status == "uncontrolled_across_boots" and any(ethernet_rps_off(r) for r in (a,b)):
+        mismatches = sorted(set(mismatches) | {"uncontrolled_ppe_rss"})
     if compare_pm:
         require(a.get('boot') == b.get('boot') and a.get('image_sha256') == b.get('image_sha256'),
                 'PM contrast requires the same AP image and boot')
@@ -586,7 +618,7 @@ def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=Fal
                 'before': p['latency'][family]['rtt_ms'], 'after': q['latency'][family]['rtt_ms']}
                 for family in ('v4', 'v6')},
             reo_placement=reo_placement_change(p.get('reo', {}), q.get('reo', {})))
-    return dict(reo_seed_status=seed_status, matched=not mismatches, matched_except_pm=compare_pm, matched_except_irq=compare_irq, matched_except_rps=compare_rps, matched_except_edma_tx=compare_edma_tx, mismatches=mismatches,
+    return dict(reo_seed_status=seed_status, ppe_rss_status=ppe_status, matched=not mismatches, matched_except_pm=compare_pm, matched_except_irq=compare_irq, matched_except_rps=compare_rps, matched_except_edma_tx=compare_edma_tx, mismatches=mismatches,
                 baseline=a, candidate=b, changes=changes)
 
 
@@ -607,6 +639,7 @@ def main():
     parser.add_argument('--compare-rps', action='store_true', help='compare an attested reversible Ethernet RPS profile on the same AP boot')
     parser.add_argument('--compare-edma-tx', action='store_true', help='compare an attested EDMA completion-only profile on the same AP boot')
     parser.add_argument('--require-reo-seed', help='require identical boot-log witness of submitted lab seed')
+    parser.add_argument('--require-ppe-seed', help='require identical PPE RSS hardware seed')
     args = parser.parse_args()
     require(sum((args.compare_pm, args.compare_irq, args.compare_rps, args.compare_edma_tx, args.describe_unmatched)) <= 1, 'choose one comparison mode')
     require(args.candidate_band is None or (args.describe_unmatched and not args.describe_run),
@@ -618,13 +651,15 @@ def main():
             seed = result['identity'].get('reo_seed_witness')
             require(seed and all(v['seed'] == args.require_reo_seed for v in seed.values()),
                     'required lab REO seed not attested')
+        if args.require_ppe_seed:
+            check_ppe_seed(result, args.require_ppe_seed)
         print(json.dumps(result, indent=2))
         return
     require(args.candidate is not None, 'comparison requires two runs')
     print(json.dumps(compare(read_run(args.baseline.resolve(), args.band),
                              read_run(args.candidate.resolve(), args.candidate_band or args.band),
                              describe_unmatched=args.describe_unmatched, compare_pm=args.compare_pm,
-                             compare_irq=args.compare_irq, compare_rps=args.compare_rps, compare_edma_tx=args.compare_edma_tx, require_reo_seed=args.require_reo_seed), indent=2))
+                             compare_irq=args.compare_irq, compare_rps=args.compare_rps, compare_edma_tx=args.compare_edma_tx, require_reo_seed=args.require_reo_seed, require_ppe_seed=args.require_ppe_seed), indent=2))
 
 
 if __name__ == '__main__':
