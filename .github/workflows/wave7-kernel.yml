@@ -147,7 +147,7 @@ jobs:
         run: |
           if [ -d .ccache ]; then chown -R buildbot:buildbot .ccache; fi
           [[ "$MODE" == kernel || "$MODE" == packages ]]
-          [[ "$PACKAGES" =~ ^[-A-Za-z0-9_.+[:blank:]]*$ ]]
+          [[ "$PACKAGES" =~ ^[-A-Za-z0-9_./+[:blank:]]*$ ]]
           su buildbot -c "bash ../ci/.github/workflows/scripts/wave7-ci-build.sh validate '$MODE' '$PACKAGES'"
       - name: Save trusted compiler object cache
         if: needs.plan.outputs.mode != 'prebuild' && steps.ccache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

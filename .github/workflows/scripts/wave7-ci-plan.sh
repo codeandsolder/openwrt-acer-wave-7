@@ -61,12 +61,12 @@ else
                     while [[ "$dir" == package/* ]]; do
                         if [[ "$dir" != */src && "$dir" != */src/* ]] &&
                             git cat-file -e "HEAD:$dir/Makefile" 2>/dev/null; then
-                            name=${dir##*/}
+                            name=${dir#package/}
                             break
                         fi
                         dir=${dir%/*}
                     done
-                    if [[ "$name" =~ ^[A-Za-z0-9_.+-]+$ ]]; then
+                    if [[ "$name" =~ ^[A-Za-z0-9_+-][A-Za-z0-9_.+-]*(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)*$ ]]; then
                         packages+="$name "
                     else
                         packages=all
@@ -77,7 +77,6 @@ else
                     ;;
             esac
         done < "$changed"
-        if [[ "$mode" == packages && "$event" == push ]]; then packages=all; fi
         if [[ "$packages" != all && -n "$packages" ]]; then
             read -r -a names <<< "$packages"
             packages=$(printf '%s\n' "${names[@]}" | sort -u | paste -sd ' ' -)

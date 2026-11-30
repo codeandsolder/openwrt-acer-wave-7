@@ -38,6 +38,56 @@ check_tree() {
     echo "Source fixups are required; see the uploaded artifacts" >&2
     return 1
 }
+# Reject malformed/ambiguous plans before modifying the build tree. Scope
+# entries are complete paths below package/, not OpenWrt basename aliases.
+validate_package_scope() {
+    local mode=$1 scope=$2 package
+    [[ "$mode" == kernel || "$mode" == packages ]] || return 1
+    if [[ "$mode" == kernel ]]; then
+        [[ -z "$scope" ]]
+        return
+    fi
+    [[ -n "$scope" ]] || return 1
+    [[ "$scope" != all ]] || return 0
+    [[ "$scope" =~ ^[-A-Za-z0-9_./+[:blank:]]+$ ]] || return 1
+    local -a packages
+    read -r -a packages <<< "$scope"
+    (( ${#packages[@]} > 0 )) || return 1
+    for package in "${packages[@]}"; do
+        [[ "$package" =~ ^[A-Za-z0-9_+-][A-Za-z0-9_.+-]*(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)*$ ]] || return 1
+        [[ "$package" != all ]] || return 1
+        [[ $(git cat-file -t "HEAD:package/$package/Makefile" 2>/dev/null) == blob ]] || return 1
+    done
+}
+check_package_sources() {
+    local scope=$1 package
+    if [[ "$scope" == all ]]; then
+        build package/download package/check FIXUP=1 || return
+    else
+        local -a packages
+        read -r -a packages <<< "$scope"
+        for package in "${packages[@]}"; do
+            build "package/$package/download" "package/$package/check" FIXUP=1 || return
+        done
+    fi
+    check_tree packages-fixed
+}
+compile_packages() {
+    local scope=$1 package
+    if [[ "$scope" == all ]]; then
+        build package/compile
+    else
+        # The top-level package targets include OpenWrt's generated
+        # dependency closure. Keep all-package selection available so
+        # changed package variants are not silently omitted.
+        local -a packages
+        read -r -a packages <<< "$scope"
+        for package in "${packages[@]}"; do
+            build "package/$package/compile" || return
+        done
+    fi
+}
+main() {
 case "${1:-}" in
     identity)
         # Fixed toolchain configuration, independent of kernel/package mode.
@@ -69,8 +119,10 @@ case "${1:-}" in
     validate)
         mode=$2
         packages=$3
-        [[ "$mode" == kernel || "$mode" == packages ]]
+        validate_package_scope "$mode" "$packages" || { echo "Invalid package scope" >&2; exit 2; }
         configure "$mode"
+        native_gcc=$(sed -n 's/^CONFIG_GCC_VERSION="\(.*\)"$/\1/p' .config)
+        [[ "$native_gcc" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
         # Both cold and warm validation use the exact same external compiler.
         # Remove the now-exported native toolchain build directories to keep
         # enough runner disk space for the actual kernel/packages.
@@ -82,6 +134,14 @@ case "${1:-}" in
         ./scripts/ext-toolchain.sh --toolchain "$PWD/${toolchains[0]}" --overwrite-config --config qualcommbe/ipq53xx
         grep -Fxq CONFIG_TARGET_qualcommbe_ipq53xx=y .config
         grep -Fxq CONFIG_EXTERNAL_TOOLCHAIN=y .config
+        grep -Fxq "CONFIG_EXTERNAL_GCC_VERSION=\"$native_gcc\"" .config
+        grep -Fxq "CONFIG_GCC_VERSION=\"$native_gcc\"" .config
+        grep -Fxq CONFIG_EXTERNAL_TOOLCHAIN_LIBC_USE_MUSL=y .config
+        grep -Fxq CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7=y .config
+        grep -Fxq CONFIG_CCACHE=y .config
+        grep -Fxq CONFIG_KERNEL_WERROR=y .config
+        grep -Fxq CONFIG_ALL_KMODS=y .config
+        if [[ "$mode" == packages ]]; then grep -Fxq CONFIG_ALL=y .config; fi
         # Use the archive's actual digest, not a mutable version label.
         compiler=$(sha256sum "$cache/toolchain.tar.zst" | cut -d' ' -f1)
         mkdir -p staging_dir/host/etc .ccache
@@ -97,17 +157,7 @@ CONFIG
         ./scripts/diffconfig.sh
         build tools/install
         build toolchain/install
-        if [[ "$mode" == packages ]]; then
-            if [[ "$packages" == all ]]; then
-                build package/download package/check FIXUP=1
-            else
-                for package in $packages; do
-                    [[ "$package" =~ ^[A-Za-z0-9_.+-]+$ ]]
-                    build "package/$package/download" "package/$package/check" FIXUP=1
-                done
-            fi
-            check_tree packages-fixed
-        fi
+        if [[ "$mode" == packages ]]; then check_package_sources "$packages"; fi
         # Test the actual ordered patch stack on pristine sources. Reject
         # fuzzy hunks without making unrelated offset-only refreshes fail CI.
         # Apply the same strict policy to the backports stack, including
@@ -126,8 +176,12 @@ CONFIG
         # Public CI lacks the intentionally private vendor radio payload.
         # Compile selected packages, but never weaken the image recipe's
         # firmware verification to synthesize a distributable image.
-        if [[ "$mode" == packages ]]; then build package/compile; fi
+        if [[ "$mode" == packages ]]; then compile_packages "$packages"; fi
         staging_dir/host/bin/ccache -vv --show-stats
         ;;
     *) echo "usage: $0 identity|prepare|validate ..." >&2; exit 2 ;;
 esac
+}
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
