@@ -1,0 +1,16 @@
+{
+  "parent_sha": "7c7b24a45b9c26749a6cd7dd7cc673ab5250cac14baff0f37e827ee9c1671361",
+  "parent_rev": "r0+39019-fd9d5b09c1-ap-dhcp-guard8",
+  "parent_builder": "fd9d5b09c1edd479fbd2575a3233e7424f51aeee",
+  "fit_sha": "59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e",
+  "kernel": "6.18.64",
+  "modules": {
+    "ath12k_wifi7.ko": [
+      "8d1ba9898861aa194c10f86e9f798effa846c5160ac216c1d0ab22431b3a9bf3",
+      "9b3d028d07a23035eadb791ecdfa6ffa142f5cb9f648a271afad847e87920ce0"
+    ]
+  },
+  "patch_commit": "0dbb56bf4bb06daa44fb53161ca46d5a10f79fa6",
+  "patch_key": "trial_wifi7_napi_skb_commit",
+  "filename": "wave7-lab-6g160-wifi7-napi-skb-ppe-rss-sysupgrade.bin"
+}
