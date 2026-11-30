@@ -32,7 +32,7 @@ def main():
     if len(sources) != len(a.source) or len(modules) != len(a.module):
         raise ValueError('duplicate selected source or module')
     for path in (*sources, *modules):
-        if path.is_absolute() or '..' in path.parts or path.parts[:4] != ('drivers', 'net', 'wireless', 'ath'):
+        if path.is_absolute() or '..' in path.parts or (path.parts[:4] != ('drivers', 'net', 'wireless', 'ath') and path.parts[:2] != ('net', 'mac80211')):
             raise ValueError(f'invalid module source path: {path}')
     if any(source.suffix not in ('.c','.h') for source in sources) or any(m.suffix for m in modules) or a.jobs < 1:
         raise ValueError('expected C/header source, module without suffix, positive job count')
