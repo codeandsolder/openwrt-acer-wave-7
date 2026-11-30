@@ -1,4 +1,40 @@
-# Acer Wave 7 radio firmware
+# Acer Wave 7 build and radio firmware
+
+The canonical source is this fork's `main`, synchronized with OpenWrt
+upstream. Historical lab branches and exact image revisions are evidence,
+not parallel production integration branches. Start new source changes
+from current `main`; submit focused PRs through the Wave 7 validation gate.
+
+## Reproduce the normal board configuration
+
+`scripts/wave7/acer-wave7.config` is the minimal tracked board profile.
+It selects the Acer Wave 7 (IPQ53xx), GCC 14, the normal kernel debug
+and trace features, and LZMA initramfs. Mold linking is disabled.
+It contains no wireless credentials, private configuration, fixed lab RSS
+seeds or experimental runtime treatments.
+
+On the managed Acer build host, from a clean dedicated worktree:
+
+~~~sh
+cp scripts/wave7/acer-wave7.config .config
+printf '%s\n' CONFIG_EXTERNAL_SCCACHE=y >> .config
+make defconfig
+rg -x 'CONFIG_EXTERNAL_SCCACHE=y' .config
+rg -x 'CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7=y' .config
+make -j5 tools/install
+make -j5 toolchain/install
+make -j5 target/compile
+~~~
+
+Stage the private radio firmware below before building/installing packages
+and images. Keep build artifacts in the dedicated build tree; never replace
+a qualified image's source or private firmware inputs in place.
+Public hosted CI starts with the same board profile, selects in-tree ccache
+and additional validation packages, and compiles source without assembling
+a firmware image. The private firmware manifest remains mandatory for
+actual images.
+
+## Radio firmware
 
 The Acer Wave 7 requires Qualcomm IPQ5332 and QCN6432 firmware,
 calibration and BDF files used by the known-working two-link MLO image.

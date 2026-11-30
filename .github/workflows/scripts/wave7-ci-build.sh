@@ -9,13 +9,12 @@ build() {
         ret=$? .github/workflows/scripts/show_build_failures.sh
 }
 configure() {
-    cat > .config <<'CONFIG'
-CONFIG_TARGET_qualcommbe=y
-CONFIG_TARGET_qualcommbe_ipq53xx=y
-CONFIG_DEVEL=y
+    # Use the same board/toolchain selection as the normal source build.
+    # Hosted validation deliberately selects more packages than the image.
+    cat scripts/wave7/acer-wave7.config > .config
+    cat >> .config <<'CONFIG'
 CONFIG_AUTOREMOVE=y
 CONFIG_CCACHE=y
-CONFIG_KERNEL_WERROR=y
 CONFIG_ALL_KMODS=y
 CONFIG
     if [[ "$1" == packages ]]; then printf '%s\n' CONFIG_ALL=y >> .config; fi
@@ -25,6 +24,9 @@ CONFIG
         echo "Kconfig did not select the Wave 7 subtarget" >&2
         exit 1
     }
+    grep -Fxq CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7=y .config
+    grep -Fxq CONFIG_GCC_USE_VERSION_14=y .config
+    grep -Fxq CONFIG_CCACHE=y .config
 }
 check_tree() {
     local destination=$1

@@ -178,6 +178,7 @@ jobs:
             .github/workflows/scripts
             scripts/wave7
             include/cmake.mk
+            config/check-hostcxx.sh
             tools/xxhash/Makefile
             tools/ccache/Makefile
           persist-credentials: false
@@ -192,6 +193,7 @@ jobs:
           fi
           command -v jq
           command -v rg
+      - run: bash .github/workflows/scripts/test-wave7-hostcxx.sh
       - run: bash .github/workflows/scripts/test-wave7-cmake.sh
       - run: bash .github/workflows/scripts/test-wave7-harness.sh
 
