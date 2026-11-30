@@ -171,7 +171,11 @@ with tempfile.TemporaryDirectory() as td:
                    require_reo_seed=seed,require_ppe_seed=ppe['seed'])))
     def read_run(path,band):
         assert band=='6'
-        return next(r for r in fixtures.values() if r['path']==str(path))
+        r=copy.deepcopy(next(r for r in fixtures.values() if r['path']==str(path)))
+        # Actual comparator returns integer CPU/ring keys before JSON.
+        for phase in r['phases'].values():
+            phase['irq_activity']['qcn6432']={int(k):v for k,v in phase['irq_activity']['qcn6432'].items()}
+        return r
     def run(**kwargs):
         return reuse(**(dict(prior=prior,parent_run=restored,candidate=candidate,plan=reuse_plan,
                             band='6',now=now,read_run=read_run)|kwargs))

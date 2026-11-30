@@ -16,6 +16,12 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def canonical_capture(run):
+    # Compare exactly the JSON representation emitted by compare-load.py.
+    # Python counter maps use integer keys and tuple inventories internally.
+    return json.loads(json.dumps(run, allow_nan=False))
+
+
 def collect_edges(directory, suffix, validate):
     runs = {}
     for edge, left, right in EDGES:

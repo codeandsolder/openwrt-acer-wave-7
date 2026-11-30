@@ -46,6 +46,7 @@ def describe(runs, compare, reo_seed, ppe_seed):
             'need at least three distinct captures')
     require(re.fullmatch(r'[0-9a-f]{64}',reo_seed) and
             re.fullmatch(r'[0-9a-f]{8}',ppe_seed),'require both seed pins')
+    runs = [summary['canonical_capture'](r) for r in runs]
     first = runs[0]
     for r in runs:
         require(r['image_sha256']==first['image_sha256'] and

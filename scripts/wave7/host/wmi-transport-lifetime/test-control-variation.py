@@ -14,6 +14,7 @@ for i,r in enumerate(runs):
     for phase in r['phases'].values():
         phase['tx_doorbells']={m['RADIO']:dict(total=dict(doorbells_per_descriptor=1-i*.25))}
         phase['aql']['pending_us']['BE']['median']=100+i
+        phase['irq_activity']['qcn6432']={int(k):v for k,v in phase['irq_activity']['qcn6432'].items()}
 res=m['describe'](runs,fixture['compare'],seed,ppe)
 d=res['groups']['all']['phases']['downlink']
 assert d['metrics']['downlink_mbps']['min']==100

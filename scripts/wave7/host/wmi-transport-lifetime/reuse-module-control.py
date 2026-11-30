@@ -49,7 +49,7 @@ def controls(prior, parent_run, candidate, plan, band, now, read_run):
         # not rely on an old JSON report or a copied status marker alone.
         for run in runs.values():
             path = Path(run['path'])
-            require(path.resolve(strict=True) == path and read_run(path,band) == run,
+            require(path.resolve(strict=True) == path and summary['canonical_capture'](read_run(path,band)) == run,
                     'prior sealed capture changed')
         reused[profile] = runs['a2']['path']
     return dict(prior=str(prior), predecessor=str(parent_run),
