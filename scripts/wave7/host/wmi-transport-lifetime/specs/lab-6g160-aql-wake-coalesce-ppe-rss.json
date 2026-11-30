@@ -1,0 +1,16 @@
+{
+  "parent_sha": "7c7b24a45b9c26749a6cd7dd7cc673ab5250cac14baff0f37e827ee9c1671361",
+  "parent_rev": "r0+39019-fd9d5b09c1-ap-dhcp-guard8",
+  "parent_builder": "fd9d5b09c1edd479fbd2575a3233e7424f51aeee",
+  "fit_sha": "59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e",
+  "kernel": "6.18.64",
+  "modules": {
+    "mac80211.ko": [
+      "0db2c5b24b768805197a37905f36e39d320d9648184f4aa36c642f0a9ae64281",
+      "bca430d9aff9cf8e0200eaee4b912aa45ac8f30f6a524cf959e11ff1adc8cd08"
+    ]
+  },
+  "patch_commit": "faac0c19d5c32f22d0e6cff12990b3a90df0007e",
+  "patch_key": "trial_aql_wake_coalesce_commit",
+  "filename": "wave7-lab-6g160-aql-wake-coalesce-ppe-rss-sysupgrade.bin"
+}
