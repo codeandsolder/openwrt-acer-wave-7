@@ -1,0 +1,52 @@
+Subject: [LAB ONLY] wifi: ath12k: pin REO Toeplitz keys for controlled experiments
+
+Use one randomly generated, immutable key pair for all experimental images.
+Do not apply to the production patch stack. This pins the submitted WMI
+command, not firmware acceptance; actual REO placement must be measured.
+
+---
+
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -4406,6 +4406,19 @@
+ int ath12k_wmi_pdev_lro_cfg(struct ath12k *ar,
+ 			    int pdev_id)
+ {
++	static const u8 lab_seed4[ATH12K_IPV4_TH_SEED_SIZE * sizeof(u32)] = {
++		0xd8, 0x27, 0xb6, 0x4e, 0x87, 0x0a, 0x32, 0x0f,
++		0x10, 0xd3, 0x5b, 0x7c, 0xad, 0x83, 0x07, 0x8d,
++		0xa2, 0x69, 0xd7, 0xde,
++	};
++	static const u8 lab_seed6[ATH12K_IPV6_TH_SEED_SIZE * sizeof(u32)] = {
++		0xd0, 0xaf, 0xe8, 0xfd, 0x89, 0x64, 0x53, 0xed,
++		0x01, 0xe7, 0xed, 0x31, 0xd6, 0xe7, 0xcc, 0x94,
++		0xc3, 0x4a, 0x30, 0x94, 0xd5, 0x97, 0xc3, 0x71,
++		0x26, 0xb5, 0x8b, 0x7f, 0x01, 0x8f, 0x7d, 0x95,
++		0xf1, 0x00, 0x85, 0x5d, 0x3c, 0x61, 0x74, 0x0d,
++		0xd3, 0x5c, 0x6d, 0x27,
++	};
+ 	struct ath12k_wmi_pdev_lro_config_cmd *cmd;
+ 	struct sk_buff *skb;
+ 	int ret;
+@@ -4418,8 +4431,8 @@
+ 	cmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_LRO_INFO_CMD,
+ 						 sizeof(*cmd));
+ 
+-	get_random_bytes(cmd->th_4, sizeof(cmd->th_4));
+-	get_random_bytes(cmd->th_6, sizeof(cmd->th_6));
++	memcpy(cmd->th_4, lab_seed4, sizeof(cmd->th_4));
++	memcpy(cmd->th_6, lab_seed6, sizeof(cmd->th_6));
+ 
+ 	cmd->pdev_id = cpu_to_le32(pdev_id);
+ 
+@@ -4431,6 +4444,10 @@
+ 		ath12k_warn(ar->ab,
+ 			    "failed to send lro cfg req wmi cmd\n");
+ 		dev_kfree_skb(skb);
++	} else {
++		ath12k_info(ar->ab, "lab REO seed %s pdev %d submitted\n",
++			    "106fa7782cdda329d52cf97c5b110cf0714e22cb56aaa61b0cca01d68998d04b",
++			    pdev_id);
+ 	}
+ 
+ 	return ret;
