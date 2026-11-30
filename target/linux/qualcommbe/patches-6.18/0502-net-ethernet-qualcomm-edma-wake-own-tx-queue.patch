@@ -6,7 +6,7 @@ queue order. The CPU executing completion need not be the CPU selecting
 the TX queue. Waking the latter by using the current CPU can strand
 nonzero queues when all completion IRQs are on CPU0.
 
-Use the completion ring's queue index, pair queue stop with a fresh
+Extend upstream 0370 with the explicit ring-start queue index, pair queue stop with a fresh
 hardware consumer-index read, and start/stop all queues during port
 lifecycle. Do not stop queues on DMA mapping errors, which need not
 produce any completion.
@@ -17,29 +17,37 @@ produce any completion.
  	struct edma_txcmpl_stats *txcmpl_stats = &txcmpl_ring->txcmpl_stats;
  	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
  	struct regmap *regmap = ppe_dev->regmap;
--	u32 cons_idx, end_idx, data, cpu_id;
+-	u32 cons_idx, end_idx, data, cpu_id, queue_id;
 +	u32 cons_idx, end_idx, data, queue_id;
  	struct device *dev = ppe_dev->dev;
  	u32 avail, count, txcmpl_errors;
  	struct edma_txcmpl_desc *txcmpl;
-@@ -219,19 +219,24 @@
+@@ -219,27 +219,24 @@
  	reg = EDMA_BASE_OFFSET + EDMA_REG_TXCMPL_CONS_IDX(txcmpl_ring->id);
  	regmap_write(regmap, reg, cons_idx);
  
 -	/* If tx_requeue_stop disabled (tx_requeue_stop = 0)
 -	 * Fetch the tx queue of interface and check if it is stopped.
 -	 * if queue is stopped and interface is up, wake up this queue.
+-	 *
+-	 * Wake the queue that this completion ring serves, not the queue of
+-	 * the CPU running the completion: the completion interrupts may all
+-	 * run on one CPU, and the queues of the other CPUs would then stay
+-	 * stopped. Port n uses the rings (n - 1) * num_possible_cpus() + q
+-	 * for its queue q (edma_cfg_tx_fill_per_port_tx_map()).
 +	/* Completion rings are mapped one-to-one to TX descriptor rings.
 +	 * The interrupt may run on any CPU: wake the queue belonging to
 +	 * this ring, not the queue of the CPU executing NAPI.
  	 */
  	if (unlikely(!edma_ctx->tx_requeue_stop)) {
 -		cpu_id = smp_processor_id();
--		nq = netdev_get_tx_queue(txcmpl_ring->napi.dev, cpu_id);
+-		queue_id = (txcmpl_ring - edma_ctx->txcmpl_rings) %
+-			   num_possible_cpus();
+-		nq = netdev_get_tx_queue(txcmpl_ring->napi.dev, queue_id);
 -		if (unlikely(netif_tx_queue_stopped(nq)) &&
 -		    netif_carrier_ok(txcmpl_ring->napi.dev)) {
 -			dev_dbg(dev, "Waking queue number %d, for interface %s\n",
--				cpu_id, txcmpl_ring->napi.dev->name);
+-				queue_id, txcmpl_ring->napi.dev->name);
 -			__netif_tx_lock(nq, cpu_id);
 -			netif_tx_wake_queue(nq);
 +		struct net_device *ndev = txcmpl_ring->napi.dev;
@@ -58,7 +66,7 @@ produce any completion.
  			__netif_tx_unlock(nq);
  		}
  	}
-@@ -651,6 +656,25 @@
+@@ -659,6 +656,25 @@
  				      hw_next_to_use, EDMA_TX_RING_SIZE);
  
  	return avail;
@@ -84,7 +92,7 @@ produce any completion.
  }
  
  /**
-@@ -716,7 +740,7 @@
+@@ -724,7 +740,7 @@
  			u64_stats_update_begin(&txdesc_stats->syncp);
  			++txdesc_stats->no_desc_avail;
  			u64_stats_update_end(&txdesc_stats->syncp);
@@ -93,7 +101,7 @@ produce any completion.
  		}
  
  		EDMA_TXDESC_ENDIAN_SET(txdesc);
-@@ -764,7 +788,7 @@
+@@ -772,7 +788,7 @@
  			u64_stats_update_begin(&txdesc_stats->syncp);
  			++txdesc_stats->no_desc_avail;
  			u64_stats_update_end(&txdesc_stats->syncp);
@@ -102,7 +110,7 @@ produce any completion.
  		}
  
  		num_desc_filled = edma_tx_skb_sg_fill_desc(txdesc_ring,
-@@ -777,7 +801,7 @@
+@@ -785,7 +801,7 @@
  			u64_stats_update_begin(&txdesc_stats->syncp);
  			++txdesc_stats->no_desc_avail;
  			u64_stats_update_end(&txdesc_stats->syncp);
