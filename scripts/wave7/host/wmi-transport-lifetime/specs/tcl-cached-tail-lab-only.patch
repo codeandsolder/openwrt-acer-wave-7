@@ -1,0 +1,69 @@
+Subject: wifi: ath12k: reuse conservative TCL consumer snapshots
+
+Avoid a source ring tail read for every ordinary TX reservation. Refresh
+on cached exhaustion and retain the consumer sample already read by
+access_end. Keep the existing ring locks and hardware publication path.
+
+---
+
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+@@ -97,11 +97,34 @@
+ 
+ #define ATH12K_AST_HASH_MASK	0xF
+ 
++/* A cached consumer pointer can only underestimate free space: the
++ * producer never crosses it. Refresh when that conservative bound is
++ * exhausted. Ring setup initializes both pointers, and the same lock
++ * serializes ordinary, batched and TSO producers.
++ */
++static void *
++ath12k_wifi7_tx_reserve(struct ath12k_base *ab, struct hal_srng *ring)
++{
++	void *entry;
++
++	lockdep_assert_held(&ring->lock);
++	entry = ath12k_hal_srng_src_get_next_entry(ab, ring);
++	if (likely(entry))
++		return entry;
++
++	ath12k_hal_srng_access_begin(ab, ring);
++	return ath12k_hal_srng_src_get_next_entry(ab, ring);
++}
++
+ static void ath12k_wifi7_tx_publish(struct ath12k_dp *dp, u8 ring_id,
+ 				  struct hal_srng *ring)
+ {
+ 	lockdep_assert_held(&ring->lock);
+ 	ath12k_hal_srng_access_end(dp->ab, ring);
++	/* access_end already sampled the hardware consumer before publishing
++	 * the producer. Retain that observation for subsequent reservations.
++	 */
++	ring->u.src_ring.cached_tp = ring->u.src_ring.last_tp;
+ 	dp->tx_ring[ring_id].hp_pending = false;
+ 	dp->device_stats.tx_doorbells[ring_id]++;
+ }
+@@ -122,10 +145,8 @@
+ 		struct hal_srng *ring = &dp->hal->srng_list[tx->tcl_data_ring.ring_id];
+ 
+ 		spin_lock_bh(&ring->lock);
+-		if (tx->hp_pending) {
+-			ath12k_hal_srng_access_begin(dp->ab, ring);
++		if (tx->hp_pending)
+ 			ath12k_wifi7_tx_publish(dp, id, ring);
+-		}
+ 		spin_unlock_bh(&ring->lock);
+ 	}
+ 
+@@ -891,9 +912,7 @@
+ 
+ 	spin_lock_bh(&tcl_ring->lock);
+ 
+-	ath12k_hal_srng_access_begin(ab, tcl_ring);
+-
+-	hal_tcl_desc = ath12k_hal_srng_src_get_next_entry(ab, tcl_ring);
++	hal_tcl_desc = ath12k_wifi7_tx_reserve(ab, tcl_ring);
+ 	if (!hal_tcl_desc) {
+ 		/* NOTE: It is highly unlikely we'll be running out of tcl_ring
+ 		 * desc because the desc is directly enqueued onto hw queue.
