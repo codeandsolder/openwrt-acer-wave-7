@@ -41,8 +41,9 @@ $(eval $(call SetupHostCommand,gcc, \
 $(eval $(call TestHostCommand,working-gcc, \
 	Please reinstall the GNU C Compiler (10 or later) - \
 	it appears to be broken, \
-	echo 'int main(int argc, char **argv) { return 0; }' | \
-		$(STAGING_DIR_HOST)/bin/gcc -x c -o $(TMP_DIR)/a.out -))
+	printf '%s\n' 'int main(int argc, char **argv) { return 0; }' > $(TMP_DIR)/prereq-test.c && \
+		$(STAGING_DIR_HOST)/bin/gcc -c $(TMP_DIR)/prereq-test.c -o $(TMP_DIR)/prereq-test.o && \
+		$(STAGING_DIR_HOST)/bin/gcc -o $(TMP_DIR)/a.out $(TMP_DIR)/prereq-test.o))
 
 $(eval $(call SetupHostCommand,g++, \
 	Please install the GNU C++ Compiler (g++) 10 or later, \
@@ -54,8 +55,9 @@ $(eval $(call SetupHostCommand,g++, \
 $(eval $(call TestHostCommand,working-g++, \
 	Please reinstall the GNU C++ Compiler (10 or later) - \
 	it appears to be broken, \
-	echo 'int main(int argc, char **argv) { return 0; }' | \
-		$(STAGING_DIR_HOST)/bin/g++ -x c++ -o $(TMP_DIR)/a.out - -lstdc++ && \
+	printf '%s\n' 'int main(int argc, char **argv) { return 0; }' > $(TMP_DIR)/prereq-test.cc && \
+		$(STAGING_DIR_HOST)/bin/g++ -c $(TMP_DIR)/prereq-test.cc -o $(TMP_DIR)/prereq-test.o && \
+		$(STAGING_DIR_HOST)/bin/g++ -o $(TMP_DIR)/a.out $(TMP_DIR)/prereq-test.o -lstdc++ && \
 		$(TMP_DIR)/a.out))
 
 $(eval $(call RequireCHeader,ncurses.h, \
