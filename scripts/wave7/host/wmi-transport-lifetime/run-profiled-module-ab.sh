@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "PROFILED_MODULE_AB_FAIL $*" >&2; exit 1; }
-[[ $# -ge 4 ]] || fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT [--tso] [--irq-plan=spread|reo-all|reo2|tx0|reo-tx] [--flow-plan=a|b] [--require-reo-seed=SHA256] [--require-ppe-seed=HEX32] [--resume-restore PRIOR_OUTPUT]'
+[[ $# -ge 4 ]] || fail 'usage: CANDIDATE_DIR PARENT_DIR PREDECESSOR_RUN OUTPUT [--tso] [--loads=default|irq|both] [--irq-plan=spread|reo-all|reo2|tx0|reo-tx] [--flow-plan=a|b] [--require-reo-seed=SHA256] [--require-ppe-seed=HEX32] [--resume-restore PRIOR_OUTPUT]'
 candidate=$(realpath -e "$1")
 parent=$(realpath -e "$2")
 prev=$(realpath -e "$3")
@@ -13,12 +13,14 @@ shift 4
 a_mode=--single-link
 b_mode=--single-link
 irq_plan=spread
+loads=both
 flow_plan=a
 reo_seed=''
 ppe_seed=''
 resume=''
 while (( $# )); do
     case "$1" in
+        --loads=default|--loads=irq|--loads=both) loads=${1#*=} ;;
         --tso) a_mode=--tso-payload=off; b_mode=--tso-payload=on ;;
         --irq-plan=spread|--irq-plan=reo-all|--irq-plan=reo2|--irq-plan=tx0|--irq-plan=reo-tx) irq_plan=${1#*=} ;;
         --flow-plan=a|--flow-plan=b) flow_plan=${1#*=} ;;
@@ -31,11 +33,17 @@ while (( $# )); do
 done
 irq_mode=--irq-diagnostic
 [[ $irq_plan == spread ]] || irq_mode="--irq-diagnostic=$irq_plan"
+case "$loads" in
+    default) profiles=(default) ;;
+    irq) profiles=(spread) ;;
+    both) profiles=(default spread) ;;
+esac
+[[ $a_mode != --tso-payload=off || $loads != irq ]] || fail 'TSO contrast requires default load'
 seed_args=()
 load_seed_args=()
 [[ -z $reo_seed ]] || { seed_args+=(--require-reo-seed "$reo_seed"); load_seed_args+=("--require-reo-seed=$reo_seed"); }
 [[ -z $ppe_seed ]] || { seed_args+=(--require-ppe-seed "$ppe_seed"); load_seed_args+=("--require-ppe-seed=$ppe_seed"); }
-plan=$(jq -cn --arg ppe "$ppe_seed" --arg seed "$reo_seed" --arg a "$a_mode" --arg b "$b_mode" --arg irq "$irq_plan" --arg flow "$flow_plan" '{a_mode:$a,b_mode:$b,irq_plan:$irq,flow_plan:$flow,reo_seed:$seed,ppe_seed:$ppe}')
+plan=$(jq -cn --arg loads "$loads" --arg ppe "$ppe_seed" --arg seed "$reo_seed" --arg a "$a_mode" --arg b "$b_mode" --arg irq "$irq_plan" --arg flow "$flow_plan" '{a_mode:$a,b_mode:$b,irq_plan:$irq,flow_plan:$flow,reo_seed:$seed,ppe_seed:$ppe,loads:$loads}')
 lab=/home/jan/firmware/wave7/trials
 [[ "$candidate" == "$lab"/* && "$parent" == "$lab"/* && "$candidate" != "$parent" &&
    "$prev" == "$parent"/runs/native-* && "$out" == "$candidate"/harness-verification/* ]] || fail 'trial directory'
@@ -93,38 +101,54 @@ contrast(){
     uv run --offline --no-project python -B "$h/compare-load.py" --band "$band" "${seed_args[@]}" "$(cat "$out/$a-dir.txt")" "$(cat "$out/$b-dir.txt")" > "$out/$mode.json" || return 1
     jq -e '.matched == true' "$out/$mode.json" >/dev/null
 }
+# All selected profiles use identical controls in every phase. The TSO
+# default-load treatment is the sole deliberate within-profile difference.
+load_selected(){
+    local run=$1 tag=$2 profile mode
+    for profile in "${profiles[@]}"; do
+        case "$profile:$tag" in
+            default:b) mode=$b_mode ;;
+            default:*) mode=$a_mode ;;
+            spread:*) mode=$irq_mode ;;
+        esac
+        run_load "$run" "$tag-$profile" "$mode" || return 1
+    done
+}
+compare_selected(){
+    local a=$1 b=$2 prefix=$3 profile
+    for profile in "${profiles[@]}"; do
+        contrast "$a-$profile" "$b-$profile" "$prefix-$profile" || return 1
+    done
+}
 if [[ -n "$resume" ]]; then
     # Keep the original A/B run immutable. Revalidate every load and
     # comparison before using it as evidence for the resumed A2 phase.
-    for tag in a-default a-spread b-default b-spread; do
-        case_path=$(realpath -e "$(cat "$resume/$tag-dir.txt")")
-        case "$tag" in a-*) source_dir=$parent ;; b-*) source_dir=$candidate ;; esac
-        [[ "$case_path" == "$source_dir"/runs/native-*/client-ab-* &&
-           $(cat "$case_path/status") == exit=0 ]] || fail 'resume load provenance'
-        printf '%s\n' "$case_path" > "$out/$tag-dir.txt"
+    for phase in a b; do
+        case "$phase" in a) source_dir=$parent ;; b) source_dir=$candidate ;; esac
+        for profile in "${profiles[@]}"; do
+            tag="$phase-$profile"
+            case_path=$(realpath -e "$(cat "$resume/$tag-dir.txt")")
+            [[ "$case_path" == "$source_dir"/runs/native-*/client-ab-* &&
+               $(cat "$case_path/status") == exit=0 ]] || fail 'resume load provenance'
+            printf '%s\n' "$case_path" > "$out/$tag-dir.txt"
+        done
     done
     printf '%s\n' "$resume" > "$out/resumed-from.txt"
-    contrast a-default b-default ab-default
-    contrast a-spread b-spread ab-spread
-    for mode in ab-default ab-spread; do
-        cmp "$out/$mode.json" "$resume/$mode.json" || fail 'resume contrast differs'
+    compare_selected a b ab
+    for profile in "${profiles[@]}"; do
+        cmp "$out/ab-$profile.json" "$resume/ab-$profile.json" || fail 'resume contrast differs'
     done
     run=$prev
     rc=0
 else
-    run_load "$prev" a-default "$a_mode"
-    run_load "$prev" a-spread "$irq_mode"
+    load_selected "$prev" a
     bash "$t" --run-native "$candidate" "$parent" "$prev" | tee "$out/candidate-native.log"
     run=$(sed -n 's/^RUN_DIR=//p' "$out/candidate-native.log" | tail -1)
     [[ "$run" == "$candidate"/runs/native-* && $(cat "$run/status") == SOAK_PASS ]] || fail 'candidate soak'
     printf '%s\n' "$run" > "$out/candidate-run.txt"
     rc=0
-    run_load "$run" b-default "$b_mode" || rc=1
-    if (( ! rc )); then run_load "$run" b-spread "$irq_mode" || rc=1; fi
-    if (( ! rc )); then
-        contrast a-default b-default ab-default || rc=1
-        contrast a-spread b-spread ab-spread || rc=1
-    fi
+    load_selected "$run" b || rc=1
+    if (( ! rc )); then compare_selected a b ab || rc=1; fi
 fi
 # Restore through the same independent guarded supervisor, not an ad-hoc flash.
 bash "$t" --run-native "$parent" "$candidate" "$run" | tee "$out/restore-native.log"
@@ -132,10 +156,7 @@ restored=$(sed -n 's/^RUN_DIR=//p' "$out/restore-native.log" | tail -1)
 [[ "$restored" == "$parent"/runs/native-* && $(cat "$restored/status") == SOAK_PASS ]] || fail 'parent restoration'
 printf '%s\n' "$restored" > "$out/restored-run.txt"
 (( ! rc )) || fail 'candidate load/contrast failed; parent restored'
-run_load "$restored" a2-default "$a_mode"
-run_load "$restored" a2-spread "$irq_mode"
-contrast a-default a2-default drift-default
-contrast a-spread a2-spread drift-spread
-contrast a2-default b-default a2b-default
-contrast a2-spread b-spread a2b-spread
+load_selected "$restored" a2
+compare_selected a a2 drift
+compare_selected a2 b a2b
 echo "PROFILED_MODULE_AB_COMPLETE $(date -Is)"
