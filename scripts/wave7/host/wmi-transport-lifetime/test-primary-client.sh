@@ -549,6 +549,13 @@ snapshot_load(){
             printf '%s ' \"\$irq\"
             cat \"/proc/irq/\$irq/effective_affinity_list\"
         done
+        echo ==== EDMA_AFFINITY
+        awk '\$NF ~ /^(rxdesc|txcmpl)_[0-9]+$/ { sub(/:$/, \"\", \$1); print \$1, \$NF }' /proc/interrupts |
+        while read -r irq name; do
+            printf '%s %s %s %s\n' \"\$irq\" \"\$name\" \
+                \"\$(cat /proc/irq/\$irq/smp_affinity_list)\" \
+                \"\$(cat /proc/irq/\$irq/effective_affinity_list)\"
+        done
         echo ==== CPUFREQ
         for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq; do
             printf '%s ' \"\$f\"

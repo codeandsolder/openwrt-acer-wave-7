@@ -269,6 +269,8 @@ def read_run(path, band):
         require('affinity' in extra, 'missing effective IRQ affinity')
         identity[f'affinity_{mode}'] = extra['affinity']
         activity = irq_activity(d['irq_delta'], extra['affinity'])
+        if 'edma_affinity' in extra:
+            identity[f'edma_affinity_{mode}'] = extra['edma_affinity']
         current_irqs = {group: entry['irq'] for group, entry in activity['qcn6432'].items()}
         require(group_irqs is None or current_irqs == group_irqs, 'QCN6432 IRQ groups changed between phases')
         group_irqs = current_irqs

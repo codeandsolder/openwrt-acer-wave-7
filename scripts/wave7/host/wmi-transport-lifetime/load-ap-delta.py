@@ -299,6 +299,43 @@ def parse_tx_matrices(radio):
     return tx
 
 
+def parse_edma_affinity(lines, irqs, cpus):
+    inventory = {f'rxdesc_{i}' for i in range(12, 16)} | {f'txcmpl_{i}' for i in range(4, 16)}
+    irq_names = {}
+    for key in irqs:
+        irq, label = key.split(':', 1)
+        name = label.rsplit(' ', 1)[-1]
+        if name in inventory:
+            require(name not in irq_names, 'duplicate EDMA IRQ name')
+            irq_names[name] = int(irq)
+    require(irq_names.keys() == inventory, 'incomplete EDMA IRQ inventory')
+
+    def cpu_set(value):
+        result = set()
+        for item in value.split(','):
+            m = re.fullmatch(r'(\d+)(?:-(\d+))?', item)
+            require(m, 'malformed EDMA affinity CPU list')
+            first = int(m[1])
+            last = int(m[2] or m[1])
+            require(first <= last and first in cpus and last in cpus,
+                    'EDMA affinity outside online CPUs')
+            group = set(range(first, last+1))
+            require(not (group & result) and group <= set(cpus), 'duplicate/offline affinity CPU')
+            result.update(group)
+        return sorted(result)
+
+    result = {}
+    for line in lines:
+        irq, name, configured, effective = line.split()
+        require(name in irq_names and int(irq) == irq_names[name] and name not in result,
+                'EDMA IRQ affinity identity mismatch')
+        configured, effective = cpu_set(configured), cpu_set(effective)
+        require(set(effective) <= set(configured), 'effective EDMA affinity outside configured mask')
+        result[name] = dict(configured=configured, effective=effective)
+    require(result.keys() == inventory, 'incomplete EDMA affinity')
+    return result
+
+
 def parse(text):
     header, sections_ = sections(text)
     required = {"CPU", "SOFTIRQ", "IRQ", "STATION", "AQL"}
@@ -424,6 +461,8 @@ def parse(text):
         require(len(affinity) == len(sections_["AFFINITY"]) == 12,
                 "incomplete QCN6432 DP IRQ affinities")
         extra["affinity"] = affinity
+    if "EDMA_AFFINITY" in sections_:
+        extra["edma_affinity"] = parse_edma_affinity(sections_["EDMA_AFFINITY"], irqs, cpus)
     if "CPUFREQ" in sections_:
         freq = {}
         for line in sections_["CPUFREQ"]:
@@ -568,6 +607,10 @@ def compare(before, after):
             k: subtract(v, b["extra"]["link_datapath"][k])
             for k, v in a["extra"]["link_datapath"].items()
         }
+    if "edma_affinity" in a["extra"]:
+        require(a["extra"]["edma_affinity"] == b["extra"]["edma_affinity"],
+                "EDMA IRQ affinity changed during case")
+        extra["edma_affinity"] = a["extra"]["edma_affinity"]
     if "affinity" in a["extra"]:
         require(a["extra"]["affinity"] == b["extra"]["affinity"],
                 "IRQ affinity changed during case")
