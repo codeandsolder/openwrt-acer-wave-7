@@ -309,6 +309,8 @@ def read_run(path, band):
         if 'rps' in extra:
             identity[f'rps_{mode}'] = extra['rps']['identity']
             phases[mode]['softnet'] = extra['rps']['cpus']
+        if "txq_arrival" in extra:
+            phases[mode]["txq_arrival"] = extra["txq_arrival"]
         if lab_before:
             phases[mode]['lab_reo_hash'] = lab_hash.delta(lab_before, lab_after)
             identity[f'lab_reo_hash_{mode}'] = True
@@ -371,7 +373,7 @@ def read_run(path, band):
         rps_mask = load.rps.witness(rps_trace.read_text(), boot, rps_plan.read_text().strip())
         for mode in load.MODES:
             rps_state = identity.get(f'rps_{mode}')
-            require(rps_state is not None, 'missing RPS load-boundary rps_state')
+            require(rps_state is not None, 'missing RPS load-boundary state')
             for dev in ('lan','switch'):
                 require(rps_state['devices'].get(dev) == dict.fromkeys(
                     ('0','1','2','3'), {'mask':rps_mask,'flows':0}),

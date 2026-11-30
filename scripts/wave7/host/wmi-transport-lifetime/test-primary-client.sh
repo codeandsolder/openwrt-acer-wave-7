@@ -556,6 +556,10 @@ snapshot_load(){
         done
         echo ==== AQL
         cat /sys/kernel/debug/ieee80211/phy0/aql_pending
+        if [ -e /sys/kernel/debug/ieee80211/phy0/txq_arrival ]; then
+            echo ==== TXQ_ARRIVAL
+            cat /sys/kernel/debug/ieee80211/phy0/txq_arrival
+        fi
         for f in /sys/kernel/debug/ath12k/*/device_dp_stats; do
             echo ==== \"\$f\"
             read_debugfs \"\$f\"

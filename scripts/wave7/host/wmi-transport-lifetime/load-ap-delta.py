@@ -352,6 +352,8 @@ def parse(text):
     rx_text = "\n".join(header + [line for k, v in radio.items() for line in ["===" + k, *v]])
     tx = parse_tx_matrices(radio)
     extra = {}
+    if "TXQ_ARRIVAL" in sections_:
+        extra["txq_arrival"] = parse_txq_arrival(sections_["TXQ_ARRIVAL"], cpus)
     if steering := rps.snapshot(sections_):
         extra["rps"] = steering
     if mon := parse_monitor_refill(radio):
@@ -472,6 +474,31 @@ def cpu_cost(cpu_ticks, station, elapsed_s):
     }
 
 
+def parse_txq_arrival(lines, cpus):
+    result = {}
+    for line in lines:
+        match = re.fullmatch(r"(\d+) (\d+) (\d+)", line)
+        require(match, "invalid TXQ arrival counter")
+        cpu, arrivals, rounds = map(int, match.groups())
+        require(cpu not in result and rounds <= arrivals, "invalid TXQ arrival CPU/counters")
+        result[cpu] = dict(arrivals=arrivals, rounds=rounds)
+    require(set(result) == set(cpus), "TXQ arrival CPU closure mismatch")
+    return result
+
+
+def txq_arrival_delta(before, after):
+    require(before.keys() == after.keys(), "TXQ arrival CPU closure changed")
+    result = {}
+    for cpu, old in before.items():
+        new = after[cpu]
+        require(all(new[k] >= old[k] for k in old), "TXQ arrival counter reset")
+        result[cpu] = {k: new[k] - old[k] for k in old}
+    arrivals = sum(v["arrivals"] for v in result.values())
+    rounds = sum(v["rounds"] for v in result.values())
+    return dict(cpus=result, arrivals=arrivals, rounds=rounds,
+                arrivals_per_round=arrivals / rounds if rounds else None)
+
+
 def compare(before, after):
     a, b = parse(before), parse(after)
     require(a["sta"] == b["sta"] and a["assoc"] == b["assoc"], "station re-associated")
@@ -486,6 +513,8 @@ def compare(before, after):
                        "irq_pct": 100 * values[5] / total}
     require(a["extra"].keys() == b["extra"].keys(), "telemetry schema changed")
     extra = {}
+    if "txq_arrival" in a["extra"]:
+        extra["txq_arrival"] = txq_arrival_delta(a["extra"]["txq_arrival"], b["extra"]["txq_arrival"])
     if "rps" in a["extra"]:
         extra["rps"] = rps.delta(a["extra"]["rps"], b["extra"]["rps"])
     if "channel_survey" in a["extra"]:
