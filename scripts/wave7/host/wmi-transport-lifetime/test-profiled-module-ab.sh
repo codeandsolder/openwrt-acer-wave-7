@@ -23,6 +23,12 @@ for selection in default irq both; do
         irq_mode=--irq-diagnostic=reo-all
         resume=''
         t=fixture/native
+        h=fixture
+        uv(){
+            [[ "$*" == "run --offline --no-project python -B $h/module-ab-summary.py $out "* ]]
+            printf 'summary %s\n' "${@: -1}" >> "$trace"
+            echo '{}'
+        }
         source <(sed -n '/^case "\$loads" in$/,/^esac$/p' "$script")
         run_load(){
             printf 'load %s %s\n' "$2" "$3" >> "$trace"
@@ -66,6 +72,8 @@ for selection in default irq both; do
                 rg -qx "compare a-$profile b-$profile ab-$profile" "$trace"
                 rg -qx "compare a-$profile a2-$profile drift-$profile" "$trace"
                 rg -qx "compare a2-$profile b-$profile a2b-$profile" "$trace"
+                rg -qx "summary $profile" "$trace"
+                [[ $(cat "$out/summary-$profile.json") == '{}' ]]
             done
         elif [[ $scenario == baseline-failure ]]; then
             [[ $rc != 0 && ! -e $out/candidate-run.txt ]]

@@ -159,4 +159,7 @@ printf '%s\n' "$restored" > "$out/restored-run.txt"
 load_selected "$restored" a2
 compare_selected a a2 drift
 compare_selected a2 b a2b
+for profile in "${profiles[@]}"; do
+    uv run --offline --no-project python -B "$h/module-ab-summary.py" "$out" "$profile" > "$out/summary-$profile.json"
+done
 echo "PROFILED_MODULE_AB_COMPLETE $(date -Is)"
