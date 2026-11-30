@@ -18,10 +18,11 @@ profile=$(jq -er .band_profile "$base/native-manifest.json")
 [[ $profile == 6g160 ]] || fail 'requires current QCN6432 6g160 control'
 lock="$lab/20261120-secondary-ap-guard8/.lab-control.lock"
 [[ -f $lock && ! -L $lock && -O $lock ]] || fail 'lab lock'
-exec 8<>"$lock"
+if [[ ! /proc/self/fd/8 -ef "$lock" ]]; then exec 8<>"$lock"; fi
 flock -n 8 || fail 'lab busy'
 h=$(dirname "$(realpath "$0")")
-mkdir -m 700 "$out"
+source "$(dirname "$(realpath "$0")")/trial-output.sh"
+create_trial_output "$base" "$out"
 exec > >(tee "$out/wrapper.log") 2>&1
 run_load(){
     local tag=$1 option=$2 dir="$base/harness-verification/${out##*/}-$1" case_path

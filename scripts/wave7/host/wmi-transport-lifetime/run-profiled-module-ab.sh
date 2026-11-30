@@ -52,7 +52,7 @@ h=$(dirname "$(realpath "$0")")
 t="$h/../secondary-ap/trial-native-image.sh"
 lock="$lab/20261120-secondary-ap-guard8/.lab-control.lock"
 [[ -f $lock && ! -L $lock && -O $lock ]] || fail 'lab lock'
-exec 8<>"$lock"
+if [[ ! /proc/self/fd/8 -ef "$lock" ]]; then exec 8<>"$lock"; fi
 flock -n 8 || fail 'lab busy'
 profile=$(jq -er .band_profile "$parent/native-manifest.json")
 [[ "$profile" == "$(jq -er .band_profile "$candidate/native-manifest.json")" ]] || fail 'RF mismatch'
@@ -68,7 +68,8 @@ jq -en --slurpfile p "$parent/native-manifest.json" --slurpfile c "$candidate/na
     ($c.module_sha256 | with_entries(select(.value != $p.module_sha256[.key]))) == $r.module_sha256
 ' >/dev/null || fail 'unattested module contrast'
 bash "$t" --verify-artifacts "$candidate" "$parent"
-mkdir -m 700 "$out"
+source "$(dirname "$(realpath "$0")")/trial-output.sh"
+create_trial_output "$candidate" "$out"
 exec > >(tee "$out/wrapper.log") 2>&1
 printf '%s\n' "$plan" > "$out/contrast-plan.json"
 run_load(){

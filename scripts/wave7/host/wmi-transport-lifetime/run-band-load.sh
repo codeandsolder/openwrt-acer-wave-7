@@ -26,7 +26,8 @@ case "$profile" in
   6g160) band=6; geometry='channel 5 (5975 MHz), width: 160 MHz, center1: 6025 MHz' ;;
   *) fail 'unknown RF profile' ;;
 esac
-mkdir -m 700 "$out"
+source "$(dirname "$(realpath "$0")")/trial-output.sh"
+create_trial_output "$base" "$out"
 exec > >(tee "$out/wrapper.log") 2>&1
 remote(){
     ssh -T -i /home/jan/.ssh/wave7-root-rsa -o BindInterface=enp4s0f4u2u4 -o BindAddress=192.168.76.2 \

@@ -19,7 +19,8 @@ lab=/home/jan/firmware/wave7/trials
 [[ -z $resume || $resume == "$candidate"/harness-verification/* ]] || fail 'resume directory'
 h=$(dirname "$(dirname "$(realpath "$0")")")
 t="$h/secondary-ap/trial-native-image.sh"
-mkdir -m 700 "$out"
+source "$(dirname "$(realpath "$0")")/trial-output.sh"
+create_trial_output "$candidate" "$out"
 exec > >(tee "$out/wrapper.log") 2>&1
 lock="$lab/20261120-secondary-ap-guard8/.lab-control.lock"
 [[ -f $lock && ! -L $lock && -O $lock ]] || fail 'invalid lab lock'

@@ -25,7 +25,8 @@ flock -n 8 || fail 'lab busy'
 [[ $(cat "$prev/status") == SOAK_PASS ]] || fail 'predecessor soak'
 bash "$t" --verify-artifacts "$candidate" "$parent"
 bash "$t" --verify-artifacts "$parent" "$candidate"
-mkdir -m 700 "$out"
+source "$(dirname "$(realpath "$0")")/trial-output.sh"
+create_trial_output "$candidate" "$out"
 exec > >(tee "$out/wrapper.log") 2>&1
 printf '%s\n' "$disposition" "$@" > "$out/plan.txt"
 bash "$t" --run-native "$candidate" "$parent" "$prev" | tee "$out/candidate-native.log"
