@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "COMPLETION_AFFINITY_FAIL $*" >&2; exit 1; }
-[[ $# == 3 || $# == 4 ]] || fail 'usage: RUN OUTPUT wifi|edma [a|b]'
+[[ $# == 3 || $# == 4 ]] || fail 'usage: RUN OUTPUT wifi|edma|factorial [a|b]'
 run=$(realpath -e "$1")
 base=$(dirname "$(dirname "$run")")
 out=$(realpath -m "$2")
@@ -12,6 +12,7 @@ flow=${4:-a}
 case "$3" in
     wifi) candidate=--irq-diagnostic=reo-tx; contrast=--compare-irq; flag=matched_except_irq ;;
     edma) candidate=--edma-tx-diagnostic; contrast=--compare-edma-tx; flag=matched_except_edma_tx ;;
+    factorial) ;;
     *) fail 'completion domain' ;;
 esac
 lab=/home/jan/firmware/wave7/trials
@@ -47,9 +48,26 @@ compare(){
     jq -e --arg key "$predicate" '.[$key] == true' "$out/$name.json" >/dev/null
 }
 run_load a --irq-diagnostic=reo-all
-run_load b "$candidate"
-run_load a2 --irq-diagnostic=reo-all
-compare a b ab "$flag" "$contrast"
-compare a2 b a2b "$flag" "$contrast"
-compare a a2 drift matched
+if [[ $3 == factorial ]]; then
+    # Change one domain per edge; both paths back to the control must
+    # qualify independently. A second unmodified control measures drift.
+    run_load wifi --irq-diagnostic=reo-tx
+    run_load both --completion-affinity-both
+    run_load edma --edma-tx-diagnostic
+    run_load a2 --irq-diagnostic=reo-all
+    compare a wifi a-wifi matched_except_irq --compare-irq
+    compare a edma a-edma matched_except_edma_tx --compare-edma-tx
+    compare wifi both wifi-both matched_except_edma_tx --compare-edma-tx
+    compare edma both edma-both matched_except_irq --compare-irq
+    compare a2 wifi a2-wifi matched_except_irq --compare-irq
+    compare a2 edma a2-edma matched_except_edma_tx --compare-edma-tx
+    compare a a2 drift matched
+    uv run --offline --no-project python -B "$h/completion-factorial.py" "$out" > "$out/factorial.json"
+else
+    run_load b "$candidate"
+    run_load a2 --irq-diagnostic=reo-all
+    compare a b ab "$flag" "$contrast"
+    compare a2 b a2b "$flag" "$contrast"
+    compare a a2 drift matched
+fi
 echo "COMPLETION_AFFINITY_COMPLETE $(date -Is)"

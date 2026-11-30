@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "BAND_LOAD_FAIL $*" >&2; exit 1; }
-[[ $# -ge 2 && $# -le 4 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic[=reo2|tx0|reo-all|reo-tx] | --edma-tx-diagnostic | --pmu-diagnostic | --perf-diagnostic | --perf-irq-diagnostic[=reo2|tx0|reo-all|reo-tx]] [--flow-plan=a|--flow-plan=b]'
+[[ $# -ge 2 && $# -le 4 ]] || fail 'usage: RUN OUTPUT [RESUME_MATRIX | --single-link | --rate-diagnostic | --irq-diagnostic[=reo2|tx0|reo-all|reo-tx] | --edma-tx-diagnostic | --completion-affinity-both | --pmu-diagnostic | --perf-diagnostic | --perf-irq-diagnostic[=reo2|tx0|reo-all|reo-tx]] [--flow-plan=a|--flow-plan=b]'
 run=$(realpath -e "$1")
 base=$(dirname "$(dirname "$run")")
 out=$(realpath -m "$2")
@@ -35,10 +35,11 @@ if [[ $# -ge 3 ]]; then
             irq_diagnostic=1
             if [[ $3 == *=* ]]; then irq_plan=${3#*=}; fi
         fi
-    elif [[ $3 == --edma-tx-diagnostic ]]; then
+    elif [[ $3 == --edma-tx-diagnostic || $3 == --completion-affinity-both ]]; then
         single_link=1
         irq_diagnostic=1
         irq_plan=reo-all
+        [[ $3 != --completion-affinity-both ]] || irq_plan=reo-tx
         profile_args=(--ap-edma-tx-spread)
     elif [[ $3 == --rps-diagnostic=0 || $3 == --rps-diagnostic=f ]]; then
         single_link=1
