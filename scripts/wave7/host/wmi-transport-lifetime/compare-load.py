@@ -370,10 +370,10 @@ def read_run(path, band):
     if rps_trace.exists():
         rps_mask = load.rps.witness(rps_trace.read_text(), boot, rps_plan.read_text().strip())
         for mode in load.MODES:
-            state = identity.get(f'rps_{mode}')
-            require(state is not None, 'missing RPS load-boundary state')
+            rps_state = identity.get(f'rps_{mode}')
+            require(rps_state is not None, 'missing RPS load-boundary rps_state')
             for dev in ('lan','switch'):
-                require(state['devices'].get(dev) == dict.fromkeys(
+                require(rps_state['devices'].get(dev) == dict.fromkeys(
                     ('0','1','2','3'), {'mask':rps_mask,'flows':0}),
                     'RPS profile differs from measured steering')
     return dict(path=str(path), boot=boot, revision=state['rev'], image_sha256=manifest['image_sha256'],
