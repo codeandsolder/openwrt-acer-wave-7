@@ -436,6 +436,7 @@ snapshot_reo_commands(){
 }
 htt_reader=$(cat "$(dirname "$helper")/ap-htt-reader.sh")
 tx_attempt_reader=$(cat "$(dirname "$helper")/ap-tx-attempt-reader.sh")
+rps_reader=$(cat "$(dirname "$helper")/ap-rps-reader.sh")
 snapshot_load(){
     local side=${1:?snapshot side required}
     [[ $side == before || $side == after ]] || return 2
@@ -508,6 +509,8 @@ snapshot_load(){
         fi
         cat /proc/sys/kernel/random/boot_id
         cat /proc/uptime
+        $rps_reader
+        capture_rps
         echo ==== CPU
         cat /proc/stat
         echo ==== SOFTIRQ

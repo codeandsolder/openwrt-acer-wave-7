@@ -306,6 +306,9 @@ def read_run(path, band):
                             tx_failed_per_1000=1000 * station['tx failed'] / station['tx packets'] if station['tx packets'] else None,
                             tx_airtime_us=station['tx duration'], cpu=d['cpu'], cpu_cost=d['cpu_cost'],
                             rates=d['station_rates'], irq_activity=activity)
+        if 'rps' in extra:
+            identity[f'rps_{mode}'] = extra['rps']['identity']
+            phases[mode]['softnet'] = extra['rps']['cpus']
         if lab_before:
             phases[mode]['lab_reo_hash'] = lab_hash.delta(lab_before, lab_after)
             identity[f'lab_reo_hash_{mode}'] = True

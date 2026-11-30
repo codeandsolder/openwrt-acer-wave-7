@@ -34,6 +34,10 @@ attempt_spec = importlib.util.spec_from_file_location(
     "tx_attempt", Path(__file__).with_name("tx-attempt-stats.py"))
 tx_attempt = importlib.util.module_from_spec(attempt_spec)
 attempt_spec.loader.exec_module(tx_attempt)
+rps_spec = importlib.util.spec_from_file_location(
+    "rps_profile", Path(__file__).with_name("rps-profile.py"))
+rps = importlib.util.module_from_spec(rps_spec)
+rps_spec.loader.exec_module(rps)
 MODES = ("uplink", "downlink", "bidirectional")
 CPU = re.compile(r"^cpu(\d+)\s+([\d ]+)$")
 IRQ = re.compile(r"^\s*(\d+):\s+(.*)$")
@@ -348,6 +352,8 @@ def parse(text):
     rx_text = "\n".join(header + [line for k, v in radio.items() for line in ["===" + k, *v]])
     tx = parse_tx_matrices(radio)
     extra = {}
+    if steering := rps.snapshot(sections_):
+        extra["rps"] = steering
     if mon := parse_monitor_refill(radio):
         extra["monitor_refill"] = mon
     if "CHANNEL_SURVEY" in sections_:
@@ -480,6 +486,8 @@ def compare(before, after):
                        "irq_pct": 100 * values[5] / total}
     require(a["extra"].keys() == b["extra"].keys(), "telemetry schema changed")
     extra = {}
+    if "rps" in a["extra"]:
+        extra["rps"] = rps.delta(a["extra"]["rps"], b["extra"]["rps"])
     if "channel_survey" in a["extra"]:
         extra["channel_survey"] = survey.compare(a["extra"]["channel_survey"],
                                                  b["extra"]["channel_survey"])
