@@ -15,6 +15,7 @@ irq_diagnostic=0
 irq_plan=spread
 single_link=0
 tso_payload=none
+rps_mask=none
 profile_args=()
 flow_plan=a
 if [[ $# == 4 ]]; then
@@ -34,6 +35,11 @@ if [[ $# -ge 3 ]]; then
             irq_diagnostic=1
             if [[ $3 == *=* ]]; then irq_plan=${3#*=}; fi
         fi
+    elif [[ $3 == --rps-diagnostic=0 || $3 == --rps-diagnostic=f ]]; then
+        single_link=1
+        irq_diagnostic=1
+        irq_plan=reo-all
+        rps_mask=${3#*=}
     elif [[ $3 == --single-link ]]; then
         single_link=1
     elif [[ $3 == --tso-payload=on || $3 == --tso-payload=off ]]; then
@@ -135,6 +141,7 @@ fi
 if (( irq_diagnostic )); then
     ids=("single-$band")
     rate_args=("--ap-irq-plan=$irq_plan")
+    [[ $rps_mask == none ]] || rate_args+=("--ap-ethernet-rps=$rps_mask")
 fi
 if (( rate_diagnostic )); then
     ids=("single-$band")

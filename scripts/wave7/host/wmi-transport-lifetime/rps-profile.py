@@ -78,3 +78,45 @@ def delta(a, b):
                                   for k,v in p["counters"].items()},
                          queues_before=p["gauges"], queues_after=q["gauges"])
     return dict(identity=identity, cpus=cpus)
+
+
+def witness(text, boot, requested):
+    """Prove exact eight queue changes and restorations, on the same boot."""
+    expected = {(dev, str(queue)) for dev in ("lan", "switch") for queue in range(4)}
+    lines = text.splitlines()
+    require(requested in ("0", "f") and len(lines) == 26, "incomplete RPS profile")
+    def group(rows, phase, mask):
+        result = {}
+        for line in rows:
+            m = re.fullmatch(rf"RPS_PROFILE_{phase} dev=(lan|switch) queue=rx-(\d+) ifindex=([1-9]\d*) mask={mask}", line)
+            require(m, "bad RPS profile event")
+            dev, queue, idx = m.groups()
+            key = dev, queue
+            require(key in expected and key not in result, "duplicate or unexpected RPS queue")
+            result[key] = int(idx)
+        require(result.keys() == expected, "incomplete queue set")
+        require(all(len({v for (d, _), v in result.items() if d == dev}) == 1
+                    for dev in ("lan", "switch")) and len(set(result.values())) == 2,
+                "inconsistent RPS device identity")
+        return result
+    original = group(lines[:8], "ORIGINAL", "1")
+    require(original == group(lines[8:16], "APPLIED", requested)
+            == group(lines[17:25], "RESTORE", "1"), "RPS device identity changed")
+    require(lines[16] == f"RPS_PROFILE_READY boot={boot} mask={requested} seconds=335"
+            and lines[-1] == "RPS_PROFILE_END rc=0", "RPS readiness/restore failed")
+    return int(requested,16)
+
+
+def expected_state(original, mask):
+    """Only Ethernet masks may change; RFS must be disabled."""
+    import copy
+    out = copy.deepcopy(original)
+    require(out["sock_flow_entries"] == 0, "RFS active")
+    for dev in ("lan","switch"):
+        queues = out["devices"].get(dev,{})
+        require(queues.keys() == {"0","1","2","3"} and
+                all(q == {"mask":1,"flows":0} for q in queues.values()),
+                "unexpected original Ethernet steering")
+        for q in queues.values():
+            q["mask"] = mask
+    return out

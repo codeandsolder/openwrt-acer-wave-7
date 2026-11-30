@@ -363,8 +363,21 @@ def read_run(path, band):
             require(applied.keys() <= affinity.keys() and
                     affinity == (dict.fromkeys(affinity, '0') | applied),
                     'measured affinity does not match applied IRQ profile')
+    rps_trace = Path(f'{prefix}.ap-rps-profile.txt')
+    rps_plan = Path(f'{prefix}.rps-plan.txt')
+    require(rps_trace.exists() == rps_plan.exists(), 'incomplete RPS profile evidence')
+    rps_mask = None
+    if rps_trace.exists():
+        rps_mask = load.rps.witness(rps_trace.read_text(), boot, rps_plan.read_text().strip())
+        for mode in load.MODES:
+            state = identity.get(f'rps_{mode}')
+            require(state is not None, 'missing RPS load-boundary state')
+            for dev in ('lan','switch'):
+                require(state['devices'].get(dev) == dict.fromkeys(
+                    ('0','1','2','3'), {'mask':rps_mask,'flows':0}),
+                    'RPS profile differs from measured steering')
     return dict(path=str(path), boot=boot, revision=state['rev'], image_sha256=manifest['image_sha256'],
-                identity=identity, phases=phases, irq_profile=applied)
+                identity=identity, phases=phases, irq_profile=applied, rps_profile=rps_mask)
 
 
 def doorbell_summary(tx_delta):
@@ -428,7 +441,7 @@ def retirement_summary(tx_delta):
                            rings={r: summary((r,)) for r in sorted(rings)})
     return result
 
-def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=False, require_reo_seed=None):
+def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=False, compare_rps=False, require_reo_seed=None):
     seeds = [r['identity'].get('reo_seed_witness') for r in (a, b)]
     same_boot = bool(a.get('boot')) and a.get('boot') == b.get('boot')
     if require_reo_seed is not None:
@@ -446,6 +459,20 @@ def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=Fal
         require(mismatches == ['pm', 'pm_control_profile'] and all(
             x['identity'].get('pm_control_profile') in iperf.PM_POLICIES for x in (a,b)),
                 f'PM contrast has uncontrolled differences: {mismatches}')
+    elif compare_rps:
+        require(same_boot and a.get('image_sha256') == b.get('image_sha256'),
+                'RPS contrast requires same image and boot')
+        require(a.get('rps_profile') is None and b.get('rps_profile') in (0,15),
+                'expected baseline vs attested RPS profile')
+        expected = ['diagnostic_profiles', *(f'rps_{mode}' for mode in load.MODES)]
+        require(mismatches == sorted(expected), f'RPS contrast has uncontrolled differences: {mismatches}')
+        before, after = a['identity'], b['identity']
+        require('rps-profile.txt' not in before['diagnostic_profiles'] and
+                sorted(before['diagnostic_profiles']+['rps-profile.txt']) == after['diagnostic_profiles'],
+                'unexpected diagnostic profile changes')
+        for mode in load.MODES:
+            require(load.rps.expected_state(before[f'rps_{mode}'], b['rps_profile']) ==
+                    after[f'rps_{mode}'], 'unexpected RPS steering change')
     elif compare_irq:
         require(a.get('boot') == b.get('boot') and a.get('image_sha256') == b.get('image_sha256'),
                 'IRQ contrast requires the same AP image and boot')
@@ -479,7 +506,7 @@ def compare(a, b, *, describe_unmatched=False, compare_pm=False, compare_irq=Fal
                 'before': p['latency'][family]['rtt_ms'], 'after': q['latency'][family]['rtt_ms']}
                 for family in ('v4', 'v6')},
             reo_placement=reo_placement_change(p.get('reo', {}), q.get('reo', {})))
-    return dict(reo_seed_status=seed_status, matched=not mismatches, matched_except_pm=compare_pm, matched_except_irq=compare_irq, mismatches=mismatches,
+    return dict(reo_seed_status=seed_status, matched=not mismatches, matched_except_pm=compare_pm, matched_except_irq=compare_irq, matched_except_rps=compare_rps, mismatches=mismatches,
                 baseline=a, candidate=b, changes=changes)
 
 
@@ -497,13 +524,14 @@ def main():
                         help='compare explicit requested PM policies on the same AP boot')
     parser.add_argument('--compare-irq', action='store_true',
                         help='compare an attested reversible IRQ profile on the same AP boot')
+    parser.add_argument('--compare-rps', action='store_true', help='compare an attested reversible Ethernet RPS profile on the same AP boot')
     parser.add_argument('--require-reo-seed', help='require identical boot-log witness of submitted lab seed')
     args = parser.parse_args()
-    require(sum((args.compare_pm, args.compare_irq, args.describe_unmatched)) <= 1, 'choose one comparison mode')
+    require(sum((args.compare_pm, args.compare_irq, args.compare_rps, args.describe_unmatched)) <= 1, 'choose one comparison mode')
     require(args.candidate_band is None or (args.describe_unmatched and not args.describe_run),
             'cross-band contrast must be explicitly unmatched')
     if args.describe_run:
-        require(args.candidate is None and not args.describe_unmatched and not args.compare_pm and not args.compare_irq, 'baseline mode takes one run')
+        require(args.candidate is None and not args.describe_unmatched and not args.compare_pm and not args.compare_irq and not args.compare_rps, 'baseline mode takes one run')
         result = read_run(args.baseline.resolve(), args.band)
         if args.require_reo_seed:
             seed = result['identity'].get('reo_seed_witness')
@@ -515,7 +543,7 @@ def main():
     print(json.dumps(compare(read_run(args.baseline.resolve(), args.band),
                              read_run(args.candidate.resolve(), args.candidate_band or args.band),
                              describe_unmatched=args.describe_unmatched, compare_pm=args.compare_pm,
-                             compare_irq=args.compare_irq, require_reo_seed=args.require_reo_seed), indent=2))
+                             compare_irq=args.compare_irq, compare_rps=args.compare_rps, require_reo_seed=args.require_reo_seed), indent=2))
 
 
 if __name__ == '__main__':
