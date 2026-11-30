@@ -19,6 +19,46 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def recorded_command(cmdfile):
+    line = cmdfile.read_text().splitlines()[0]
+    name, separator, command = line.partition(':=')
+    if not separator or not name.strip().startswith(('savedcmd_', 'cmd_')):
+        raise ValueError(f'invalid Kbuild command: {cmdfile}')
+    return shlex.split(command.strip())
+
+
+def source_roots(parent, commands):
+    # Backports compile against a separate kernel tree. Only its forced
+    # backport header identifies the replayed tree; the external kernel's
+    # kconfig/compiler headers must keep their original paths.
+    marker = Path('backport-include/backport/backport.h')
+    if not (parent / marker).is_file():
+        marker = Path('include/linux/kconfig.h')
+    if not (parent / marker).is_file():
+        raise ValueError('unrecognized source tree')
+    roots = {str(parent)}
+    suffix = '/' + str(marker)
+    for argv in commands:
+        for arg in argv:
+            if arg.startswith('/') and arg.endswith(suffix):
+                roots.add(arg[:-len(suffix)])
+    return sorted(roots, key=lambda root: (-len(root), root))
+
+
+def rebase_path(value, roots, destination):
+    # Command arguments may embed paths (-I, -include, prefix maps).
+    # Match the complete root, never a similarly named sibling directory,
+    # and replace all original roots in one pass.
+    pattern = '|'.join(re.escape(root) for root in roots)
+    return re.sub(r'(?:' + pattern + r')(?=/|=|$)', lambda _: str(destination), value)
+
+
+def dependency_path(value, roots, parent):
+    value = os.path.normpath(rebase_path(value, roots, parent))
+    prefix = str(parent) + '/'
+    return value[len(prefix):] if value.startswith(prefix) else value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('parent', type=Path)
@@ -60,6 +100,13 @@ def main():
                for p in (parent / m.with_suffix('.mod')).read_text().splitlines() if p}
     allowed = {Path(p) for m in modules
                for p in (parent / m.with_suffix('.mod')).read_text().splitlines() if p}
+    # Immutable parent copies can inherit command records from several
+    # previous source roots. Infer those roots from actual forced headers,
+    # not from a guessed directory name or only the most recent copy.
+    records = {obj: recorded_command(parent / obj.parent / ('.' + obj.name + '.cmd'))
+               for obj in objects}
+    roots = source_roots(parent, records.values())
+    print(f'REPLAY_ROOTS {roots}', flush=True)
     selected = {source.with_suffix('.o') for source in sources if source.suffix == '.c'}
     headers = {str(source) for source in sources if source.suffix == '.h'}
     consumers = dict.fromkeys(headers, 0)
@@ -73,10 +120,7 @@ def main():
                 line = line.strip()
                 if not line.endswith(" " + chr(92)) or line.startswith(('deps_', '$(')):
                     continue
-                dep = os.path.normpath(line[:-2])
-                if dep.startswith(str(parent)+'/'):
-                    dep = dep[len(str(parent))+1:]
-                deps.add(dep)
+                deps.add(dependency_path(line[:-2], roots, parent))
             for header in headers & deps:
                 consumers[header] += 1
                 selected.add(obj)
@@ -98,8 +142,7 @@ def main():
 
     def rebuild(target):
         cmdfile = parent / target.parent / ('.' + target.name + '.cmd')
-        cmd = cmdfile.read_text().splitlines()[0].split(':=', 1)[1].strip()
-        argv = shlex.split(cmd.replace(str(parent), str(tree)))
+        argv = [rebase_path(arg, roots, tree) for arg in recorded_command(cmdfile)]
         if '-c' in argv and Path(argv[0]).name != 'sccache':
             raise ValueError('compiler must use sccache')
         subprocess.run(argv, cwd=tree, env=env, check=True)
