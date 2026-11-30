@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rebuild changed translation units of one module on a verified parent closure.
+"""Rebuild changed translation units and header consumers on an exact parent closure.
 
 Reproduce the exact parent tree by content, then apply only the patch with an exact source allowlist.
 All untouched objects are reused from the parent, not a partial rebuild.
@@ -7,6 +7,7 @@ All untouched objects are reused from the parent, not a partial rebuild.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import os
 from pathlib import Path
 import re
 import shlex
@@ -24,16 +25,17 @@ def main():
     parser.add_argument('tree', type=Path)
     parser.add_argument('patch', type=Path)
     parser.add_argument('--source', required=True, type=Path, action='append')
-    parser.add_argument('--module', required=True, type=Path, help='module path without suffix')
+    parser.add_argument('--module', required=True, type=Path, action='append', help='module path without suffix')
+    parser.add_argument('--jobs', type=int, default=8)
     a = parser.parse_args()
-    sources, module = set(a.source), a.module
-    if len(sources) != len(a.source):
-        raise ValueError('duplicate selected source')
-    for path in (*sources, module):
+    sources, modules = set(a.source), set(a.module)
+    if len(sources) != len(a.source) or len(modules) != len(a.module):
+        raise ValueError('duplicate selected source or module')
+    for path in (*sources, *modules):
         if path.is_absolute() or '..' in path.parts or path.parts[:4] != ('drivers', 'net', 'wireless', 'ath'):
             raise ValueError(f'invalid module source path: {path}')
-    if any(source.suffix != '.c' for source in sources) or module.suffix:
-        raise ValueError('expected C source and module without suffix')
+    if any(source.suffix not in ('.c','.h') for source in sources) or any(m.suffix for m in modules) or a.jobs < 1:
+        raise ValueError('expected C/header source, module without suffix, positive job count')
     parent, tree = a.parent.resolve(), a.tree.resolve()
     if parent == tree or parent in tree.parents or tree in parent.parents:
         raise ValueError('parent and candidate must be disjoint trees')
@@ -44,15 +46,44 @@ def main():
     patch = a.patch.read_bytes()
     patch_sources = re.findall(rb'^\+\+\+ b/(.+)$', patch, re.M)
     if len(patch_sources) != len(sources) or set(patch_sources) != {str(source).encode() for source in sources}:
-        raise ValueError('only the selected translation units may change')
-    subprocess.run(['patch', '--batch', '-p1'], input=patch, cwd=tree, check=True)
+        raise ValueError('only the selected sources may change')
+    subprocess.run(['patch', '--batch', '--fuzz=0', '-p1'], input=patch, cwd=tree, check=True)
     changed = subprocess.check_output(sync[:2] + ['--dry-run', '--itemize-changes', '--no-times', '--omit-dir-times'] + sync[2:], text=True).splitlines()
     if len(changed) != len(sources) or {line.split(maxsplit=1)[1] for line in changed} != {str(source) for source in sources}:
         raise ValueError(f'unexpected input delta: {changed}')
-    objects = [Path(p) for p in (tree / module.with_suffix('.mod')).read_text().splitlines() if p]
-    selected = {source.with_suffix('.o') for source in sources}
-    if not selected <= set(objects):
-        raise ValueError('missing selected objects from module inventory')
+    inventory = {Path(p).with_suffix('') for p in
+                 (parent / 'modules.order').read_text().splitlines() if p}
+    if not modules <= inventory:
+        raise ValueError('selected module missing from parent inventory')
+    objects = {Path(p) for m in inventory
+               for p in (parent / m.with_suffix('.mod')).read_text().splitlines() if p}
+    allowed = {Path(p) for m in modules
+               for p in (parent / m.with_suffix('.mod')).read_text().splitlines() if p}
+    selected = {source.with_suffix('.o') for source in sources if source.suffix == '.c'}
+    headers = {str(source) for source in sources if source.suffix == '.h'}
+    consumers = dict.fromkeys(headers, 0)
+    if headers:
+        # Kbuild records transitive include dependencies. Normalize paths
+        # such as wifi7/../dp.h rather than relying on a textual match.
+        for obj in objects:
+            cmdfile = parent / obj.parent / ('.' + obj.name + '.cmd')
+            deps = set()
+            for line in cmdfile.read_text().splitlines():
+                line = line.strip()
+                if not line.endswith(" " + chr(92)) or line.startswith(('deps_', '$(')):
+                    continue
+                dep = os.path.normpath(line[:-2])
+                if dep.startswith(str(parent)+'/'):
+                    dep = dep[len(str(parent))+1:]
+                deps.add(dep)
+            for header in headers & deps:
+                consumers[header] += 1
+                selected.add(obj)
+        if not all(consumers.values()):
+            raise ValueError(f'header has no recorded consumer: {consumers}')
+    if not selected or not selected <= allowed:
+        raise ValueError(f'changed source/header consumers outside selected modules: {sorted(selected-allowed)}')
+    print(f'CLOSURE objects={len(selected)} headers={consumers}', flush=True)
     old_symvers = digest(parent / 'Module.symvers')
     def rebuild(target):
         cmdfile = parent / target.parent / ('.' + target.name + '.cmd')
@@ -63,10 +94,14 @@ def main():
         subprocess.run(argv, cwd=tree, check=True)
         print(f'PASS {target}', flush=True)
 
-    with ThreadPoolExecutor(max_workers=len(selected)) as executor:
+    with ThreadPoolExecutor(max_workers=min(a.jobs,len(selected))) as executor:
         list(executor.map(rebuild, sorted(selected)))
-    for target in [module.with_suffix('.o'), Path('Module.symvers'), module.with_suffix('.mod.o'), module.with_suffix('.ko')]:
-        rebuild(target)
+    for m in sorted(modules):
+        rebuild(m.with_suffix('.o'))
+    rebuild(Path('Module.symvers'))
+    for m in sorted(modules):
+        rebuild(m.with_suffix('.mod.o'))
+        rebuild(m.with_suffix('.ko'))
     if digest(tree / 'Module.symvers') != old_symvers:
         raise ValueError('module ABI changed')
     for obj in objects:
@@ -74,7 +109,7 @@ def main():
             raise ValueError(f'untouched object changed: {obj}')
     for original in parent.rglob('*.ko'):
         rel = original.relative_to(parent)
-        if rel != module.with_suffix('.ko') and digest(tree / rel) != digest(original):
+        if rel.with_suffix('') not in modules and digest(tree / rel) != digest(original):
             raise ValueError(f'untouched module changed: {rel}')
     print('MODULE_SOURCE_CLOSURE_PASS', flush=True)
 
