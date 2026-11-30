@@ -20,4 +20,9 @@ touch "$tmp/third/harness-verification"
 reject "$tmp/third" "$tmp/third/harness-verification/a"
 ln -s "$tmp/missing" "$tmp/fourth/harness-verification"
 reject "$tmp/fourth" "$tmp/fourth/harness-verification/a"
+one=$(contrast_load_output "$tmp/first" "$tmp/second/harness-verification/contrast" a2-spread)
+two=$(contrast_load_output "$tmp/first" "$tmp/third/harness-verification/contrast" a2-spread)
+[[ "$one" != "$two" && "$one" == "$(contrast_load_output "$tmp/first" "$tmp/second/harness-verification/contrast" a2-spread)" ]]
+create_trial_output "$tmp/first" "$one"
+create_trial_output "$tmp/first" "$two"
 echo TRIAL_OUTPUT_PASS

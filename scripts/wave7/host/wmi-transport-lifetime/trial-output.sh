@@ -10,3 +10,11 @@ create_trial_output(){
     [[ -d $evidence && ! -L $evidence && -O $evidence ]] || fail 'evidence root identity'
     mkdir -m 700 "$output" || fail 'output must be new'
 }
+
+# A contrast may measure several image roots. Namespace child loads by the
+# complete canonical contrast output path, not its potentially reused basename.
+contrast_load_output(){
+    local base=$1 output=$2 tag=$3 digest
+    digest=$(printf '%s' "$output" | sha256sum) || return 1
+    printf '%s/harness-verification/load-%s-%s\n' "$base" "${digest%% *}" "$tag"
+}

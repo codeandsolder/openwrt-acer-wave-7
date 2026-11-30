@@ -90,7 +90,7 @@ printf '%s\n' "$plan" > "$out/contrast-plan.json"
 run_load(){
     local run=$1 tag=$2 mode=$3 base directory case_path
     base=$(dirname "$(dirname "$run")")
-    directory="$base/harness-verification/${out##*/}-$tag"
+    directory=$(contrast_load_output "$base" "$out" "$tag") || return 1
     bash "$h/run-band-load.sh" "$run" "$directory" "$mode" "--flow-plan=$flow_plan" "${load_seed_args[@]}" || return 1
     rg -q '^BAND_LOAD_COMPLETE ' "$directory/wrapper.log" || return 1
     case_path=$(realpath -e "$(cat "$directory/single-$band-dir.txt")") || return 1
