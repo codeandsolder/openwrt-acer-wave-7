@@ -78,7 +78,6 @@ def main():
               all(re.fullmatch(r'[a-f0-9]{64}', band[k]) for k in ('before', 'after')),
               'band profile pins')
         check(not profile_spec['modules'], 'band control must retain all modules')
-        check((a.band_files is not None) == band['name'].startswith('6g'), '6 GHz private inputs')
     else:
         check(a.band_files is None, 'unexpected band files')
     if policy_trial:
@@ -141,21 +140,27 @@ def main():
                                              fit_helpers['fit_properties'](a.replacement_fit))
             shutil.copyfile(a.replacement_fit, t / 'kernel')
             check(sha(t / 'kernel') == fit_sha, 'replacement FIT copied')
-        if band_trial:
-            bands['build_fit'](t / 'kernel', t / 'band.fit', band['name'], tools, repo,
-                               profile_spec['kernel'], int(cmd('git', '-C', repo, 'show', '-s', '--format=%ct', builder)))
-            shutil.copyfile(t / 'band.fit', t / 'kernel')
-            fit_sha = sha(t / 'kernel')
         cmd(fwtool, '-i', t / 'metadata.json', a.parent)
         meta = json.loads((t / 'metadata.json').read_text())
         check(meta['version']['revision'] == profile_spec['parent_rev'] and 'acer,wave7' in meta['supported_devices'], 'parent metadata')
         inherited_band = meta.get('wave7_trial_lab_band_profile')
+        source_band = None
         if inherited_band is not None:
-            check(not (policy_trial or band_trial), 'profiled parent requires an isolated module or diagnostic kernel trial')
+            check(not policy_trial, 'profiled parent cannot take a primary-channel-only trial')
             check(set(inherited_band) == {'name', 'before', 'after'} and
                   inherited_band['name'] in bands['PROFILES'] and
                   all(re.fullmatch(r'[a-f0-9]{64}', inherited_band[k]) for k in ('before', 'after')),
                   'inherited band profile pins')
+            source_band = inherited_band['name']
+        if band_trial:
+            check(band['name'] != source_band, 'identical RF profile')
+            cross_band = bands['band_id'](source_band) != bands['band_id'](band['name'])
+            check((a.band_files is not None) == cross_band, 'band transition donor inputs')
+            bands['build_fit'](t / 'kernel', t / 'band.fit', band['name'], tools, repo,
+                               profile_spec['kernel'], int(cmd('git', '-C', repo, 'show', '-s', '--format=%ct', builder)),
+                               source_band)
+            shutil.copyfile(t / 'band.fit', t / 'kernel')
+            fit_sha = sha(t / 'kernel')
         verify_special_nodes(unsq, t / 'root')
         old_modes = modes(cmd(unsq, '-ll', t / 'root'))
         (t / 'exclude').write_text('dev/console\n')
@@ -165,6 +170,19 @@ def main():
             check('created 0 devices' in cmd(unsq, '-no-progress', '-d', root, '-exclude-file', t / 'exclude', t / 'root'), 'parent extract')
         finally:
             os.umask(old_umask)
+        profile = root / IDENTITIES[4]
+        profile_lines = [line.split('=', 1) for line in profile.read_text().splitlines()]
+        fields = dict(profile_lines)
+        check(len(fields) == len(profile_lines), 'duplicate parent profile fields')
+        check(fields['revision'] == profile_spec['parent_rev'] and fields['builder_commit'] == profile_spec['parent_builder'], 'parent profile')
+        if inherited_band is not None:
+            check(fields.get('trial_lab_band_profile') == source_band and
+                  fields.get('trial_lab_primary_channel') == str(bands['PROFILES'][source_band][1]) and
+                  fields.get('trial_lab_wireless_sha256') == inherited_band['after'] ==
+                  sha(root / 'etc/config/wireless'), 'inherited band policy identity')
+            bands['radio_section']((root / 'etc/config/wireless').read_bytes(), source_band)
+        else:
+            check('trial_lab_band_profile' not in fields, 'unattested parent band profile')
         original = read_manifest(root)
         check([p.name for p in (root / 'lib/modules').iterdir() if p.is_dir()] == [profile_spec['kernel']], 'parent kernel directory')
         if kernel_trial:
@@ -201,17 +219,19 @@ def main():
         if band_trial:
             wireless = root / 'etc/config/wireless'
             check(sha(wireless) == band['before'], 'parent wireless digest')
-            wireless.write_bytes(bands['wireless'](wireless.read_bytes(), band['name']))
+            wireless.write_bytes(bands['wireless'](wireless.read_bytes(), band['name'], source_band))
             check(sha(wireless) == band['after'], 'band wireless digest')
             if band['before'] != band['after']:
                 policy_delta.add('etc/config/wireless')
             for name, pair in bands['PINS'].items():
                 f = root / RADIO / name
-                check(f.is_file() and not f.is_symlink() and sha(f) == pair[0], 'parent band pin ' + name)
-                if band['name'].startswith('6g'):
+                before = pair[bands['band_id'](source_band) == 0x91]
+                after = pair[bands['band_id'](band['name']) == 0x91]
+                check(f.is_file() and not f.is_symlink() and sha(f) == before, 'parent band pin ' + name)
+                if before != after:
                     donor = a.band_files / Path(name).name
-                    check(donor.is_file() and sha(donor) == pair[1] and donor.stat().st_size == 109568,
-                          '6 GHz board/calibration pin ' + name)
+                    check(donor.is_file() and not donor.is_symlink() and sha(donor) == after and donor.stat().st_size == 109568,
+                          'destination board/calibration pin ' + name)
                     f.write_bytes(donor.read_bytes())
                     radio_delta.add(f.relative_to(root).as_posix())
         for rel in IDENTITIES[:4]:
@@ -219,15 +239,6 @@ def main():
             old = f.read_text()
             check(profile_spec['parent_rev'] in old, f'missing parent revision in {rel}')
             f.write_text(old.replace(profile_spec['parent_rev'], rev))
-        profile = root / IDENTITIES[4]
-        fields = dict(line.split('=', 1) for line in profile.read_text().splitlines())
-        check(fields['revision'] == profile_spec['parent_rev'] and fields['builder_commit'] == profile_spec['parent_builder'], 'parent profile')
-        if inherited_band is not None:
-            check(fields.get('trial_lab_band_profile') == inherited_band['name'] and
-                  fields.get('trial_lab_wireless_sha256') == inherited_band['after'] ==
-                  sha(root / 'etc/config/wireless'), 'inherited band policy identity')
-        else:
-            check('trial_lab_band_profile' not in fields, 'unattested parent band profile')
         for name, (before, _) in modules.items():
             if module_key(name) in fields:
                 check(fields[module_key(name)] == before, f'parent profile module: {name}')
