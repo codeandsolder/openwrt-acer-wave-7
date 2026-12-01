@@ -21,7 +21,7 @@ fi
 
 if [[ "$event" == workflow_dispatch ]]; then
     case "$mode" in
-        kernel|prebuild) packages= ;;
+        kernel|board|prebuild) packages= ;;
         packages) packages=all ;;
         *) echo "Invalid Wave 7 mode: $mode" >&2; exit 2 ;;
     esac
@@ -34,42 +34,41 @@ else
     if [[ ! "$before" =~ ^[0-9a-f]{40}$ || "$before" =~ ^0+$ ]] ||
         { ! git cat-file -e "$before^{commit}" 2>/dev/null &&
           ! git fetch --no-tags --depth=1 origin "$before"; }; then
-        # Missing history is not permission to skip validation.
-        mode=packages
-        packages=all
+        # Missing history requires a complete normal board build, not
+        # the exhaustive upstream package matrix.
+        mode=board
+        packages=
     else
         changed=$(mktemp)
         trap 'rm -f "$changed"' EXIT
         git diff --no-renames --name-only -z "$before" HEAD > "$changed"
         while IFS= read -r -d '' file; do
             case "$file" in
-                .github/workflows/wave7-kernel.yml|.github/workflows/scripts/wave7-ci-build.sh|.github/workflows/scripts/wave7-toolchain-key.sh)
+                .github/workflows/wave7-kernel.yml|.github/workflows/scripts/wave7-ci-build.sh|.github/workflows/scripts/wave7-ci-common.sh|.github/workflows/scripts/wave7-toolchain-prepare.sh|.github/workflows/scripts/wave7-toolchain-key.sh|.github/workflows/scripts/show_build_failures.sh)
                     [[ "$mode" != none ]] || mode=kernel
                     ;;
-                scripts/wave7/*|*.md|.github/*|renovate.json|LICENSE*|COPYING*)
+                scripts/wave7/host/*|*.md|.github/*|renovate.json|LICENSE*|COPYING*)
                     # The independent harness job qualifies lab/tooling changes.
                     ;;
                 config/*|include/*|tools/*|toolchain/*|scripts/*|Makefile|rules.mk|Config.in|feeds.conf.default|target/Makefile|target/toolchain/*|package/Makefile)
-                    mode=packages
-                    packages=all
+                    mode=board
                     ;;
                 package/*)
-                    mode=packages
-                    if [[ "$packages" == all ]]; then continue; fi
+                    [[ "$mode" == board ]] || mode=packages
                     dir=${file%/*}
                     name=
                     while [[ "$dir" == package/* ]]; do
                         if [[ "$dir" != */src && "$dir" != */src/* ]] &&
                             git cat-file -e "HEAD:$dir/Makefile" 2>/dev/null; then
-                            name=${dir##*/}
+                            name=${dir#package/}
                             break
                         fi
                         dir=${dir%/*}
                     done
-                    if [[ "$name" =~ ^[A-Za-z0-9_.+-]+$ ]]; then
+                    if [[ "$name" =~ ^[A-Za-z0-9_+-][A-Za-z0-9_.+-]*(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)*$ ]]; then
                         packages+="$name "
                     else
-                        packages=all
+                        mode=board
                     fi
                     ;;
                 *)
@@ -77,8 +76,7 @@ else
                     ;;
             esac
         done < "$changed"
-        if [[ "$mode" == packages && "$event" == push ]]; then packages=all; fi
-        if [[ "$packages" != all && -n "$packages" ]]; then
+        if [[ -n "$packages" ]]; then
             read -r -a names <<< "$packages"
             packages=$(printf '%s\n' "${names[@]}" | sort -u | paste -sd ' ' -)
         fi

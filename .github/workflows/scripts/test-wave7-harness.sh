@@ -9,7 +9,7 @@ for test in \
     test-load-series.py test-doorbell-series.py test-module-ab-summary.py \
     test-control-variation.py test-aql-limit-profile.py test-completion-factorial.py \
     test-ppe-rss.py test-load-pm.py \
-    test-edma-affinity.py test-rps-profile.py; do
+    test-edma-affinity.py test-rps-profile.py test-rebuild-module-roots.py; do
     uv run --offline --no-project python -B "$test"
 done
 for test in \

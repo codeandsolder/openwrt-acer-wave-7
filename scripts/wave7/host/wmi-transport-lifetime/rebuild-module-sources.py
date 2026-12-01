@@ -19,6 +19,151 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def recorded_command(cmdfile):
+    line = cmdfile.read_text().splitlines()[0]
+    name, separator, command = line.partition(':=')
+    if not separator or not name.strip().startswith(('savedcmd_', 'cmd_')):
+        raise ValueError(f'invalid Kbuild command: {cmdfile}')
+    return shlex.split(re.sub(r'\$\$|\$\(pound\)', lambda m: '$' if m[0] == '$$' else '#', command.strip()))
+
+
+def source_roots(parent, commands):
+    # Backports compile against a separate kernel tree. Only its forced
+    # backport header identifies the replayed tree; the external kernel's
+    # kconfig/compiler headers must keep their original paths.
+    marker = Path('backport-include/backport/backport.h')
+    if not (parent / marker).is_file():
+        marker = Path('include/linux/kconfig.h')
+    if not (parent / marker).is_file():
+        raise ValueError('unrecognized source tree')
+    roots = {str(parent)}
+    suffix = '/' + str(marker)
+    for argv in commands:
+        for arg in argv:
+            if arg.startswith('/') and arg.endswith(suffix):
+                roots.add(arg[:-len(suffix)])
+    return sorted(roots, key=lambda root: (-len(root), root))
+
+
+def rebase_path(value, roots, destination):
+    # Command arguments may embed paths (-I, -include, prefix maps).
+    # Match the complete root, never a similarly named sibling directory,
+    # and replace all original roots in one pass.
+    pattern = '|'.join(re.escape(root) for root in roots)
+    return re.sub(r'(?:' + pattern + r')(?=/|=|$)', lambda _: str(destination), value)
+
+
+def dependency_path(value, roots, parent):
+    value = os.path.normpath(rebase_path(value, roots, parent))
+    prefix = str(parent) + '/'
+    return value[len(prefix):] if value.startswith(prefix) else value
+
+
+def validate_relative(path):
+    if (path.is_absolute() or not path.parts or '..' in path.parts or
+            not all(re.fullmatch(r'[A-Za-z0-9_+.@-]+', part) for part in path.parts)):
+        raise ValueError(f'invalid module source path: {path}')
+
+
+def regular_input(root, path):
+    validate_relative(path)
+    f = root / path
+    if not f.is_file() or f.resolve() != f:
+        raise ValueError(f'not a regular in-tree input: {path}')
+    return f
+
+
+def refresh_compile_record(tree, target, argv):
+    # Recreate actual Kbuild dependencies, including config wildcards.
+    # Otherwise a second incremental rebuild can miss a newly added
+    # include because it is still looking at the ancestor's .cmd file.
+    depfile = target.parent / ('.' + target.name + '.d')
+    if not (tree / depfile).is_file():
+        raise ValueError(f'compiler did not emit dependency file: {target}')
+    fixdep = tree / 'scripts/basic/fixdep'
+    if not fixdep.is_file():
+        suffix = '/include/linux/kconfig.h'
+        candidates = {Path(arg[:-len(suffix)]) / 'scripts/basic/fixdep'
+                      for arg in argv if arg.startswith('/') and arg.endswith(suffix)}
+        candidates = {p for p in candidates if p.is_file()}
+        if len(candidates) != 1:
+            raise ValueError(f'cannot identify exact kernel fixdep: {target}')
+        fixdep, = candidates
+    command = shlex.join(argv).replace('$', '$$').replace('#', '$(pound)')
+    data = subprocess.check_output([str(fixdep), str(depfile), str(target), command],
+                                   cwd=tree)
+    cmdfile = tree / target.parent / ('.' + target.name + '.cmd')
+    cmdfile.write_bytes(data)
+    if recorded_command(cmdfile) != argv:
+        raise ValueError(f'cannot round-trip compiler command: {target}')
+
+
+def recorded_dependencies(cmdfile, roots, parent):
+    deps = set()
+    for line in cmdfile.read_text().splitlines():
+        line = line.strip()
+        if not line.endswith(" " + chr(92)) or line.startswith(('deps_', '$(')):
+            continue
+        deps.add(dependency_path(line[:-2], roots, parent))
+    return deps
+
+
+def header_closure(parent, objects, roots, headers):
+    # Include recorded built-in and host objects too: the module inventory
+    # alone cannot prove a shared header is private to selected modules.
+    records = {obj: parent / obj.parent / ('.' + obj.name + '.cmd')
+               for obj in objects}
+    for cmdfile in parent.rglob('.*.o.cmd'):
+        rel = cmdfile.relative_to(parent)
+        obj = rel.parent / rel.name[1:-4]
+        records.setdefault(obj, cmdfile)
+    consumers = dict.fromkeys(headers, 0)
+    selected = set()
+    for obj, cmdfile in records.items():
+        deps = recorded_dependencies(cmdfile, roots, parent)
+        for header in headers & deps:
+            consumers[header] += 1
+            selected.add(obj)
+    return selected, consumers
+
+
+def prepare_candidate(parent, tree, patch, sources):
+    # A fresh copy-on-write tree has identical source contents by
+    # construction. Validate the patch's complete path/mode inventory
+    # before applying it, rather than checksum-scanning the entire
+    # kernel twice for every one-object change.
+    if any(tree.iterdir()):
+        raise ValueError('candidate tree must be empty')
+    for source in sources:
+        regular_input(parent, source)
+    apply = ['git', 'apply', '--no-index', '--whitespace=nowarn']
+    def inspect(option):
+        return subprocess.check_output(apply + [option], input=patch, cwd=parent)
+    stats = subprocess.check_output(
+        apply + ['--numstat', '-z'], input=patch, cwd=parent)
+    entries = [item.split(b'\t', 2) for item in stats.split(b'\0') if item]
+    expected = {str(source).encode() for source in sources}
+    headers = re.findall(rb'^--- a/(.+)\n\+\+\+ b/(.+)\n', patch, re.M)
+    if (len(headers) != len(expected) or
+            any(old != new for old, new in headers) or
+            {new for _, new in headers} != expected or
+            len(entries) != len(expected) or
+            any(len(row) != 3 or not row[0].isdigit() or not row[1].isdigit()
+                for row in entries) or {row[2] for row in entries} != expected or
+            inspect('--summary')):
+        raise ValueError('patch must only modify the selected regular C/header files')
+    subprocess.run(apply + ['--check'], input=patch, cwd=parent, check=True)
+    subprocess.run(['cp', '-a', '--reflink=auto', str(parent) + '/.', str(tree)],
+                   check=True)
+    subprocess.run(apply, input=patch, cwd=tree, check=True)
+    for source in sources:
+        before = regular_input(parent, source)
+        after = regular_input(tree, source)
+        if digest(before) == digest(after) or before.stat().st_mode != after.stat().st_mode:
+            raise ValueError(f'expected content-only change: {source}')
+    print(f'CANDIDATE_PATCH_PASS files={len(sources)}', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('parent', type=Path)
@@ -33,8 +178,7 @@ def main():
     if len(sources) != len(a.source) or len(modules) != len(a.module):
         raise ValueError('duplicate selected source or module')
     for path in (*sources, *modules):
-        if path.is_absolute() or '..' in path.parts or (path.parts[:4] != ('drivers', 'net', 'wireless', 'ath') and path.parts[:2] != ('net', 'mac80211') and path.parts[:5] != ('drivers','net','ethernet','qualcomm','ppe')):
-            raise ValueError(f'invalid module source path: {path}')
+        validate_relative(path)
     if any(source.suffix not in ('.c','.h') for source in sources) or any(m.suffix for m in modules) or a.jobs < 1:
         raise ValueError('expected C/header source, module without suffix, positive job count')
     parent, tree = a.parent.resolve(), a.tree.resolve()
@@ -42,16 +186,9 @@ def main():
         raise ValueError('parent and candidate must be disjoint trees')
     if not parent.is_dir() or not tree.is_dir():
         raise ValueError('expected two existing private backports trees')
-    sync = ['rsync', '-a', '--checksum', '--delete', str(parent) + '/', str(tree) + '/']
-    subprocess.run(sync, check=True)
-    patch = a.patch.read_bytes()
-    patch_sources = re.findall(rb'^\+\+\+ b/(.+)$', patch, re.M)
-    if len(patch_sources) != len(sources) or set(patch_sources) != {str(source).encode() for source in sources}:
-        raise ValueError('only the selected sources may change')
-    subprocess.run(['patch', '--batch', '--fuzz=0', '-p1'], input=patch, cwd=tree, check=True)
-    changed = subprocess.check_output(sync[:2] + ['--dry-run', '--itemize-changes', '--no-times', '--omit-dir-times'] + sync[2:], text=True).splitlines()
-    if len(changed) != len(sources) or {line.split(maxsplit=1)[1] for line in changed} != {str(source) for source in sources}:
-        raise ValueError(f'unexpected input delta: {changed}')
+    for module in modules:
+        regular_input(parent, module.with_suffix('.mod'))
+    prepare_candidate(parent, tree, a.patch.read_bytes(), sources)
     inventory = {Path(p).with_suffix('') for p in
                  (parent / 'modules.order').read_text().splitlines() if p}
     if not modules <= inventory:
@@ -60,26 +197,19 @@ def main():
                for p in (parent / m.with_suffix('.mod')).read_text().splitlines() if p}
     allowed = {Path(p) for m in modules
                for p in (parent / m.with_suffix('.mod')).read_text().splitlines() if p}
+    # Immutable parent copies can inherit command records from several
+    # previous source roots. Infer those roots from actual forced headers,
+    # not from a guessed directory name or only the most recent copy.
+    records = {obj: recorded_command(parent / obj.parent / ('.' + obj.name + '.cmd'))
+               for obj in objects}
+    roots = source_roots(parent, records.values())
+    print(f'REPLAY_ROOTS {roots}', flush=True)
     selected = {source.with_suffix('.o') for source in sources if source.suffix == '.c'}
     headers = {str(source) for source in sources if source.suffix == '.h'}
-    consumers = dict.fromkeys(headers, 0)
+    consumers = {}
     if headers:
-        # Kbuild records transitive include dependencies. Normalize paths
-        # such as wifi7/../dp.h rather than relying on a textual match.
-        for obj in objects:
-            cmdfile = parent / obj.parent / ('.' + obj.name + '.cmd')
-            deps = set()
-            for line in cmdfile.read_text().splitlines():
-                line = line.strip()
-                if not line.endswith(" " + chr(92)) or line.startswith(('deps_', '$(')):
-                    continue
-                dep = os.path.normpath(line[:-2])
-                if dep.startswith(str(parent)+'/'):
-                    dep = dep[len(str(parent))+1:]
-                deps.add(dep)
-            for header in headers & deps:
-                consumers[header] += 1
-                selected.add(obj)
+        header_objects, consumers = header_closure(parent, objects, roots, headers)
+        selected.update(header_objects)
         if not all(consumers.values()):
             raise ValueError(f'header has no recorded consumer: {consumers}')
     if not selected or not selected <= allowed:
@@ -98,11 +228,14 @@ def main():
 
     def rebuild(target):
         cmdfile = parent / target.parent / ('.' + target.name + '.cmd')
-        cmd = cmdfile.read_text().splitlines()[0].split(':=', 1)[1].strip()
-        argv = shlex.split(cmd.replace(str(parent), str(tree)))
+        argv = [rebase_path(arg, roots, tree) for arg in recorded_command(cmdfile)]
         if '-c' in argv and Path(argv[0]).name != 'sccache':
             raise ValueError('compiler must use sccache')
+        if '-c' in argv:
+            (tree / target.parent / ('.' + target.name + '.d')).unlink(missing_ok=True)
         subprocess.run(argv, cwd=tree, env=env, check=True)
+        if '-c' in argv:
+            refresh_compile_record(tree, target, argv)
         print(f'PASS {target}', flush=True)
 
     with ThreadPoolExecutor(max_workers=min(a.jobs,len(selected))) as executor:
