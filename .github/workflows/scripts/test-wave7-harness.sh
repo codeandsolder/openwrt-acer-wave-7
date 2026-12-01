@@ -12,7 +12,7 @@ for test in \
     test-edma-affinity.py test-rps-profile.py test-rebuild-module-roots.py test-rf-state.py; do
     uv run --offline --no-project python -B "$test"
 done
-for test in summarize-mgmt-lifetime.py summarize-mgmt-driver-lifetime.py summarize-boot-wmi.py; do
+for test in summarize-mgmt-lifetime.py summarize-mgmt-driver-lifetime.py summarize-boot-wmi.py summarize-vdev-boot-log.py; do
     uv run --offline --no-project python -B "$test" --selftest
 done
 for test in \
