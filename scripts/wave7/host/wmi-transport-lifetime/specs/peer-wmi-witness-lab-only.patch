@@ -1,0 +1,257 @@
+diff --git a/drivers/net/wireless/ath/ath12k/mgmt_trace.h b/drivers/net/wireless/ath/ath12k/mgmt_trace.h
+index 4f4dce2..8abe2bb 100644
+--- a/drivers/net/wireless/ath/ath12k/mgmt_trace.h
++++ b/drivers/net/wireless/ath/ath12k/mgmt_trace.h
+@@ -59,6 +59,215 @@ TRACE_EVENT(ath12k_mgmt_lifetime,
+ 		  __entry->fc, __entry->seq, __entry->len, __entry->pending)
+ );
+ 
++TRACE_EVENT(ath12k_wmi_peer_assoc,
++	TP_PROTO(struct ath12k *ar, const struct wmi_peer_assoc_complete_cmd *cmd, const struct ath12k_wmi_peer_assoc_arg *arg),
++	TP_ARGS(ar, cmd, arg),
++	TP_STRUCT__entry(
++		__string(device, dev_name(ar->ab->dev))
++		__field(u32, pdev)
++		__field(u32, vdev)
++		__array(u8, peer, ETH_ALEN)
++		__field(u32, new_assoc)
++		__field(u32, aid)
++		__field(u32, flags)
++		__field(u32, flags_ext)
++		__field(u32, rate_caps)
++		__field(u32, nss)
++		__field(u32, phymode)
++		__field(u32, bw_nss_override)
++		__field(u32, punct)
++		__field(u32, he_count)
++		__field(u32, eht_count)
++		__field(u32, mlo)
++		__field(u32, assoc_link)
++		__field(u32, link)
++		__field(u32, eht_ops)
++		__field(u32, min_data_rate)
++		__field(u32, he_rx80)
++		__field(u32, he_tx80)
++		__field(u32, he_rx160)
++		__field(u32, he_tx160)
++		__field(u32, eht_rx80)
++		__field(u32, eht_tx80)
++		__field(u32, eht_rx160)
++		__field(u32, eht_tx160)
++		__field(u32, eht_rx320)
++		__field(u32, eht_tx320)
++	),
++	TP_fast_assign(
++		__assign_str(device);
++		__entry->pdev = ar->pdev->pdev_id;
++		__entry->vdev = le32_to_cpu(cmd->vdev_id);
++		memcpy(__entry->peer, arg->peer_mac, ETH_ALEN);
++		__entry->new_assoc = le32_to_cpu(cmd->peer_new_assoc);
++		__entry->aid = le32_to_cpu(cmd->peer_associd);
++		__entry->flags = le32_to_cpu(cmd->peer_flags);
++		__entry->flags_ext = le32_to_cpu(cmd->peer_flags_ext);
++		__entry->rate_caps = le32_to_cpu(cmd->peer_rate_caps);
++		__entry->nss = le32_to_cpu(cmd->peer_nss);
++		__entry->phymode = le32_to_cpu(cmd->peer_phymode);
++		__entry->bw_nss_override = le32_to_cpu(cmd->peer_bw_rxnss_override);
++		__entry->punct = le32_to_cpu(cmd->punct_bitmap);
++		__entry->he_count = le32_to_cpu(cmd->peer_he_mcs);
++		__entry->eht_count = arg->peer_eht_mcs_count;
++		__entry->mlo = arg->ml.enabled;
++		__entry->assoc_link = arg->ml.assoc_link;
++		__entry->link = arg->ml.ieee_link_id;
++		__entry->eht_ops = le32_to_cpu(cmd->peer_eht_ops);
++		__entry->min_data_rate = le32_to_cpu(cmd->min_data_rate);
++		__entry->he_rx80 = arg->peer_he_rx_mcs_set[0];
++		__entry->he_tx80 = arg->peer_he_tx_mcs_set[0];
++		__entry->he_rx160 = arg->peer_he_rx_mcs_set[1];
++		__entry->he_tx160 = arg->peer_he_tx_mcs_set[1];
++		__entry->eht_rx80 = arg->peer_eht_rx_mcs_set[0];
++		__entry->eht_tx80 = arg->peer_eht_tx_mcs_set[0];
++		__entry->eht_rx160 = arg->peer_eht_rx_mcs_set[1];
++		__entry->eht_tx160 = arg->peer_eht_tx_mcs_set[1];
++		__entry->eht_rx320 = arg->peer_eht_rx_mcs_set[2];
++		__entry->eht_tx320 = arg->peer_eht_tx_mcs_set[2];
++	),
++	TP_printk("device=%s pdev=%u vdev=%u peer=%pM new_assoc=%u aid=%u flags=%u flags_ext=%u rate_caps=%u nss=%u phymode=%u bw_nss_override=%u punct=%u he_count=%u eht_count=%u mlo=%u assoc_link=%u link=%u eht_ops=%u min_data_rate=%u he_rx80=%u he_tx80=%u he_rx160=%u he_tx160=%u eht_rx80=%u eht_tx80=%u eht_rx160=%u eht_tx160=%u eht_rx320=%u eht_tx320=%u",
++		  __get_str(device),
++		  __entry->pdev,
++		  __entry->vdev,
++		  __entry->peer,
++		  __entry->new_assoc,
++		  __entry->aid,
++		  __entry->flags,
++		  __entry->flags_ext,
++		  __entry->rate_caps,
++		  __entry->nss,
++		  __entry->phymode,
++		  __entry->bw_nss_override,
++		  __entry->punct,
++		  __entry->he_count,
++		  __entry->eht_count,
++		  __entry->mlo,
++		  __entry->assoc_link,
++		  __entry->link,
++		  __entry->eht_ops,
++		  __entry->min_data_rate,
++		  __entry->he_rx80,
++		  __entry->he_tx80,
++		  __entry->he_rx160,
++		  __entry->he_tx160,
++		  __entry->eht_rx80,
++		  __entry->eht_tx80,
++		  __entry->eht_rx160,
++		  __entry->eht_tx160,
++		  __entry->eht_rx320,
++		  __entry->eht_tx320
++	)
++);
++
++TRACE_EVENT(ath12k_wmi_peer_assoc_confirm,
++	TP_PROTO(struct ath12k *ar, u32 vdev, const u8 *peer),
++	TP_ARGS(ar, vdev, peer),
++	TP_STRUCT__entry(
++		__string(device, dev_name(ar->ab->dev))
++		__field(u32, pdev)
++		__field(u32, vdev)
++		__array(u8, peer, ETH_ALEN)
++	),
++	TP_fast_assign(
++		__assign_str(device);
++		__entry->pdev = ar->pdev->pdev_id;
++		__entry->vdev = vdev;
++		memcpy(__entry->peer, peer, ETH_ALEN);
++	),
++	TP_printk("device=%s pdev=%u vdev=%u peer=%pM",
++		  __get_str(device),
++		  __entry->pdev,
++		  __entry->vdev,
++		  __entry->peer
++	)
++);
++
++TRACE_EVENT(ath12k_wmi_vdev_channel,
++	TP_PROTO(struct ath12k *ar, const struct wmi_vdev_start_request_cmd *cmd, const struct ath12k_wmi_channel_params *chan, bool restart),
++	TP_ARGS(ar, cmd, chan, restart),
++	TP_STRUCT__entry(
++		__string(device, dev_name(ar->ab->dev))
++		__field(u32, pdev)
++		__field(u32, vdev)
++		__field(u32, restart)
++		__field(u32, primary)
++		__field(u32, center1)
++		__field(u32, center2)
++		__field(u32, chan_info)
++		__field(u32, reg_info1)
++		__field(u32, reg_info2)
++		__field(u32, cac_ms)
++		__field(u32, regdomain)
++		__field(u32, tx_streams)
++		__field(u32, rx_streams)
++		__field(u32, punct)
++	),
++	TP_fast_assign(
++		__assign_str(device);
++		__entry->pdev = ar->pdev->pdev_id;
++		__entry->vdev = le32_to_cpu(cmd->vdev_id);
++		__entry->restart = restart;
++		__entry->primary = le32_to_cpu(chan->mhz);
++		__entry->center1 = le32_to_cpu(chan->band_center_freq1);
++		__entry->center2 = le32_to_cpu(chan->band_center_freq2);
++		__entry->chan_info = le32_to_cpu(chan->info);
++		__entry->reg_info1 = le32_to_cpu(chan->reg_info_1);
++		__entry->reg_info2 = le32_to_cpu(chan->reg_info_2);
++		__entry->cac_ms = le32_to_cpu(cmd->cac_duration_ms);
++		__entry->regdomain = le32_to_cpu(cmd->regdomain);
++		__entry->tx_streams = le32_to_cpu(cmd->preferred_tx_streams);
++		__entry->rx_streams = le32_to_cpu(cmd->preferred_rx_streams);
++		__entry->punct = le32_to_cpu(cmd->punct_bitmap);
++	),
++	TP_printk("device=%s pdev=%u vdev=%u restart=%u primary=%u center1=%u center2=%u chan_info=%u reg_info1=%u reg_info2=%u cac_ms=%u regdomain=%u tx_streams=%u rx_streams=%u punct=%u",
++		  __get_str(device),
++		  __entry->pdev,
++		  __entry->vdev,
++		  __entry->restart,
++		  __entry->primary,
++		  __entry->center1,
++		  __entry->center2,
++		  __entry->chan_info,
++		  __entry->reg_info1,
++		  __entry->reg_info2,
++		  __entry->cac_ms,
++		  __entry->regdomain,
++		  __entry->tx_streams,
++		  __entry->rx_streams,
++		  __entry->punct
++	)
++);
++
++TRACE_EVENT(ath12k_wmi_mgmt_completion,
++	TP_PROTO(struct ath12k *ar, const struct wmi_mgmt_tx_compl_event *ev),
++	TP_ARGS(ar, ev),
++	TP_STRUCT__entry(
++		__string(device, dev_name(ar->ab->dev))
++		__field(u32, pdev)
++		__field(u32, desc)
++		__field(u32, status)
++		__field(u32, ppdu)
++		__field(u32, ack_rssi_raw)
++	),
++	TP_fast_assign(
++		__assign_str(device);
++		__entry->pdev = ar->pdev->pdev_id;
++		__entry->desc = le32_to_cpu(ev->desc_id);
++		__entry->status = le32_to_cpu(ev->status);
++		__entry->ppdu = le32_to_cpu(ev->ppdu_id);
++		__entry->ack_rssi_raw = le32_to_cpu(ev->ack_rssi);
++	),
++	TP_printk("device=%s pdev=%u desc=%u status=%u ppdu=%u ack_rssi_raw=%u",
++		  __get_str(device),
++		  __entry->pdev,
++		  __entry->desc,
++		  __entry->status,
++		  __entry->ppdu,
++		  __entry->ack_rssi_raw
++	)
++);
++
+ #endif
+ 
+ #undef TRACE_INCLUDE_PATH
+diff --git a/drivers/net/wireless/ath/ath12k/wmi.c b/drivers/net/wireless/ath/ath12k/wmi.c
+index a2cf691..abb03ce 100644
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -1360,6 +1360,7 @@ int ath12k_wmi_vdev_start(struct ath12k *ar, struct wmi_vdev_start_req_arg *arg,
+ 		   restart ? "restart" : "start", arg->vdev_id,
+ 		   arg->freq, arg->mode);
+ 
++	trace_ath12k_wmi_vdev_channel(ar, cmd, chan, restart);
+ 	if (restart)
+ 		ret = ath12k_wmi_cmd_send(wmi, skb,
+ 					  WMI_VDEV_RESTART_REQUEST_CMDID);
+@@ -2595,6 +2596,7 @@ send:
+ 		   cmd->peer_eht_cap_phy[0], cmd->peer_eht_cap_phy[1],
+ 		   cmd->peer_eht_cap_phy[2], cmd->peer_eht_ops);
+ 
++	trace_ath12k_wmi_peer_assoc(ar, cmd, arg);
+ 	ret = ath12k_wmi_cmd_send(wmi, skb, WMI_PEER_ASSOC_CMDID);
+ 	if (ret) {
+ 		ath12k_warn(ar->ab,
+@@ -7509,6 +7511,7 @@ static void ath12k_mgmt_tx_compl_event(struct ath12k_base *ab, struct sk_buff *s
+ 		goto exit;
+ 	}
+ 
++	trace_ath12k_wmi_mgmt_completion(ar, &tx_compl_param);
+ 	wmi_process_mgmt_tx_comp(ar, le32_to_cpu(tx_compl_param.desc_id),
+ 				 le32_to_cpu(tx_compl_param.status),
+ 				 le32_to_cpu(tx_compl_param.ack_rssi));
+@@ -8011,6 +8014,8 @@ static void ath12k_peer_assoc_conf_event(struct ath12k_base *ab, struct sk_buff
+ 		return;
+ 	}
+ 
++	trace_ath12k_wmi_peer_assoc_confirm(ar, peer_assoc_conf.vdev_id,
++					   peer_assoc_conf.macaddr);
+ 	complete(&ar->peer_assoc_done);
+ 	rcu_read_unlock();
+ }
