@@ -1,0 +1,16 @@
+{
+  "parent_sha": "ca9fe93b3611b7f64a98be28c7da953fd865d5ee2abe1f37164f96a4c0ef23f7",
+  "parent_rev": "r0+39019-fb91dc9e42-ap-dhcp-guard8",
+  "parent_builder": "fb91dc9e42caa3693e6301df79e803c534fab2dd",
+  "fit_sha": "59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e",
+  "kernel": "6.18.64",
+  "modules": {
+    "ath12k.ko": [
+      "1f04bdb5f44d98b5a866a168f71b435e2bad3c512f8e81e0f6e795e0948afed7",
+      "bde6c4352171f31d37671b39f955c2e5106e2dfba98978aa8d215c95e8291b01"
+    ]
+  },
+  "patch_commit": "74da8eae99f52edf261a6a88382a417de5b4b6ca",
+  "patch_key": "trial_boot_wmi_log_commit",
+  "filename": "wave7-lab-6g160-boot-wmi-log-sysupgrade.bin"
+}
