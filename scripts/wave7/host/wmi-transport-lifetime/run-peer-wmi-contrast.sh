@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Keep module and RF transitions separate. Each flash has its own supervisor.
+set -Eeuo pipefail
+umask 077
+fail(){ echo "PEER_WMI_CONTRAST_FAIL $*" >&2; exit 1; }
+[[ $# == 5 ]] || fail 'usage: CONTROL_6G WITNESS_6G WITNESS_5G PREDECESSOR_RUN OUTPUT'
+parent=$(realpath -e "$1"); six=$(realpath -e "$2"); five=$(realpath -e "$3")
+prev=$(realpath -e "$4"); out=$(realpath -m "$5")
+lab=/home/jan/firmware/wave7/trials
+[[ "$parent" == "$lab"/* && "$six" == "$lab"/* && "$five" == "$lab"/* &&
+   "$parent" != "$six" && "$six" != "$five" && "$parent" != "$five" &&
+   "$prev" == "$parent"/runs/native-* && "$out" == "$six"/harness-verification/* ]] || fail 'trial directory'
+h=$(dirname "$(realpath "$0")"); t="$h/../secondary-ap/trial-native-image.sh"
+lock="$lab/20261120-secondary-ap-guard8/.lab-control.lock"
+[[ -f $lock && ! -L $lock && -O $lock ]] || fail 'lab lock'
+if [[ ! /proc/self/fd/8 -ef "$lock" ]]; then exec 8<>"$lock"; fi
+flock -n 8 || fail 'lab busy'
+[[ $(cat "$prev/status") == SOAK_PASS ]] || fail 'predecessor soak'
+for pair in "$parent $six" "$six $five"; do
+    read -r a b <<< "$pair"
+    bash "$t" --verify-artifacts "$a" "$b"
+    bash "$t" --verify-artifacts "$b" "$a"
+    [[ $(jq -er .revision "$a/native-manifest.json") != "$(jq -er .revision "$b/native-manifest.json")" ]] || fail 'ambiguous revision'
+done
+jq -e --slurpfile p "$parent/native-manifest.json" --slurpfile f "$five/native-manifest.json" '
+    .band_profile == "6g160" and $p[0].band_profile == "6g160" and $f[0].band_profile == "5g160" and
+    .module_sha256 == $f[0].module_sha256 and
+    (.module_sha256["ath12k.ko"] != $p[0].module_sha256["ath12k.ko"]) and
+    (.module_sha256 | del(."ath12k.ko")) == ($p[0].module_sha256 | del(."ath12k.ko"))
+' "$six/native-manifest.json" >/dev/null || fail 'module/RF closure'
+source "$h/trial-output.sh"
+create_trial_output "$six" "$out"
+exec > >(tee "$out/wrapper.log") 2>&1
+# The state is updated only after a separately attested soak. A transition
+# failure without a verified rollback is never followed by another flash.
+transition(){
+    local dest=$1 from=$2 predecessor=$3 label=$4 rc=0
+    bash "$t" --run-native "$dest" "$from" "$predecessor" | tee "$out/$label.log" || rc=$?
+    next=$(sed -n 's/^RUN_DIR=//p' "$out/$label.log" | tail -1)
+    [[ "$next" == "$dest"/runs/native-* && -f $next/status ]] || fail "unknown $label state rc=$rc; inspect supervisor"
+    [[ $rc == 0 && $(cat "$next/status") == SOAK_PASS ]] || fail "$label not qualified: $(cat "$next/status"); inspect supervisor"
+    printf '%s\n' "$next" > "$out/$label-run.txt"
+}
+capture(){
+    local run=$1 base=$2 label=$3 result
+    result=$(contrast_load_output "$base" "$out" "$label")
+    bash "$h/run-association-diagnostic.sh" "$run" "$result" || return 1
+    (cd "$result"; sha256sum --strict -c diagnostic.sha256) || return 1
+    jq -e '.peer_wmi.available and (.peer_wmi.peer_commands | length > 0) and
+        ([.attempts[] | select(.subtype == "assoc-response" and .terminal_phase == "complete")] |
+            length > 0 and all(.[]; .firmware_completion != null))' "$result/management.json" >/dev/null || return 1
+    jq -e '.tx_ready == true' "$result/rf-after.json" >/dev/null || return 1
+    if [[ $label == six ]]; then
+        [[ $(cat "$result/client-exit.txt") == 0 ]] || return 1
+    fi
+    printf '%s\n' "$result" > "$out/$label-evidence.txt"
+}
+transition "$six" "$parent" "$prev" witness-six
+six_run=$next
+rc=0
+capture "$six_run" "$six" six || rc=$?
+if (( ! rc )); then
+    transition "$five" "$six" "$six_run" witness-five
+    five_run=$next
+    capture "$five_run" "$five" five || rc=$?
+    transition "$six" "$five" "$five_run" restore-six
+    six_run=$next
+fi
+transition "$parent" "$six" "$six_run" restore-parent
+(( ! rc )) || fail 'association evidence incomplete; parent restored'
+echo "PEER_WMI_CONTRAST_COMPLETE $(date -Is)"

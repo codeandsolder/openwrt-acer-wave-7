@@ -33,6 +33,39 @@ def event_fields(body):
     return row
 
 
+WMI_SCHEMAS = {
+    'ath12k_wmi_peer_assoc': (
+        'device pdev vdev peer new_assoc aid flags flags_ext rate_caps nss phymode '
+        'bw_nss_override punct he_count eht_count mlo assoc_link link eht_ops min_data_rate '
+        'he_rx80 he_tx80 he_rx160 he_tx160 eht_rx80 eht_tx80 eht_rx160 eht_tx160 eht_rx320 eht_tx320'),
+    'ath12k_wmi_peer_assoc_confirm': 'device pdev vdev peer',
+    'ath12k_wmi_vdev_channel': (
+        'device pdev vdev restart primary center1 center2 chan_info reg_info1 reg_info2 '
+        'cac_ms regdomain tx_streams rx_streams punct'),
+    'ath12k_wmi_mgmt_completion': 'device pdev desc status ppdu ack_rssi_raw',
+}
+
+
+def wmi_fields(name, body):
+    pairs = [part.split('=', 1) for part in body.split()]
+    require(all(len(p) == 2 for p in pairs), 'malformed WMI witness')
+    row = dict(pairs)
+    require(len(row) == len(pairs) and row.keys() == set(WMI_SCHEMAS[name].split()), 'WMI witness schema')
+    for key in row.keys() - {'device', 'peer'}:
+        row[key] = int(row[key])
+        require(0 <= row[key] <= 0xffffffff, 'WMI witness field range')
+    if 'peer' in row:
+        require(re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', row['peer']), 'WMI peer address')
+    if name == 'ath12k_wmi_peer_assoc':
+        require(row['he_count'] <= 2 and row['eht_count'] <= 3, 'WMI rate count')
+    if name == 'ath12k_wmi_vdev_channel':
+        row.update(phymode=row['chan_info'] & 63,
+                   passive=bool(row['chan_info'] & (1 << 7)),
+                   dfs_primary_flag=bool(row['chan_info'] & (1 << 10)),
+                   dfs_freq2_flag=bool(row['chan_info'] & (1 << 16)))
+    return row
+
+
 def interval(a,b):
     return None if a is None or b is None else round((b-a)*1000,3)
 
@@ -44,6 +77,14 @@ def parse(text):
     if not marker or marker==['0']:
         require(not any(': ath12k_mgmt_lifetime:' in l or ': ack_status_lifetime:' in l for l in text.splitlines()),'unadvertised driver trace')
         return {'boot':userspace['boot'],'driver_trace_available':False,'driver_trace_captured':False,'userspace':userspace}
+    peer_marker = re.findall(r'^AP_PEER_WMI=([01])$', text, re.M)
+    require(len(peer_marker) <= 1, 'duplicate WMI witness marker')
+    peer_available = peer_marker == ['1']
+    peer_commands = []
+    peer_pending = {}
+    peer_confirms = []
+    vdev_commands = []
+    firmware_completions = []
     active_acks={}; acks={}; queued={}; descriptors={}; awaiting_return={}; attempts=[]
     flushes=[]; active_flush={}; anomalies=[]; drops=[]; counts={}
     for line in text.splitlines():
@@ -61,6 +102,35 @@ def parse(text):
                 active_acks.pop(aid); acks[key].update(reported_at=t,acked=acked=='1',dropped=dropped=='1')
             else:
                 anomalies.append(dict(time=t,kind='unmatched_ack_release',wiphy=phy,ack_id=int(ack_id),cookie=int(cookie)))
+            continue
+        if name in WMI_SCHEMAS:
+            require(peer_available, 'unadvertised WMI witness')
+            row = wmi_fields(name, body)
+            row['time'] = t
+            radio = (row['device'], row['pdev'])
+            if name == 'ath12k_wmi_peer_assoc':
+                key = (*radio, row['vdev'], row['peer'])
+                peer_pending.setdefault(key, []).append(row)
+                peer_commands.append(row)
+            elif name == 'ath12k_wmi_peer_assoc_confirm':
+                key = (*radio, row['vdev'], row['peer'])
+                candidates = peer_pending.get(key, [])
+                # No generation ID on the firmware confirmation. Do not assign
+                # an ambiguous late confirmation to a newer command.
+                row['candidate_commands'] = len(candidates)
+                if len(candidates) == 1:
+                    cmd = candidates.pop()
+                    cmd['confirmed_at'] = t
+                    cmd['confirmation_ms'] = interval(cmd['time'], t)
+                peer_confirms.append(row)
+            elif name == 'ath12k_wmi_vdev_channel':
+                vdev_commands.append(row)
+            else:
+                firmware_completions.append(row)
+                attempt = descriptors.get((*radio, row['desc']))
+                if attempt is not None:
+                    require('firmware_completion' not in attempt, 'duplicate raw completion for live descriptor')
+                    attempt['firmware_completion'] = row
             continue
         if name!='ath12k_mgmt_lifetime': continue
         e=event_fields(body); phase=e.pop('phase'); e['time']=t; counts[phase]=counts.get(phase,0)+1
@@ -90,6 +160,10 @@ def parse(text):
             if row is None: anomalies.append(dict(kind='terminal_without_prepare',phase=phase,**e)); continue
             require(row['ack_id']==e['ack_id'],'descriptor ACK-ID changed')
             row.update(terminal_at=t,terminal_phase=phase,terminal_result=e['result'])
+            if peer_available and phase == 'complete':
+                fw = row.get('firmware_completion')
+                require(fw is not None and fw['status'] == e['result'] and fw['time'] <= t,
+                        'raw firmware completion mismatch')
         elif phase=='orphan':
             anomalies.append(dict(kind='firmware_orphan',**e))
         elif phase=='drop':
@@ -122,6 +196,9 @@ def parse(text):
     for row in attempts:
         if row['cookie'] is not None: by_cookie.setdefault((row['wiphy'],row['cookie']),[]).append(row)
     return dict(boot=userspace['boot'],driver_trace_available=True,driver_trace_captured=bool(counts),phase_counts=counts,
+                peer_wmi=dict(available=peer_available, peer_commands=peer_commands,
+                              peer_confirmations=peer_confirms, vdev_commands=vdev_commands,
+                              firmware_completions=firmware_completions),
                 userspace=userspace,ack_lifetimes=list(acks.values()),attempts=attempts,
                 flushes=flushes,anomalies=anomalies,drops=drops,
                 unmatched_queue_events=[e for q in queued.values() for e in q],
@@ -148,6 +225,37 @@ def selftest():
         try: parse(bad)
         except ValueError: pass
         else: raise AssertionError('malformed trace accepted')
+    def wmi(t, name, **values):
+        fields = dict.fromkeys(WMI_SCHEMAS[name].split(), 0)
+        fields.update(device='c000000.wifi', **values)
+        return line(t, name, ' '.join(f'{k}={v}' for k, v in fields.items()))
+    peer='02:00:00:00:00:01'
+    name='ath12k_wmi_peer_assoc'
+    cmd=wmi(1, name, vdev=1, peer=peer, nss=2, he_count=2, eht_count=2)
+    conf=wmi(1.002, 'ath12k_wmi_peer_assoc_confirm', vdev=1, peer=peer)
+    chan=wmi(0.5, 'ath12k_wmi_vdev_channel', primary=5180, center1=5210, center2=5250,
+             chan_info=(1 << 16) | 25)
+    raw=wmi(2.004, 'ath12k_wmi_mgmt_completion', desc=0, status=1, ppdu=123, ack_rssi_raw=0)
+    def extended(*lines):
+        return 'AP_PEER_WMI=1\n'+trace(*lines)
+    result=parse(extended(chan,cmd,conf,drv(2,'prepare',0,-1),drv(2.001,'submit',0,-1),
+                          drv(2.002,'submitted',0,-1),raw,drv(2.005,'complete',0,-1,result=1),
+                          drv(3,'prepare',0,-1)))
+    witness=result['peer_wmi']
+    require(witness['available'] and witness['peer_commands'][0]['confirmation_ms']==2,
+            'peer confirmation')
+    require(witness['vdev_commands'][0]['dfs_freq2_flag'] and not witness['vdev_commands'][0]['dfs_primary_flag'],
+            'VDEV channel flags')
+    require(result['attempts'][0]['firmware_completion']['ppdu']==123 and
+            'firmware_completion' not in result['attempts'][1], 'raw descriptor generation')
+    ambiguous=parse(extended(cmd,cmd,conf))['peer_wmi']
+    require(ambiguous['peer_confirmations'][0]['candidate_commands']==2 and
+            all('confirmed_at' not in x for x in ambiguous['peer_commands']), 'ambiguous confirmation')
+    for bad in (trace(cmd), extended(drv(2,'prepare',0,-1),drv(2.005,'complete',0,-1)),
+                extended(drv(2,'prepare',0,-1),raw,drv(2.005,'complete',0,-1))):
+        try: parse(bad)
+        except ValueError: pass
+        else: raise AssertionError('malformed WMI witness accepted')
     print('MGMT_DRIVER_LIFETIME_SELFTEST_PASS')
 
 

@@ -34,6 +34,11 @@ net/napi_gro_receive_entry
 net/netif_rx_entry'
 driver_mgmt_events='ath12k_mgmt/ath12k_mgmt_lifetime
 mac80211/ack_status_lifetime'
+peer_wmi_events='ath12k_mgmt/ath12k_wmi_peer_assoc
+ath12k_mgmt/ath12k_wmi_peer_assoc_confirm
+ath12k_mgmt/ath12k_wmi_vdev_channel
+ath12k_mgmt/ath12k_wmi_mgmt_completion'
+peer_wmi_trace=0
 mgmt_trace=0
 if [ "$4" = reconnect ] || [ "$4" = association ]; then
     n=0
@@ -45,6 +50,16 @@ if [ "$4" = reconnect ] || [ "$4" = association ]; then
         2) events="$events
 $driver_mgmt_events"; mgmt_trace=1 ;;
         *) echo 'incomplete management lifetime tracepoint closure' >&2; exit 1 ;;
+    esac
+    n=0
+    for ev in $peer_wmi_events; do
+        if [ -r "$root/events/$ev/format" ]; then n=$((n + 1)); fi
+    done
+    case "$n" in
+        0) ;;
+        4) events="$events
+$peer_wmi_events"; peer_wmi_trace=1 ;;
+        *) echo 'incomplete WMI peer witness closure' >&2; exit 1 ;;
     esac
     events="$events
 cfg80211/rdev_mgmt_tx
@@ -94,6 +109,7 @@ for ev in $events; do
 done
 echo 1 > "$inst/tracing_on"
 printf 'AP_MGMT_LIFETIME=%s\n' "$mgmt_trace"
+printf 'AP_PEER_WMI=%s\n' "$peer_wmi_trace"
 printf 'AP_CONTROL_TRACE_READY boot=%s\n' "$boot"
 # No fractional sleep on this BusyBox. Keep the interval bounded even if
 # the observer connection is lost, and always remove this instance.
