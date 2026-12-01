@@ -14,8 +14,10 @@ printf '=== UPTIME\n'
 cat /proc/uptime
 printf '=== LINK\n'
 "$iw" dev ap-mld0 info
-printf '=== PHY\n'
-"$iw" phy phy0 info
+# The info printer omits DFS state even with a full iw. The channels
+# command explicitly requests split wiphy dumps and prints DFS attributes.
+printf '=== CHANNELS\n'
+"$iw" phy phy0 channels
 printf '=== REG\n'
 "$iw" reg get
 printf '=== HOSTAPD\n'

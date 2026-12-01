@@ -50,8 +50,8 @@ for side in before after; do
     jq -e --arg boot "$boot" --arg profile "$profile" '.boot == $boot and .profile == $profile' \
         "$out/rf-$side.json" >/dev/null || fail 'RF snapshot identity'
 done
-jq -e '.geometry_matches and (.hostapd_high_links | length == 1) and .hostapd_status == "ENABLED"' \
-    "$out/rf-before.json" >/dev/null || fail 'RF preflight geometry/status'
+jq -e '.tx_ready == true' \
+    "$out/rf-before.json" >/dev/null || fail 'RF preflight geometry/status/DFS'
 (cd "$out"; sha256sum rf-before.txt rf-before.json rf-after.txt rf-after.json management.json > diagnostic.sha256)
 # Do not promote a failed association or turn this short case into a load result.
 echo "ASSOCIATION_DIAGNOSTIC_COMPLETE $(date -Is) client_rc=$rc"
