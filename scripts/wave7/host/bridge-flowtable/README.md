@@ -31,10 +31,14 @@ traffic using forward counters and the conntrack OFFLOAD flag. A stock kernel
 without that feature must fail, not skip or silently run the baseline.
 The optional third argument selects one case, e.g. `4-udp-pvid-vlan-change`.
 
-The 24 cases verify exact 512-byte serialized request/reply payloads over
+The 32 cases verify exact 512-byte serialized request/reply payloads over
 IPv4/IPv6 TCP/UDP with TTL/hop limit 1, plain ports, PVID untagged ports,
 VLAN uppers and tagged frames circulating in the bridge (normal-path
-fallback). Live changes after 64 verified exchanges test isolation, port
+fallback). Two additional VLAN topologies send tagged frames via tc egress
+and receive them untagged, proving the admission code cannot infer ingress
+VLAN identity from the stripped egress header. One uses the PVID, the other
+uses VID23 with the same MAC pair present in PVID17. Both must remain on
+the normal path. Live changes after 64 verified exchanges test isolation, port
 disable, FDB redirection, FDB deletion/unknown-unicast recovery, ruleset
 replacement, locked port with missing source FDB, detaching a port and
 removing a VLAN. The blocking cases require no additional packets at the
