@@ -93,25 +93,13 @@ for label in a b a2; do
     rules=$(cat "$case_dir/rules.nft")
     # nft -c validates actual userspace/kernel support. Refuse existing
     # tables before installing; never flush or delete another ruleset.
-    command="set -eu
-        test \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot'
-        if nft list table bridge $table >/dev/null 2>&1; then exit 1; fi
-        nft -c -f - <<'WAVE7_RULES'
+    command="set -- '$boot' '$table'
+rules=\$(cat <<'WAVE7_RULES'
 $rules
 WAVE7_RULES
-        nft -f - <<'WAVE7_RULES'
-$rules
-WAVE7_RULES
-        cleanup_table(){ nft delete table bridge $table; }
-        trap cleanup_table EXIT
-        trap 'exit 1' HUP INT TERM
-        echo BRIDGE_TABLE_READY
-        request=''
-        read -r -t 900 request || exit 1
-        test \"\$request\" = release
-        cleanup_table
-        trap - EXIT
-        echo BRIDGE_TABLE_REMOVED"
+)
+$(cat "$h/bridge-load-guard.sh")"
+    [[ ${#command} -lt 9000 ]] || fail 'guard command size'
     coproc GUARD { remote_stream "$command" > "$case_dir/guard.log" 2>&1; }
     guard_pid=$GUARD_PID
     exec {guard_fd}>&"${GUARD[1]}"
