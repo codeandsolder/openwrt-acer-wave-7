@@ -832,13 +832,28 @@ remote 'iw dev ap-mld0 station dump' > "$out/ap-stations-before.txt"
 if (( dual_soak || dual_load || dual_reconnect || ap_association_trace )); then
     [[ ! -s $out/ap-stations-before.txt ]] || fail 'extended hold requires an empty AP station table'
 fi
-if (( ap_link_stats )); then
+if (( ap_link_stats || ap_association_trace )); then
     tool=/home/jan/firmware/wave7/trials/20261125-netgear-primary-reo-lut/analysis/mt7925-mlo-data-20261125/iw-link-stats/iw
     digest=36d53ae834363dd824975a66d9f3efea53345c040568fc8e381b14b6f2c4a7ca
     [[ $(sha256sum "$tool" | cut -d' ' -f1) == "$digest" ]] || fail 'link stats tool identity'
     ap_link_tool=$(remote 'mktemp -d /tmp/wave7-iw.XXXXXX')
     [[ $ap_link_tool =~ ^/tmp/wave7-iw[.][a-zA-Z0-9]{6}$ ]] || fail 'link stats temporary path'
     remote_stream "set -eu; cat > '$ap_link_tool/iw'; [ \"\$(sha256sum '$ap_link_tool/iw' | cut -d' ' -f1)\" = '$digest' ]; chmod 700 '$ap_link_tool/iw'" < "$tool"
+fi
+if (( ap_association_trace )); then
+    rf_profile=$(jq -er .band_profile "$manifest")
+    rf_iw_digest=$digest
+    capture_rf(){
+        local side=$1
+        remote_stream "sh -s -- '$boot' '$ap_link_tool/iw'" \
+            < "$(dirname "$helper")/capture-rf-state.sh" > "$out/rf-$side.txt" || return 1
+        uv run --offline --no-project python -B "$(dirname "$helper")/summarize-rf-state.py" \
+            "$out/rf-$side.txt" --boot "$boot" --profile "$rf_profile" --iw-sha256 "$rf_iw_digest" \
+            > "$out/rf-$side.json"
+    }
+    capture_rf before || fail 'RF before capture'
+    jq -e '.geometry_matches and (.hostapd_high_links | length == 1) and .hostapd_status == "ENABLED"' \
+        "$out/rf-before.json" >/dev/null || fail 'RF preflight geometry/status'
 fi
 if (( ap_pmu )); then
     [[ $(remote 'sha256sum /sys/kernel/notes') == "$pmu_notes  /sys/kernel/notes" ]] ||
@@ -1301,6 +1316,9 @@ for band in "${bands[@]}"; do
     fi
     wyse "tar -C $client_data -cf - $tag" > "$prefix.client.tar" 2>"$prefix.client-archive-error.txt" || :
     remote 'cat /proc/sys/kernel/random/boot_id; dmesg' > "$prefix.ap-after.txt" 2>&1 || :
+    if (( ap_association_trace )); then
+        capture_rf after || fail 'RF after capture'
+    fi
     if [[ $ap_rps_mask != none ]]; then
         wait "$ap_rps_pid" || cases_failed=1
         ap_rps_pid=''
