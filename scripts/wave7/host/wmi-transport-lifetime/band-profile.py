@@ -46,29 +46,57 @@ def radio_pins(base, profile):
     return result
 
 
-def wireless(data, profile):
-    band, channel, width, _ = PROFILES[profile]
+def profile_options(profile):
+    band, channel, width, _ = PROFILES[profile or '5g80']
+    options = {'band': f'{band}g', 'channel': str(channel),
+               'htmode': f'EHT{width}', 'country': 'PL'}
+    if band == 6:
+        options['he_6ghz_reg_pwr_type'] = '0'
+    else:
+        options['noscan'] = '1'
+    return options
+
+
+def radio_section(data, profile):
+    """Locate a unique canonical radio1 stanza and attest its RF policy."""
+    options = profile_options(profile)
     sections = re.split(r'(?m)(?=^config )', data.decode())
     matches = [i for i, s in enumerate(sections)
                if s.startswith("config wifi-device 'radio1'\n")]
     require(len(matches) == 1, 'unique radio1')
     i = matches[0]
     s = sections[i]
-    for key, value in (('band', '5g'), ('channel', '36'), ('htmode', 'EHT80'),
-                       ('noscan', '1'), ('country', 'PL')):
-        require(re.findall(r"(?m)^\s*option " + key + r" '([^']+)'$", s) == [value],
-                'unexpected parent radio1 ' + key)
-        require(s.count(f"\toption {key} '{value}'\n") == 1, 'noncanonical radio1')
-    require(not re.search(r'(?m)^\s*(?:option|list) (?:hostapd_options|he_6ghz_reg_pwr_type)\b', s),
-            'unexpected regulatory override')
-    s = s.replace("\toption htmode 'EHT80'\n", f"\toption htmode 'EHT{width}'\n")
-    if band == 6:
-        s = s.replace("\toption band '5g'\n", "\toption band '6g'\n")
-        s = s.replace("\toption channel '36'\n", f"\toption channel '{channel}'\n")
-        # No 5 GHz HT40 scan override in 6 GHz; explicitly select indoor LPI.
-        s = s.replace("\toption noscan '1'\n", "\toption he_6ghz_reg_pwr_type '0'\n")
+    for key in ('band', 'channel', 'htmode', 'country', 'noscan',
+                'he_6ghz_reg_pwr_type', 'hostapd_options'):
+        # Reject duplicates, lists, and noncanonical alternative syntax
+        # rather than changing just the first option of an ambiguous stanza.
+        lines = re.findall(r'(?m)^\s*(?:option|list) ' + key + r'\b[^\n]*', s)
+        if key in options:
+            expected = f"\toption {key} '{options[key]}'\n"
+            require(len(lines) == 1 and s.count(expected) == 1,
+                    'unexpected source radio1 ' + key)
+        else:
+            require(not lines, 'unexpected radio1 override ' + key)
+    return sections, i
+
+
+def wireless(data, profile, source=None):
+    """Change RF geometry only, from the exact declared parent profile."""
+    sections, i = radio_section(data, source)
+    old, new = profile_options(source), profile_options(profile)
+    s = sections[i]
+    for key in ('band', 'channel', 'htmode'):
+        s = s.replace(f"\toption {key} '{old[key]}'\n",
+                      f"\toption {key} '{new[key]}'\n")
+    for previous, following in (('noscan', 'he_6ghz_reg_pwr_type'),
+                                ('he_6ghz_reg_pwr_type', 'noscan')):
+        if previous in old and following in new:
+            s = s.replace(f"\toption {previous} '{old[previous]}'\n",
+                          f"\toption {following} '{new[following]}'\n")
     sections[i] = s
-    return ''.join(sections).encode()
+    result = ''.join(sections).encode()
+    radio_section(result, profile)
+    return result
 
 
 def properties(data):
@@ -110,27 +138,47 @@ def properties(data):
     raise ValueError('missing FDT end')
 
 
-def expected_dtb(before, profile):
-    band = PROFILES[profile][0]
+def band_id(profile):
+    return 0x91 if profile and PROFILES[profile][0] == 6 else 0x53
+
+
+def hog_properties(profile, index):
+    name = HOGS[index]
+    high = index == (PROFILES[profile][0] == 6)
+    return {'gpio-hog': b'', 'gpios': struct.pack('>II', 49 + index, 0),
+            'line-name': name.encode() + b'\0',
+            'output-high' if high else 'output-low': b''}
+
+
+def expected_dtb(before, profile, source=None):
     nodes, props = before
     require(props[TLMM, 'compatible'] == b'qcom,ipq5332-tlmm\0', 'wrong GPIO controller')
     require(props[RADIO, 'compatible'] == b'qcom,qcn6432-wifi\0', 'wrong external radio')
-    require(props[RADIO, 'qcom,board_id'] == struct.pack('>I', 0x53), 'unexpected parent board ID')
+    require(props[RADIO, 'qcom,board_id'] == struct.pack('>I', band_id(source)),
+            'unexpected source board ID')
     require(props.get((TLMM, 'status'), b'okay\0') == b'okay\0', 'disabled GPIO controller')
     result = dict(props)
-    result[RADIO, 'qcom,board_id'] = struct.pack('>I', 0x91 if band == 6 else 0x53)
+    result[RADIO, 'qcom,board_id'] = struct.pack('>I', band_id(profile))
     expected_nodes = set(nodes)
-    # GPIO hogs are requested by gpiolib before the radio driver can probe.
-    # Active-high descriptors, 49/50 from stock legacy GPIO508/509.
+    # A declared source profile must have the complete, exact RF switch
+    # state; a plain parent must not have these hogs. Never erase unrelated
+    # GPIO properties or child nodes.
     for index, name in enumerate(HOGS):
         node = TLMM + '/' + name
-        require(node not in nodes, 'parent already has RF profile')
-        expected_nodes.add(node)
-        result[node, 'gpio-hog'] = b''
-        result[node, 'gpios'] = struct.pack('>II', 49 + index, 0)
-        result[node, 'line-name'] = name.encode() + b'\0'
-        high = (index == (band == 6))
-        result[node, 'output-high' if high else 'output-low'] = b''
+        actual = {key[1]: value for key, value in props.items() if key[0] == node}
+        require(not any(n.startswith(node + '/') for n in nodes), 'RF hog child node')
+        if source is None:
+            require(node not in nodes and not actual, 'parent already has RF profile')
+        else:
+            require(node in nodes and actual == hog_properties(source, index),
+                    'unexpected source RF hog ' + name)
+            expected_nodes.remove(node)
+            for key in actual:
+                del result[node, key]
+        if profile is not None:
+            expected_nodes.add(node)
+            for key, value in hog_properties(profile, index).items():
+                result[node, key] = value
     return expected_nodes, result
 
 
@@ -147,12 +195,12 @@ def reservations(data):
     raise ValueError('missing FDT reservation terminator')
 
 
-def verify_dtb(before, after, profile):
-    require(properties(after) == expected_dtb(properties(before), profile), 'unexpected DT transition')
+def verify_dtb(before, after, profile, source=None):
+    require(properties(after) == expected_dtb(properties(before), profile, source), 'unexpected DT transition')
     require(reservations(before) == reservations(after), 'DT memory reservations changed')
 
 
-def verify_fit(before, after, profile):
+def verify_fit(before, after, profile, source=None):
     helper = runpy.run_path(str(Path(__file__).with_name('build-profile-fit.py')))
     old_nodes, old = properties(before)
     new_nodes, new = properties(after)
@@ -163,14 +211,14 @@ def verify_fit(before, after, profile):
     require(new_nodes == old_nodes and new.keys() == old.keys(), 'FIT inventory changed')
     require(all(new[k] == old[k] for k in old.keys() - allowed), 'FIT kernel/metadata changed')
     require(reservations(before) == reservations(after), 'FIT memory reservations changed')
-    verify_dtb(old['/images/fdt-1', 'data'], new['/images/fdt-1', 'data'], profile)
+    verify_dtb(old['/images/fdt-1', 'data'], new['/images/fdt-1', 'data'], profile, source)
 
 
 def command(*args):
     subprocess.run([str(x) for x in args], check=True, stdout=subprocess.DEVNULL)
 
 
-def build_fit(parent, output, profile, tools, repo, kernel, epoch):
+def build_fit(parent, output, profile, tools, repo, kernel, epoch, source=None):
     require(not output.exists(), 'output exists')
     helper = runpy.run_path(str(Path(__file__).with_name('build-profile-fit.py')))
     _, old = properties(parent.read_bytes())
@@ -178,29 +226,33 @@ def build_fit(parent, output, profile, tools, repo, kernel, epoch):
     require(old['/images/kernel-1', 'compression'] == b'lzma\0', 'kernel compression')
     require(old['/configurations', 'default'] == b'config@mi04.1-c2\0', 'board config')
     original = old['/images/fdt-1', 'data']
-    band = PROFILES[profile][0]
     with tempfile.TemporaryDirectory(prefix='.band-fit-', dir=output.parent) as tmp:
         t = Path(tmp)
         dtb = t / 'board.dtb'
         dtb.write_bytes(original)
-        expected_dtb(properties(original), profile)
-        if band == 6:
-            # libfdt path lookup for an unaddressed node can match a sibling
-            # with a unit address. Recompile the unique board-ID property
-            # and verify the exact node/property inventory instead.
+        expected_dtb(properties(original), profile, source)
+        if band_id(source) != band_id(profile):
+            # libfdt can match an unaddressed node to a sibling with a
+            # unit address. Recompile the unique board-ID property and
+            # verify the exact node/property inventory instead.
             dts = subprocess.check_output(['dtc', '-I', 'dtb', '-O', 'dts', str(dtb)], text=True)
-            require(dts.count('qcom,board_id = <0x53>;') == 1, 'unique stock board ID')
-            (t / 'board.dts').write_text(dts.replace('qcom,board_id = <0x53>;',
-                                                    'qcom,board_id = <0x91>;'))
+            before = f'qcom,board_id = <{band_id(source):#x}>;'
+            after = f'qcom,board_id = <{band_id(profile):#x}>;'
+            require(dts.count(before) == 1, 'unique stock board ID')
+            (t / 'board.dts').write_text(dts.replace(before, after))
             command('dtc', '-I', 'dts', '-O', 'dtb', '-o', dtb, t / 'board.dts')
         for index, name in enumerate(HOGS):
             node = TLMM + '/' + name
+            if source is not None:
+                command('fdtput', '-r', dtb, node)
+            if profile is None:
+                continue
             command('fdtput', '-c', dtb, node)
             command('fdtput', dtb, node, 'gpio-hog')
             command('fdtput', '-t', 'i', dtb, node, 'gpios', 49 + index, 0)
             command('fdtput', '-t', 's', dtb, node, 'line-name', name)
-            command('fdtput', dtb, node, 'output-high' if index == (band == 6) else 'output-low')
-        verify_dtb(original, dtb.read_bytes(), profile)
+            command('fdtput', dtb, node, 'output-high' if index == (PROFILES[profile][0] == 6) else 'output-low')
+        verify_dtb(original, dtb.read_bytes(), profile, source)
         command('sh', repo / 'scripts/wave7/verify-boot-mode-dtb.sh', 'nand', dtb, '/usr/bin/dtc')
         (t / 'image.lzma').write_bytes(old['/images/kernel-1', 'data'])
         command('sh', repo / 'scripts/mkits.sh', '-A', 'arm64', '-C', 'lzma',
@@ -212,13 +264,14 @@ def build_fit(parent, output, profile, tools, repo, kernel, epoch):
                        env={**os.environ, 'SOURCE_DATE_EPOCH': str(epoch)}, check=True,
                        stdout=subprocess.DEVNULL)
         candidate = (t / 'image.fit').read_bytes()
-        verify_fit(parent.read_bytes(), candidate, profile)
+        verify_fit(parent.read_bytes(), candidate, profile, source)
         output.write_bytes(candidate)
 
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--profile', choices=PROFILES, required=True)
+    p.add_argument('--source-profile', choices=PROFILES)
     p.add_argument('--parent', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--host-tree', type=Path, required=True)
@@ -226,5 +279,5 @@ if __name__ == '__main__':
     p.add_argument('--epoch', type=int, required=True)
     a = p.parse_args()
     build_fit(a.parent, a.output, a.profile, a.host_tree / 'staging_dir/host/bin',
-              Path(__file__).resolve().parents[4], a.kernel, a.epoch)
+              Path(__file__).resolve().parents[4], a.kernel, a.epoch, a.source_profile)
     print('BAND_FIT_PASS', a.profile, sha(a.output.read_bytes()))

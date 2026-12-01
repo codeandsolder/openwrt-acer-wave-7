@@ -1,0 +1,16 @@
+{
+  "parent_sha": "7c7b24a45b9c26749a6cd7dd7cc673ab5250cac14baff0f37e827ee9c1671361",
+  "parent_rev": "r0+39019-fd9d5b09c1-ap-dhcp-guard8",
+  "parent_builder": "fd9d5b09c1edd479fbd2575a3233e7424f51aeee",
+  "fit_sha": "59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e",
+  "kernel": "6.18.64",
+  "modules": {},
+  "patch_commit": "70057142aac930e06c9a8e184282e40b4e29b272",
+  "patch_key": "trial_rf_reprofile_commit",
+  "filename": "wave7-lab-5g160-ppe-rss-sysupgrade.bin",
+  "lab_band_profile": {
+    "name": "5g160",
+    "before": "063f67239835cc23eec6dac8202138c6f3ff53488e939b0a9c9805d6b2635671",
+    "after": "703e2829fd7ab9477d31aa57a42b4922aa845880d85365b7576b23bebd665311"
+  }
+}

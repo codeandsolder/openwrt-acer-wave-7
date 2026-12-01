@@ -57,6 +57,9 @@ validate_manifest(){
     [[ $(tar xOf "$dir/$name" sysupgrade-acer_wave7/kernel | sha256sum | cut -d' ' -f1) == "$(jq -er .fit_sha256 "$manifest")" ]] || fail 'FIT digest'
     [[ $(tar xOf "$dir/$name" sysupgrade-acer_wave7/root | sha256sum | cut -d' ' -f1) == "$(jq -er .rootfs_sha256 "$manifest")" ]] || fail 'rootfs digest'
 }
+verify_rf_fits(){
+    uv run --offline --no-project python -B "$(dirname "$(realpath "$0")")/../wmi-transport-lifetime/verify-band-transition.py" "$base" "$parent"
+}
 verify_artifacts(){
     validate_manifest "$candidate_manifest" "$base"
     validate_manifest "$rollback_manifest" "$parent"
@@ -113,6 +116,15 @@ verify_artifacts(){
             [[ $(jq -cS .module_sha256 "$candidate_manifest") == $(jq -cS .module_sha256 "$rollback_manifest") &&
                $(jq -er .kernel "$candidate_manifest") == $(jq -er .kernel "$rollback_manifest") ]] ||
                 fail 'RF experiment changed driver modules/kernel version'
+            [[ $(jq -cS '.policy_sha256 | del(.["etc/openwrt_version"], .["etc/wave7-role-profile"], .["etc/config/wireless"])' "$candidate_manifest") == \
+               $(jq -cS '.policy_sha256 | del(.["etc/openwrt_version"], .["etc/wave7-role-profile"], .["etc/config/wireless"])' "$rollback_manifest") ]] ||
+                fail 'RF experiment changed unrelated policy'
+            for field in full_module_sha256 kernel_notes_sha256 netifd_script_sha256; do
+                [[ $(jq -cS --arg key "$field" '.[$key] // null' "$candidate_manifest") == \
+                   $(jq -cS --arg key "$field" '.[$key] // null' "$rollback_manifest") ]] ||
+                    fail "RF experiment changed $field"
+            done
+            verify_rf_fits || fail 'RF experiment changed FIT kernel or unrelated DTB properties'
         fi
     else
         [[ $(jq -cS .radio_sha256 "$candidate_manifest") == $(jq -cS .radio_sha256 "$rollback_manifest") ]] ||
