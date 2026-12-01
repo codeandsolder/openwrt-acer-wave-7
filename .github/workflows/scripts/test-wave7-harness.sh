@@ -12,9 +12,12 @@ for test in \
     test-edma-affinity.py test-rps-profile.py test-rebuild-module-roots.py; do
     uv run --offline --no-project python -B "$test"
 done
+for test in summarize-mgmt-lifetime.py summarize-mgmt-driver-lifetime.py; do
+    uv run --offline --no-project python -B "$test" --selftest
+done
 for test in \
     test-band-load-options.sh test-profiled-native-trial.sh test-profiled-module-ab.sh test-guarded-native-load.sh \
-    test-lab-lock.sh test-native-predecessor.sh test-trial-output.sh test-client-restore.sh; do
+    test-association-trace.sh test-lab-lock.sh test-native-predecessor.sh test-trial-output.sh test-client-restore.sh; do
     bash "$test"
 done
 bash ../secondary-ap/test-stage.sh

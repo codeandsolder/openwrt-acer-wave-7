@@ -5,7 +5,7 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "GUARDED_NATIVE_LOAD_FAIL $*" >&2; exit 1; }
-[[ $# -ge 5 ]] || fail 'usage: CANDIDATE PARENT PREDECESSOR_RUN OUTPUT --keep-qualified|--restore LOAD_OPTIONS...'
+[[ $# -ge 5 ]] || fail 'usage: CANDIDATE PARENT PREDECESSOR_RUN OUTPUT --keep-qualified|--restore LOAD_OPTIONS...|--association-diagnostic'
 candidate=$(realpath -e "$1")
 parent=$(realpath -e "$2")
 prev=$(realpath -e "$3")
@@ -13,6 +13,9 @@ out=$(realpath -m "$4")
 disposition=$5
 shift 5
 [[ $disposition == --keep-qualified || $disposition == --restore ]] || fail 'disposition'
+if [[ ${1:-} == --association-diagnostic ]]; then
+    [[ $# == 1 && $disposition == --restore ]] || fail 'association diagnostic requires restoration and no load options'
+fi
 lab=/home/jan/firmware/wave7/trials
 [[ "$candidate" == "$lab"/* && "$parent" == "$lab"/* && "$candidate" != "$parent" &&
    "$prev" == "$parent"/runs/native-* && "$out" == "$candidate"/harness-verification/* ]] || fail 'trial directory'
@@ -36,9 +39,16 @@ run=$(sed -n 's/^RUN_DIR=//p' "$out/candidate-native.log" | tail -1)
 printf '%s\n' "$run" > "$out/candidate-run.txt"
 load_rc=0
 load_dir="$candidate/harness-verification/${out##*/}-load"
-bash "$h/run-band-load.sh" "$run" "$load_dir" "$@" || load_rc=$?
-if (( ! load_rc )); then
-    rg -q '^BAND_LOAD_COMPLETE ' "$load_dir/wrapper.log" || load_rc=1
+if [[ ${1:-} == --association-diagnostic ]]; then
+    bash "$h/run-association-diagnostic.sh" "$run" "$load_dir" || load_rc=$?
+    if (( ! load_rc )); then
+        rg -q '^ASSOCIATION_DIAGNOSTIC_COMPLETE ' "$load_dir/wrapper.log" || load_rc=1
+    fi
+else
+    bash "$h/run-band-load.sh" "$run" "$load_dir" "$@" || load_rc=$?
+    if (( ! load_rc )); then
+        rg -q '^BAND_LOAD_COMPLETE ' "$load_dir/wrapper.log" || load_rc=1
+    fi
 fi
 printf '%s\n' "$load_dir" > "$out/load-dir.txt"
 if (( load_rc )) || [[ $disposition == --restore ]]; then

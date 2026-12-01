@@ -152,7 +152,7 @@ def selftest():
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__); p.add_argument('trial',type=Path,nargs='?'); p.add_argument('--band',choices=('24','5')); p.add_argument('--selftest',action='store_true'); a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__); p.add_argument('trial',type=Path,nargs='?'); p.add_argument('--band',choices=('24','5','6')); p.add_argument('--selftest',action='store_true'); a=p.parse_args()
     if a.selftest: selftest()
     elif a.trial and a.band: print(json.dumps(parse(helpers['verify_trace'](a.trial,a.band)),indent=2))
     else: p.error('trial and band or --selftest required')
