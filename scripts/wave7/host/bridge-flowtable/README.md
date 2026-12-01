@@ -1,0 +1,49 @@
+# Bridge-family flowtable functional gate
+
+This is an isolated functional regression suite for the experimental
+[6.18 lab-only patch](../wmi-transport-lifetime/specs/bridge-port-flowtable-lab-only.patch).
+It is not a throughput test. No production host or router rules are modified.
+
+Build the dependency-free echo peer in a private build directory using managed
+sccache and the installed static musl Rust target:
+
+```sh
+sccache rustc --edition=2024 --crate-name wave7_bridge_echo_peer -D warnings \
+    --target=x86_64-unknown-linux-musl -C link-self-contained=yes \
+    -C target-feature=+crt-static -C linker=rust-lld -O echo-peer.rs \
+    -o /path/to/build/echo-peer
+```
+
+Run the ordinary-bridge baseline in a disposable guest or an isolated
+user/mount/network namespace. Use absolute paths; the test does not require
+host root when unprivileged user namespaces are enabled:
+
+```sh
+unshare --user --map-root-user --mount --net --propagation private \
+    bash -c 'set -eu; mount -t tmpfs -o mode=755 tmpfs /run; bash "$1" baseline "$2"' \
+    sh /absolute/path/test-netns.sh /absolute/path/echo-peer
+```
+
+On the patched guest (native bridge conntrack, no br_netfilter), run
+`bash test-netns.sh accelerated /absolute/path/echo-peer`. This mode **must**
+create a real bridge-family flowtable and prove both direction shortcut
+traffic using forward counters and the conntrack OFFLOAD flag. A stock kernel
+without that feature must fail, not skip or silently run the baseline.
+The optional third argument selects one case, e.g. `4-udp-pvid-vlan-change`.
+
+The 24 cases verify exact 512-byte serialized request/reply payloads over
+IPv4/IPv6 TCP/UDP with TTL/hop limit 1, plain ports, PVID untagged ports,
+VLAN uppers and tagged frames circulating in the bridge (normal-path
+fallback). Live changes after 64 verified exchanges test isolation, port
+disable, FDB redirection, FDB deletion/unknown-unicast recovery, ruleset
+replacement, locked port with missing source FDB, detaching a port and
+removing a VLAN. The blocking cases require no additional packets at the
+destination, not merely a missing reply.
+
+`build-guest-kernel.sh` builds an isolated minimal x86_64 guest from a clean
+patched source tree using managed sccache, with required config attested.
+The actual Wave 7 target still needs a complete ARM kernel/module closure.
+As of 2026-12-01, the VM build is blocked during Kbuild fixdep compile/link by
+managed sccache GCC missing system includes (#553) and LLVM invalid dependency
+rule. The source copy and strict patch application succeeded; no patched
+guest boot or accelerated-path pass has yet been obtained.
