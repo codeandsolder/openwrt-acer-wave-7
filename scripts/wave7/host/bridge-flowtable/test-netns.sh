@@ -64,7 +64,7 @@ run_case() {
     for pair in "$sw p1" "$sw p2" "$a a0" "$b b0"; do
         read -r ns dev <<< "$pair"; ip -n "$ns" link set "$dev" up
     done
-    if [[ $topology == pvid || $topology == tagged ]]; then
+    if [[ $topology == pvid || $topology == tagged || $topology == tag-pop-* ]]; then
         ip -n "$sw" link add br0 type bridge vlan_filtering 1 vlan_default_pvid 0
     else
         ip -n "$sw" link add br0 type bridge
@@ -85,12 +85,33 @@ run_case() {
     fi
     ip -n "$sw" link set "$pa" master br0
     ip -n "$sw" link set "$pb" master br0
-    if [[ $topology == pvid ]]; then
+    if [[ $topology == pvid || $topology == tag-pop-* ]]; then
         for dev in "$pa" "$pb"; do bridge_ns vlan add dev "$dev" vid 17 pvid untagged; done
     elif [[ $topology == tagged ]]; then
         for dev in "$pa" "$pb"; do bridge_ns vlan add dev "$dev" vid 17; done
     fi
     ip -n "$sw" link set br0 up
+    local tag_vid=0
+    if [[ $topology == tag-pop-* ]]; then
+        tag_vid=17
+        if [[ $topology == tag-pop-other ]]; then
+            tag_vid=23
+            for dev in "$pa" "$pb"; do
+                bridge_ns vlan add dev "$dev" vid "$tag_vid" untagged
+            done
+            # Make the erroneous PVID-based admission appear valid for
+            # the same MAC pair, even though these packets used VID23.
+            bridge_ns fdb replace 02:00:00:00:00:01 dev "$pa" master static vlan 17
+            bridge_ns fdb replace 02:00:00:00:00:02 dev "$pb" master static vlan 17
+        fi
+        # Both endpoints send tagged frames and receive untagged frames.
+        # The bridge forward hook sees the post-egress tag removal.
+        for pair in "$a $ea" "$b $eb"; do
+            read -r ns dev <<< "$pair"
+            ip netns exec "$ns" tc qdisc add dev "$dev" clsact
+            ip netns exec "$ns" tc filter add dev "$dev" egress protocol all matchall action vlan push id "$tag_vid"
+        done
+    fi
     if [[ $family == 4 ]]; then
         ip -n "$a" addr add 192.0.2.1/24 dev "$ea"
         ip -n "$b" addr add 192.0.2.2/24 dev "$eb"
@@ -156,7 +177,19 @@ EOF
     recv_b=$(counter "$b" inet endpoint received)
     echo "PHASE $name slow=$slow_ab/$slow_ba receive=$recv_a/$recv_b"
     (( recv_a >= 64 && recv_b >= 64 )) || fail "$name TTL/hoplimit or payload traffic absent"
-    if [[ $mode == accelerated && $topology != tagged ]]; then
+    if (( tag_vid )); then
+        for pair in "$a $ea" "$b $eb"; do
+            read -r ns dev <<< "$pair"
+            ip netns exec "$ns" tc -s filter show dev "$dev" egress |
+                awk '/Sent [0-9]+ bytes [0-9]+ pkt/{if ($4 >= 64) ok=1} END{exit !ok}' ||
+                fail "$name no tagged TX witness"
+        done
+        bridge_ns fdb show dev "$pa" vlan "$tag_vid" |
+            awk '/^02:00:00:00:00:01 /{ok=1} END{exit !ok}' || fail "$name no source FDB witness"
+        bridge_ns fdb show dev "$pb" vlan "$tag_vid" |
+            awk '/^02:00:00:00:00:02 /{ok=1} END{exit !ok}' || fail "$name no reverse FDB witness"
+    fi
+    if [[ $mode == accelerated && $topology != tagged && $topology != tag-pop-* ]]; then
         (( slow_ab <= 20 && slow_ba <= 20 )) || fail "$name no bidirectional shortcut"
         ip netns exec "$sw" cat /proc/net/nf_conntrack > "$gate/conntrack.log"
         awk 'index($0,"[OFFLOAD]") && index($0,"dport=19071"){hit=1} END{exit !hit}' "$gate/conntrack.log" ||
@@ -222,7 +255,7 @@ EOF
 passed=0
 for family in 4 6; do
     for proto in tcp udp; do
-        for topology in plain pvid upper tagged; do
+        for topology in plain pvid upper tagged tag-pop-pvid tag-pop-other; do
             run_case "$family" "$proto" "$topology" none
         done
     done
