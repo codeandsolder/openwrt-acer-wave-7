@@ -7,7 +7,7 @@ boot=$1
 tag=$2
 seconds=$3
 case "$seconds" in 90|150|300) ;; *) exit 2 ;; esac
-case "$4" in full|control|reconnect) ;; *) exit 2 ;; esac
+case "$4" in full|control|association|reconnect) ;; *) exit 2 ;; esac
 case "$tag" in *[!a-zA-Z0-9_-]*|'') exit 2 ;; esac
 [ "$(cat /proc/sys/kernel/random/boot_id)" = "$boot" ]
 root=/sys/kernel/tracing
@@ -35,13 +35,13 @@ net/netif_rx_entry'
 driver_mgmt_events='ath12k_mgmt/ath12k_mgmt_lifetime
 mac80211/ack_status_lifetime'
 mgmt_trace=0
-if [ "$4" = reconnect ]; then
+if [ "$4" = reconnect ] || [ "$4" = association ]; then
     n=0
     for ev in $driver_mgmt_events; do
         if [ -r "$root/events/$ev/format" ]; then n=$((n + 1)); fi
     done
     case "$n" in
-        0) ;;
+        0) [ "$4" != association ] || { echo "missing management lifetime tracepoints" >&2; exit 1; } ;;
         2) events="$events
 $driver_mgmt_events"; mgmt_trace=1 ;;
         *) echo 'incomplete management lifetime tracepoint closure' >&2; exit 1 ;;
@@ -51,8 +51,9 @@ cfg80211/rdev_mgmt_tx
 cfg80211/rdev_return_int_cookie
 cfg80211/rdev_add_station
 cfg80211/rdev_change_station
-cfg80211/rdev_del_station
-$net_events"
+cfg80211/rdev_del_station"
+    if [ "$4" = reconnect ]; then events="$events
+$net_events"; fi
 fi
 if [ "$4" = full ]; then
 for fn in $functions; do
@@ -79,6 +80,8 @@ if [ "$4" = reconnect ]; then
     for ev in $net_events; do
         echo '(name == "ap-mld0" || name == "br-lan") && (protocol == 0x0800 || protocol == 0x0806 || protocol == 0x86dd)' > "$inst/events/$ev/filter"
     done
+elif [ "$4" = association ]; then
+    echo 4096 > "$inst/buffer_size_kb"
 else
     echo 1024 > "$inst/buffer_size_kb"
 fi

@@ -139,7 +139,7 @@ def selftest():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('trial', type=Path, nargs='?')
-    parser.add_argument('--band', choices=('24','5'))
+    parser.add_argument('--band', choices=('24','5','6'))
     parser.add_argument('--selftest', action='store_true')
     args = parser.parse_args()
     if args.selftest:

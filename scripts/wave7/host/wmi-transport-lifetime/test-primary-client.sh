@@ -26,6 +26,7 @@ dual_load=0
 dual_reconnect=0
 reconnect_count=1
 reconnect_datapath=0
+ap_association_trace=0
 ap_irq_plan=none
 ap_rps_mask=none
 ap_edma_tx=0
@@ -82,6 +83,7 @@ for arg in "$@"; do
         --client-reconnect) dual_hold=1; dual_reconnect=1 ;;
         --client-reconnect-twice) dual_hold=1; dual_reconnect=1; reconnect_count=2 ;;
         --reconnect-datapath) reconnect_datapath=1 ;;
+        --ap-association-trace) ap_association_trace=1 ;;
         --flow-plan=*)
             (( !flow_plan_selected )) || fail 'one TCP flow plan'
             flow_plan=${arg#--flow-plan=}
@@ -196,6 +198,12 @@ if (( client_stall_observe )); then
     (( dual_soak && !dual_load && !dual_reconnect )) || fail 'stall trace requires isolated dual-stack hold'
     [[ $variant == upstream-prefix22-authorize-delayed-links-reconnect-teardown-privilege-trace ]] ||
         fail 'stall trace requires attested TX token trace variant'
+fi
+if (( ap_association_trace )); then
+    (( !dual_hold && !dual_load && !dual_reconnect && ${#bands[@]} == 1 )) ||
+        fail 'association trace requires one short association case'
+    [[ $variant == upstream-prefix22-authorize-single-link-trace ]] ||
+        fail 'association trace requires the single-link client variant'
 fi
 boundary_profiles=()
 if (( dhcp_boundaries )); then boundary_profiles+=(dhcp4); fi
@@ -821,7 +829,7 @@ remote 'cat /proc/sys/kernel/random/boot_id; dmesg; iw dev ap-mld0 info' > "$out
 # A stale authorized MFP station may trigger SA Query on reassociation.
 # Record the old station state rather than forcibly deleting it.
 remote 'iw dev ap-mld0 station dump' > "$out/ap-stations-before.txt"
-if (( dual_soak || dual_load || dual_reconnect )); then
+if (( dual_soak || dual_load || dual_reconnect || ap_association_trace )); then
     [[ ! -s $out/ap-stations-before.txt ]] || fail 'extended hold requires an empty AP station table'
 fi
 if (( ap_link_stats )); then
@@ -1001,6 +1009,7 @@ for band in "${bands[@]}"; do
     ap_profile=full
     if (( dual_load || dual_reconnect )); then ap_profile=control; fi
     if (( reconnect_datapath )); then ap_profile=reconnect; fi
+    if (( ap_association_trace )); then ap_profile=association; fi
     remote_stream "sh -s -- $boot $tag $observe_seconds $ap_profile" < "$helper" > "$prefix.ap-control-trace.txt" 2>&1 &
     ap_trace_pid=$!
     control_profile=$client_rx_arg

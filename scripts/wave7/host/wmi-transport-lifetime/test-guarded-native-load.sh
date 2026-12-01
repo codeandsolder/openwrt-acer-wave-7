@@ -6,7 +6,7 @@ script=$PWD/run-guarded-native-load.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fail(){ echo "fixture failure: $*" >&2; exit 17; }
-for scenario in keep restore load-failure rolled-back restoration-failure; do
+for scenario in keep restore load-failure rolled-back restoration-failure association association-failure; do
     candidate="$tmp/$scenario/candidate"
     parent="$tmp/$scenario/parent"
     prev="$parent/runs/native-old"
@@ -15,7 +15,7 @@ for scenario in keep restore load-failure rolled-back restoration-failure; do
     h=fixture
     t=fixture/native
     disposition=--keep-qualified
-    [[ $scenario != restore && $scenario != restoration-failure ]] || disposition=--restore
+    [[ $scenario != restore && $scenario != restoration-failure && $scenario != association* ]] || disposition=--restore
     bash(){
         if [[ $1 == "$t" ]]; then
             [[ $2 == --run-native ]]
@@ -32,7 +32,15 @@ for scenario in keep restore load-failure rolled-back restoration-failure; do
                 else echo SOAK_PASS > "$run/status"; fi
             fi
         else
-            [[ $1 == "$h/run-band-load.sh" && $2 == "$candidate/runs/native-new" ]]
+            [[ $2 == "$candidate/runs/native-new" ]]
+            if [[ $scenario == association* ]]; then
+                [[ $1 == "$h/run-association-diagnostic.sh" && $# == 3 ]]
+                mkdir -p "$3"
+                if [[ $scenario == association-failure ]]; then return 42; fi
+                echo 'ASSOCIATION_DIAGNOSTIC_COMPLETE now client_rc=1' > "$3/wrapper.log"
+                return 0
+            fi
+            [[ $1 == "$h/run-band-load.sh" ]]
             mkdir -p "$3"
             if [[ $scenario == load-failure ]]; then return 42; fi
             echo 'BAND_LOAD_COMPLETE now' > "$3/wrapper.log"
@@ -40,13 +48,13 @@ for scenario in keep restore load-failure rolled-back restoration-failure; do
     }
     # Separate shell for the real fail()/exit paths.
     rc=0
-    ( set -- --single-link; source <(sed -n '/^bash "\$t" --run-native "\$candidate"/,$p' "$script") ) || rc=$?
+    ( if [[ $scenario == association* ]]; then set -- --association-diagnostic; else set -- --single-link; fi; source <(sed -n '/^bash "\$t" --run-native "\$candidate"/,$p' "$script") ) || rc=$?
     case "$scenario" in
         keep)
             [[ $rc == 0 && ! -e $out/restored-run.txt && -s $out/load-dir.txt ]] ;;
-        restore)
+        restore|association)
             [[ $rc == 0 && $(cat "$out/restored-run.txt") == "$parent/runs/native-new" ]] ;;
-        load-failure)
+        load-failure|association-failure)
             [[ $rc == 17 && $(cat "$out/restored-run.txt") == "$parent/runs/native-new" ]] ;;
         rolled-back)
             [[ $rc == 17 && ! -e $out/load-dir.txt && ! -e $out/restored-run.txt ]] ;;
