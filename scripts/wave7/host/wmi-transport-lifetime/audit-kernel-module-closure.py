@@ -43,9 +43,9 @@ def builtin_symbols(path):
     return symbols
 
 
-def audit(parent, candidate, kernel_symvers, nm, kernel):
+def audit(parent, candidate, kernel_symvers, nm, kernel, additions):
     old, new = inventory(parent), inventory(candidate)
-    require(old.keys() == new.keys(), f'module inventory: missing={sorted(old.keys()-new.keys())}, extra={sorted(new.keys()-old.keys())}')
+    require(not old.keys()-new.keys() and new.keys()-old.keys() == additions, f'module inventory: missing={sorted(old.keys()-new.keys())}, extra={sorted(new.keys()-old.keys())}')
     builtin = builtin_symbols(kernel_symvers)
     provider = dict.fromkeys(builtin, 'vmlinux')
     modules = {}
@@ -53,7 +53,11 @@ def audit(parent, candidate, kernel_symvers, nm, kernel):
         name = command('modinfo', '-F', 'name', path).strip().replace('-', '_')
         require(name and name not in modules, f'module identity: {filename}')
         vermagic = command('modinfo', '-F', 'vermagic', path).strip()
-        require(vermagic.split()[0] == kernel and vermagic == command('modinfo', '-F', 'vermagic', old[filename]).strip(), f'vermagic: {filename}')
+        require(vermagic.split()[0] == kernel, f'vermagic: {filename}')
+        if filename in old:
+            require(vermagic == command('modinfo', '-F', 'vermagic', old[filename]).strip(), f'parent vermagic: {filename}')
+        else:
+            require(vermagic in {command('modinfo', '-F', 'vermagic', f).strip() for f in old.values()}, f'addition vermagic: {filename}')
         depends = set(filter(None, command('modinfo', '-F', 'depends', path).strip().replace('-', '_').split(',')))
         exports = {x.split()[-1].removeprefix('__kstrtab_') for x in command(nm, path).splitlines()
                    if x.split() and x.split()[-1].startswith('__kstrtab_')}
@@ -61,7 +65,7 @@ def audit(parent, candidate, kernel_symvers, nm, kernel):
         for symbol in exports:
             require(symbol not in provider, f'duplicate symbol {symbol}: {provider.get(symbol)}, {name}')
             provider[symbol] = name
-        modules[name] = dict(filename=filename, sha256=digest(path), parent_sha256=digest(old[filename]),
+        modules[name] = dict(filename=filename, sha256=digest(path), parent_sha256=digest(old[filename]) if filename in old else None,
                              depends=sorted(depends), imports=imports, exports=exports)
     for name, mod in modules.items():
         require(set(mod['depends']) <= modules.keys(), f'missing declared dependency: {name}')
@@ -89,8 +93,9 @@ def main():
         parser.add_argument('--' + name, required=True, type=Path)
     parser.add_argument('--nm', required=True)
     parser.add_argument('--kernel', required=True)
+    parser.add_argument('--add-module', action='append', default=[])
     args = parser.parse_args()
-    print(json.dumps(audit(args.parent, args.candidate, args.kernel_symvers, args.nm, args.kernel),
+    print(json.dumps(audit(args.parent, args.candidate, args.kernel_symvers, args.nm, args.kernel, set(args.add_module)),
                      indent=2, sort_keys=True))
 
 
