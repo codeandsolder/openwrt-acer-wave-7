@@ -1,0 +1,585 @@
+diff --git a/include/linux/netfilter.h b/include/linux/netfilter.h
+index 0aea506..440bd22 100644
+--- a/include/linux/netfilter.h
++++ b/include/linux/netfilter.h
+@@ -67,9 +67,18 @@ static inline void nf_inet_addr_mask(const union nf_inet_addr *a1,
+ #endif
+ }
+ 
++struct nf_br_flow_path {
++	u32 ifindex;
++	u16 vid;
++};
++
+ struct nf_br_utils {
+ 	bool (*fdb_valid_dst)(const struct net_device *dev,
+ 			      const unsigned char *addr, u16 vid);
++	bool (*flow_path)(const struct net_device *in,
++			  const struct net_device *out,
++			  const struct sk_buff *skb,
++			  struct nf_br_flow_path *path, bool refresh);
+ };
+ 
+ extern const struct nf_br_utils __rcu *nf_br_utils_hook;
+diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
+index d733d26..9bacaf8 100644
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -180,6 +180,7 @@ enum nf_flow_flags {
+ enum flow_offload_type {
+ 	NF_FLOW_OFFLOAD_UNSPEC	= 0,
+ 	NF_FLOW_OFFLOAD_ROUTE,
++	NF_FLOW_OFFLOAD_BRIDGE,
+ };
+ 
+ struct flow_offload {
+@@ -189,6 +190,7 @@ struct flow_offload {
+ 	u16					type;
+ 	u32					timeout;
+ 	u32					priority;
++	struct nf_br_flow_path		bridge;
+ 	struct rcu_head				rcu_head;
+ };
+ 
+@@ -235,6 +237,8 @@ struct nft_pktinfo;
+ int nft_flow_route(const struct nft_pktinfo *pkt, const struct nf_conn *ct,
+ 		   struct nf_flow_route *route, enum ip_conntrack_dir dir,
+ 		   struct nft_flowtable *ft);
++int nft_flow_bridge(struct flow_offload *flow, const struct nft_pktinfo *pkt,
++		    enum ip_conntrack_dir dir, struct nft_flowtable *ft);
+ 
+ static inline int
+ nf_flow_table_offload_add_cb(struct nf_flowtable *flow_table,
+@@ -334,6 +338,8 @@ unsigned int nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
+ 				     const struct nf_hook_state *state);
+ unsigned int nf_flow_offload_ipv6_hook(void *priv, struct sk_buff *skb,
+ 				       const struct nf_hook_state *state);
++unsigned int nf_flow_offload_bridge_hook(void *priv, struct sk_buff *skb,
++					const struct nf_hook_state *state);
+ 
+ #if (IS_BUILTIN(CONFIG_NF_FLOW_TABLE) && IS_ENABLED(CONFIG_DEBUG_INFO_BTF)) || \
+     (IS_MODULE(CONFIG_NF_FLOW_TABLE) && IS_ENABLED(CONFIG_DEBUG_INFO_BTF_MODULES))
+diff --git a/net/bridge/br_nf_utils.c b/net/bridge/br_nf_utils.c
+index 7de4cc6..9ea4944 100644
+--- a/net/bridge/br_nf_utils.c
++++ b/net/bridge/br_nf_utils.c
+@@ -23,8 +23,121 @@ static bool nf_br_fdb_valid_dst(const struct net_device *dev,
+ 	return !f || READ_ONCE(f->dst) == p;
+ }
+ 
++/* Validate the actual bridge ports, not a peeled hardware path. */
++static bool nf_br_flow_path(const struct net_device *in,
++			   const struct net_device *out,
++			   const struct sk_buff *skb,
++			   struct nf_br_flow_path *path, bool refresh)
++{
++	struct net_bridge_port *src, *dst;
++	struct net_bridge_fdb_entry *sf, *df;
++	const struct ethhdr *eth = eth_hdr(skb);
++	struct net_bridge *br;
++	unsigned long now = jiffies;
++	u16 vid = 0;
++#ifdef CONFIG_BRIDGE_VLAN_FILTERING
++	struct net_bridge_vlan *sv = NULL, *dv = NULL;
++#endif
++
++	src = br_port_get_check_rcu(in);
++	dst = br_port_get_check_rcu(out);
++	if (!src || !dst || src->br != dst->br)
++		return false;
++
++	br = src->br;
++	if (READ_ONCE(br->dev->flags) & IFF_PROMISC ||
++	    !is_valid_ether_addr(eth->h_source) ||
++	    !is_valid_ether_addr(eth->h_dest) ||
++	    !netif_running(in) || !netif_running(out) ||
++	    !netif_carrier_ok(in) || !netif_carrier_ok(out) ||
++	    (src == dst && !(READ_ONCE(src->flags) & BR_HAIRPIN_MODE)) ||
++	    (READ_ONCE(src->flags) & READ_ONCE(dst->flags) & BR_ISOLATED) ||
++	    ((READ_ONCE(src->flags) | READ_ONCE(dst->flags)) & BR_VLAN_TUNNEL))
++		return false;
++
++#ifdef CONFIG_NET_SWITCHDEV
++	if (skb->offload_fwd_mark)
++		return false;
++#endif
++
++	if ((!br_mst_is_enabled(src) &&
++	     READ_ONCE(src->state) != BR_STATE_FORWARDING) ||
++	    (!br_mst_is_enabled(dst) &&
++	     READ_ONCE(dst->state) != BR_STATE_FORWARDING))
++		return false;
++
++#ifdef CONFIG_BRIDGE_VLAN_FILTERING
++	if (br_opt_get(br, BROPT_VLAN_ENABLED)) {
++		struct net_bridge_vlan_group *sg = nbp_vlan_group_rcu(src);
++		struct net_bridge_vlan_group *dg = nbp_vlan_group_rcu(dst);
++
++		vid = br_get_pvid(sg);
++		if (!vid || vid != br_get_pvid(dg))
++			return false;
++		sv = br_vlan_find(sg, vid);
++		dv = br_vlan_find(dg, vid);
++		if (!sv || !dv || !br_vlan_should_use(sv) ||
++		    !br_vlan_should_use(dv) ||
++		    !(READ_ONCE(sv->flags) & BRIDGE_VLAN_INFO_UNTAGGED) ||
++		    !(READ_ONCE(dv->flags) & BRIDGE_VLAN_INFO_UNTAGGED) ||
++		    !br_vlan_state_allowed(br_vlan_get_state(sv), false) ||
++		    !br_vlan_state_allowed(br_vlan_get_state(dv), false))
++			return false;
++	}
++#endif
++
++	if (refresh && (path->ifindex != br->dev->ifindex ||
++			path->vid != vid))
++		return false;
++
++	/* Unknown-unicast flooding, local delivery and roaming stay in
++	 * the bridge. Both directions need an exact learned path.
++	 */
++	sf = br_fdb_find_rcu(br, eth->h_source, vid);
++	df = br_fdb_find_rcu(br, eth->h_dest, vid);
++	if (!sf || !df || READ_ONCE(sf->dst) != src ||
++	    READ_ONCE(df->dst) != dst ||
++	    test_bit(BR_FDB_LOCAL, &sf->flags) ||
++	    test_bit(BR_FDB_LOCAL, &df->flags) ||
++	    test_bit(BR_FDB_LOCKED, &sf->flags) ||
++	    test_bit(BR_FDB_LOCKED, &df->flags))
++		return false;
++
++	if (!refresh) {
++		path->ifindex = br->dev->ifindex;
++		path->vid = vid;
++		return true;
++	}
++
++	if (READ_ONCE(src->flags) & BR_LEARNING)
++		br_fdb_update(br, src, eth->h_source, vid, 0);
++	if (now != READ_ONCE(df->used))
++		WRITE_ONCE(df->used, now);
++
++#ifdef CONFIG_BRIDGE_VLAN_FILTERING
++	if (sv && br_opt_get(br, BROPT_VLAN_STATS_ENABLED)) {
++		struct pcpu_sw_netstats *stats;
++
++		stats = this_cpu_ptr(sv->stats);
++		u64_stats_update_begin(&stats->syncp);
++		u64_stats_add(&stats->rx_bytes, skb->len);
++		u64_stats_inc(&stats->rx_packets);
++		u64_stats_update_end(&stats->syncp);
++
++		stats = this_cpu_ptr(dv->stats);
++		u64_stats_update_begin(&stats->syncp);
++		u64_stats_add(&stats->tx_bytes, skb->len);
++		u64_stats_inc(&stats->tx_packets);
++		u64_stats_update_end(&stats->syncp);
++	}
++#endif
++
++	return true;
++}
++
+ static const struct nf_br_utils nf_br_utils = {
+ 	.fdb_valid_dst	= nf_br_fdb_valid_dst,
++	.flow_path	= nf_br_flow_path,
+ };
+ 
+ void br_nf_utils_init(void)
+diff --git a/net/netfilter/nf_flow_table_inet.c b/net/netfilter/nf_flow_table_inet.c
+index b0f1991..0d6e3dc 100644
+--- a/net/netfilter/nf_flow_table_inet.c
++++ b/net/netfilter/nf_flow_table_inet.c
+@@ -65,6 +65,32 @@ static int nf_flow_rule_route_inet(struct net *net,
+ 	return err;
+ }
+ 
++static int nf_flow_bridge_init(struct nf_flowtable *ft)
++{
++	/* Reject builds with additional runtime L3 bridge hooks. */
++	if (IS_ENABLED(CONFIG_BRIDGE_NETFILTER) || nf_flowtable_hw_offload(ft))
++		return -EOPNOTSUPP;
++
++	return nf_flow_table_init(ft);
++}
++
++/* No hardware or XDP path for bridge flows. */
++static int nf_flow_bridge_setup(struct nf_flowtable *ft,
++				struct net_device *dev,
++				enum flow_block_command cmd)
++{
++	return 0;
++}
++
++static struct nf_flowtable_type flowtable_bridge = {
++	.family		= NFPROTO_BRIDGE,
++	.init		= nf_flow_bridge_init,
++	.setup		= nf_flow_bridge_setup,
++	.free		= nf_flow_table_free,
++	.hook		= nf_flow_offload_bridge_hook,
++	.owner		= THIS_MODULE,
++};
++
+ static struct nf_flowtable_type flowtable_inet = {
+ 	.family		= NFPROTO_INET,
+ 	.init		= nf_flow_table_init,
+@@ -97,6 +123,7 @@ static struct nf_flowtable_type flowtable_ipv6 = {
+ 
+ static int __init nf_flow_inet_module_init(void)
+ {
++	nft_register_flowtable_type(&flowtable_bridge);
+ 	nft_register_flowtable_type(&flowtable_ipv4);
+ 	nft_register_flowtable_type(&flowtable_ipv6);
+ 	nft_register_flowtable_type(&flowtable_inet);
+@@ -109,6 +136,7 @@ static void __exit nf_flow_inet_module_exit(void)
+ 	nft_unregister_flowtable_type(&flowtable_inet);
+ 	nft_unregister_flowtable_type(&flowtable_ipv6);
+ 	nft_unregister_flowtable_type(&flowtable_ipv4);
++	nft_unregister_flowtable_type(&flowtable_bridge);
+ }
+ 
+ module_init(nf_flow_inet_module_init);
+@@ -118,5 +146,6 @@ MODULE_LICENSE("GPL");
+ MODULE_AUTHOR("Pablo Neira Ayuso <pablo@netfilter.org>");
+ MODULE_ALIAS_NF_FLOWTABLE(AF_INET);
+ MODULE_ALIAS_NF_FLOWTABLE(AF_INET6);
++MODULE_ALIAS_NF_FLOWTABLE(AF_BRIDGE);
+ MODULE_ALIAS_NF_FLOWTABLE(1); /* NFPROTO_INET */
+ MODULE_DESCRIPTION("Netfilter flow table mixed IPv4/IPv6 module");
+diff --git a/net/netfilter/nf_flow_table_ip.c b/net/netfilter/nf_flow_table_ip.c
+index 3d0deb6..4ad8b8a 100644
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -8,6 +8,7 @@
+ #include <linux/ipv6.h>
+ #include <linux/netdevice.h>
+ #include <linux/if_ether.h>
++#include <linux/etherdevice.h>
+ #include <net/gso.h>
+ #include <net/ip.h>
+ #include <net/ipv6.h>
+@@ -172,6 +173,7 @@ struct nf_flowtable_ctx {
+ 	const struct net_device	*in;
+ 	u32			offset;
+ 	u32			hdrsize;
++	bool			bridge;
+ };
+ 
+ static int nf_flow_tuple_ip(struct nf_flowtable_ctx *ctx, struct sk_buff *skb,
+@@ -211,7 +213,7 @@ static int nf_flow_tuple_ip(struct nf_flowtable_ctx *ctx, struct sk_buff *skb,
+ 		return -1;
+ 	}
+ 
+-	if (iph->ttl <= 1)
++	if (!ctx->bridge && iph->ttl <= 1)
+ 		return -1;
+ 
+ 	if (!pskb_may_pull(skb, thoff + ctx->hdrsize))
+@@ -636,7 +638,7 @@ static int nf_flow_tuple_ipv6(struct nf_flowtable_ctx *ctx, struct sk_buff *skb,
+ 		return -1;
+ 	}
+ 
+-	if (ip6h->hop_limit <= 1)
++	if (!ctx->bridge && ip6h->hop_limit <= 1)
+ 		return -1;
+ 
+ 	if (!pskb_may_pull(skb, thoff + ctx->hdrsize))
+@@ -808,3 +810,101 @@ nf_flow_offload_ipv6_hook(void *priv, struct sk_buff *skb,
+ 	return nf_flow_queue_xmit(state->net, skb, &xmit);
+ }
+ EXPORT_SYMBOL_GPL(nf_flow_offload_ipv6_hook);
++
++unsigned int nf_flow_offload_bridge_hook(void *priv, struct sk_buff *skb,
++					const struct nf_hook_state *state)
++{
++	struct nf_flowtable *flowtable = priv;
++	struct nf_flowtable_ctx ctx = { .in = state->in, .bridge = true };
++	struct flow_offload_tuple_rhash *tuplehash;
++	struct flow_offload_tuple key = {};
++	struct flow_offload_tuple *tuple;
++	struct nf_br_flow_path path;
++	const struct nf_br_utils *utils;
++	const struct ethhdr *eth;
++	struct net_device *out;
++	struct flow_offload *flow;
++	enum flow_offload_tuple_dir dir;
++	unsigned int thoff;
++
++	/* Bridge conntrack does not track tagged frames within the bridge.
++	 * VLAN upper devices decapsulate before their own ingress hook.
++	 */
++	if (skb_vlan_tag_present(skb) || skb_sec_path(skb) ||
++	    !skb_mac_header_was_set(skb) || skb_mac_offset(skb) != -ETH_HLEN)
++		return NF_ACCEPT;
++
++	switch (skb->protocol) {
++	case htons(ETH_P_IP):
++		if (nf_flow_tuple_ip(&ctx, skb, &key) < 0)
++			return NF_ACCEPT;
++		thoff = ip_hdr(skb)->ihl * 4;
++		break;
++	case htons(ETH_P_IPV6):
++		if (nf_flow_tuple_ipv6(&ctx, skb, &key) < 0)
++			return NF_ACCEPT;
++		thoff = sizeof(struct ipv6hdr);
++		break;
++	default:
++		return NF_ACCEPT;
++	}
++
++	if (key.l4proto != IPPROTO_TCP && key.l4proto != IPPROTO_UDP)
++		return NF_ACCEPT;
++
++	tuplehash = flow_offload_lookup(flowtable, &key);
++	if (!tuplehash)
++		return NF_ACCEPT;
++
++	tuple = &tuplehash->tuple;
++	dir = tuple->dir;
++	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
++	if (flow->type != NF_FLOW_OFFLOAD_BRIDGE)
++		return NF_ACCEPT;
++
++	eth = eth_hdr(skb);
++	if (!ether_addr_equal(eth->h_source, tuple->out.h_source) ||
++	    !ether_addr_equal(eth->h_dest, tuple->out.h_dest))
++		return NF_ACCEPT;
++
++	if (nf_flow_state_check(flow, key.l4proto, skb, thoff))
++		return NF_ACCEPT;
++
++	out = dev_get_by_index_rcu(state->net, tuple->out.ifidx);
++	utils = rcu_dereference(nf_br_utils_hook);
++	path = flow->bridge;
++	if (!out || !utils ||
++	    !utils->flow_path(state->in, out, skb, &path, true)) {
++		flow_offload_teardown(flow);
++		return NF_ACCEPT;
++	}
++
++	if (skb_warn_if_lro(skb))
++		return NF_DROP;
++
++	skb = skb_share_check(skb, GFP_ATOMIC);
++	if (!skb)
++		return NF_STOLEN;
++
++	flow_offload_refresh(flowtable, flow, false);
++	if (flowtable->flags & NF_FLOWTABLE_COUNTER)
++		nf_ct_acct_update(flow->ct, dir, skb->len);
++	if (flow->priority)
++		skb->priority = flow->priority;
++
++	/* Keep the original L2 header and all L3 bytes, including TTL.
++	 * The ordinary egress netdevice handles its own encapsulation.
++	 */
++	skb_forward_csum(skb);
++	skb_dst_drop(skb);
++	skb_clear_tstamp(skb);
++	skb->dev = out;
++	skb_push(skb, ETH_HLEN);
++	if (is_skb_forwardable(out, skb))
++		dev_queue_xmit(skb);
++	else
++		kfree_skb(skb);
++
++	return NF_STOLEN;
++}
++EXPORT_SYMBOL_GPL(nf_flow_offload_bridge_hook);
+diff --git a/net/netfilter/nf_flow_table_path.c b/net/netfilter/nf_flow_table_path.c
+index a510b7b..3135dea 100644
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -312,3 +312,39 @@ err_dst_release:
+ 	return -ENOENT;
+ }
+ EXPORT_SYMBOL_GPL(nft_flow_route);
++
++int nft_flow_bridge(struct flow_offload *flow, const struct nft_pktinfo *pkt,
++		    enum ip_conntrack_dir dir, struct nft_flowtable *ft)
++{
++	struct flow_offload_tuple *fwd = &flow->tuplehash[dir].tuple;
++	struct flow_offload_tuple *rev = &flow->tuplehash[!dir].tuple;
++	const struct net_device *in = nft_in(pkt), *out = nft_out(pkt);
++	const struct nf_br_utils *utils = rcu_dereference(nf_br_utils_hook);
++	const struct ethhdr *eth = eth_hdr(pkt->skb);
++
++	/* Software ingress and egress use actual bridge-port netdevices,
++	 * including VLAN uppers. Do not peel an egress VLAN device.
++	 */
++	if (!utils || !in || !out ||
++	    !nft_is_valid_ether_device(in) ||
++	    !nft_is_valid_ether_device(out) ||
++	    !nft_flowtable_find_dev(in, ft) ||
++	    !nft_flowtable_find_dev(out, ft) ||
++	    !utils->flow_path(in, out, pkt->skb, &flow->bridge, false))
++		return -ENOENT;
++
++	fwd->iifidx = in->ifindex;
++	fwd->out.ifidx = out->ifindex;
++	ether_addr_copy(fwd->out.h_source, eth->h_source);
++	ether_addr_copy(fwd->out.h_dest, eth->h_dest);
++	fwd->xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
++
++	rev->iifidx = out->ifindex;
++	rev->out.ifidx = in->ifindex;
++	ether_addr_copy(rev->out.h_source, eth->h_dest);
++	ether_addr_copy(rev->out.h_dest, eth->h_source);
++	rev->xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
++	flow->type = NF_FLOW_OFFLOAD_BRIDGE;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(nft_flow_bridge);
+diff --git a/net/netfilter/nft_flow_offload.c b/net/netfilter/nft_flow_offload.c
+index 105538d..0b0e9c6 100644
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -8,12 +8,14 @@
+ #include <linux/spinlock.h>
+ #include <linux/netfilter/nf_conntrack_common.h>
+ #include <linux/netfilter/nf_tables.h>
++#include <linux/netfilter_bridge.h>
+ #include <net/ip.h>
+ #include <net/flow.h>
+ #include <net/netfilter/nf_tables.h>
+ #include <net/netfilter/nf_tables_core.h>
+ #include <net/netfilter/nf_conntrack_core.h>
+ #include <net/netfilter/nf_conntrack_extend.h>
++#include <net/netfilter/nf_conntrack_zones.h>
+ #include <net/netfilter/nf_flow_table.h>
+ 
+ struct nft_flow_offload {
+@@ -153,6 +155,71 @@ out:
+ 	regs->verdict.code = NFT_BREAK;
+ }
+ 
++static void nft_flow_offload_bridge_eval(const struct nft_expr *expr,
++					 struct nft_regs *regs,
++					 const struct nft_pktinfo *pkt)
++{
++	struct nft_flow_offload *priv = nft_expr_priv(expr);
++	struct tcphdr _tcph, *tcph = NULL;
++	enum ip_conntrack_info ctinfo;
++	struct flow_offload *flow;
++	struct nf_conn *ct;
++	int ret;
++
++	if (!(pkt->flags & NFT_PKTINFO_L4PROTO) ||
++	    skb_vlan_tag_present(pkt->skb) ||
++	    skb_sec_path(pkt->skb))
++		goto out;
++
++	ct = nf_ct_get(pkt->skb, &ctinfo);
++	if (!ct || !nf_ct_is_confirmed(ct) ||
++	    nf_ct_zone(ct)->id ||
++	    nf_ct_ext_exist(ct, NF_CT_EXT_HELPER) ||
++	    ct->status & (IPS_NAT_MASK | IPS_SEQ_ADJUST | IPS_NAT_CLASH))
++		goto out;
++
++	switch (ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum) {
++	case IPPROTO_TCP:
++		tcph = skb_header_pointer(pkt->skb, nft_thoff(pkt),
++					  sizeof(_tcph), &_tcph);
++		if (!tcph || tcph->fin || tcph->rst ||
++		    !nf_conntrack_tcp_established(ct))
++			goto out;
++		break;
++	case IPPROTO_UDP:
++		if (!(ct->status & IPS_SEEN_REPLY))
++			goto out;
++		break;
++	default:
++		goto out;
++	}
++
++	if (test_and_set_bit(IPS_OFFLOAD_BIT, &ct->status))
++		goto out;
++
++	flow = flow_offload_alloc(ct);
++	if (!flow)
++		goto err_alloc;
++
++	if (nft_flow_bridge(flow, pkt, CTINFO2DIR(ctinfo), priv->flowtable) < 0)
++		goto err_add;
++
++	if (tcph)
++		flow_offload_ct_tcp(ct);
++	flow->priority = pkt->skb->priority;
++	ret = flow_offload_add(&priv->flowtable->data, flow);
++	if (ret < 0)
++		goto err_add;
++	return;
++
++err_add:
++	flow_offload_free(flow);
++err_alloc:
++	clear_bit(IPS_OFFLOAD_BIT, &ct->status);
++out:
++	regs->verdict.code = NFT_BREAK;
++}
++
+ static int nft_flow_offload_validate(const struct nft_ctx *ctx,
+ 				     const struct nft_expr *expr)
+ {
+@@ -160,9 +227,13 @@ static int nft_flow_offload_validate(const struct nft_ctx *ctx,
+ 
+ 	if (ctx->family != NFPROTO_IPV4 &&
+ 	    ctx->family != NFPROTO_IPV6 &&
+-	    ctx->family != NFPROTO_INET)
++	    ctx->family != NFPROTO_INET &&
++	    ctx->family != NFPROTO_BRIDGE)
+ 		return -EOPNOTSUPP;
+ 
++	if (ctx->family == NFPROTO_BRIDGE)
++		hook_mask = 1 << NF_BR_FORWARD;
++
+ 	return nft_chain_validate_hooks(ctx->chain, hook_mask);
+ }
+ 
+@@ -258,13 +329,46 @@ static struct nft_expr_type nft_flow_offload_type __read_mostly = {
+ 	.owner		= THIS_MODULE,
+ };
+ 
++static struct nft_expr_type nft_flow_offload_bridge_type;
++static const struct nft_expr_ops nft_flow_offload_bridge_ops = {
++	.type		= &nft_flow_offload_bridge_type,
++	.size		= NFT_EXPR_SIZE(sizeof(struct nft_flow_offload)),
++	.eval		= nft_flow_offload_bridge_eval,
++	.init		= nft_flow_offload_init,
++	.activate	= nft_flow_offload_activate,
++	.deactivate	= nft_flow_offload_deactivate,
++	.destroy	= nft_flow_offload_destroy,
++	.validate	= nft_flow_offload_validate,
++	.dump		= nft_flow_offload_dump,
++};
++
++static struct nft_expr_type nft_flow_offload_bridge_type __read_mostly = {
++	.name		= "flow_offload",
++	.family		= NFPROTO_BRIDGE,
++	.ops		= &nft_flow_offload_bridge_ops,
++	.policy		= nft_flow_offload_policy,
++	.maxattr		= NFTA_FLOW_MAX,
++	.owner		= THIS_MODULE,
++};
++
+ static int __init nft_flow_offload_module_init(void)
+ {
+-	return nft_register_expr(&nft_flow_offload_type);
++	int err;
++
++	err = nft_register_expr(&nft_flow_offload_type);
++	if (err)
++		return err;
++
++	err = nft_register_expr(&nft_flow_offload_bridge_type);
++	if (err)
++		nft_unregister_expr(&nft_flow_offload_type);
++
++	return err;
+ }
+ 
+ static void __exit nft_flow_offload_module_exit(void)
+ {
++	nft_unregister_expr(&nft_flow_offload_bridge_type);
+ 	nft_unregister_expr(&nft_flow_offload_type);
+ }
+ 
