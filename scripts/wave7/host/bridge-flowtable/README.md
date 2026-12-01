@@ -47,10 +47,19 @@ destination, not merely a missing reply.
 `build-guest-kernel.sh` builds an isolated minimal x86_64 guest from a clean
 patched source tree using managed sccache, with required config attested.
 The actual Wave 7 target still needs a complete ARM kernel/module closure.
-As of 2026-12-01, the VM build is blocked during Kbuild fixdep compile/link by
-managed sccache GCC missing system includes (#553) and LLVM invalid dependency
-rule. The source copy and strict patch application succeeded; no patched
-guest boot or accelerated-path pass has yet been obtained.
+Record the path/type/symlink inventory on the original clean, patched source
+**before** copying it to the guest build host. Copy the complete tree (excluding
+only repository metadata), and the manifest separately. The build rejects
+missing or unexpected files and changed link targets, including real linker
+script sources named `vmlinux.lds.S`. This gate checks transfer completeness,
+not source contents; retain the exact patch and source provenance separately.
+
+```sh
+uv run --offline --no-project python -B check-source-inventory.py record \
+    /path/to/clean-patched-source /path/to/source-inventory.json
+bash build-guest-kernel.sh /path/to/copied-source /path/to/source-inventory.json \
+    /path/to/new-kernel-output gcc 6
+```
 
 ### Boot the isolated guest
 
