@@ -47,3 +47,23 @@ As of 2026-12-01, the VM build is blocked during Kbuild fixdep compile/link by
 managed sccache GCC missing system includes (#553) and LLVM invalid dependency
 rule. The source copy and strict patch application succeeded; no patched
 guest boot or accelerated-path pass has yet been obtained.
+
+### Boot the isolated guest
+
+On the x86_64 build host, with the managed-sccache-built static echo peer:
+
+```sh
+bash build-guest-initramfs.sh /path/to/echo-peer /path/to/new-initramfs-dir
+bash run-guest-tests.sh /path/to/kernel-output/arch/x86/boot/bzImage \
+    /path/to/new-initramfs-dir/initramfs.cpio.gz /path/to/new-result-dir
+```
+
+The archive packages the installed native test tools and their ELF loader
+closure, without installing anything on the host. The VM has no disk, NIC,
+monitor, or shared host filesystem; the kernel must provide the tested
+networking features built in. Both baseline and accelerated suites must
+complete on serial console. A failed test or a guest panic is a failure even
+if QEMU exits successfully. The stock host kernel (modular networking, no
+patched bridge flowtable) is a negative boot control, not a qualification
+kernel. Archive staging and an isolated chroot VLAN test have been verified;
+full patched guest execution remains dependent on the kernel build.
