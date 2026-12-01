@@ -36,6 +36,12 @@ case "$action" in
             [ ! -e /sys/module/ath12k ] && [ ! -e /tmp/wave7-autoprobe-attempted ]
         }
         preprobe || { echo BOOT_WMI_LATE_ARM; exit 1; }
+        # The existing autoprobe watchdog normally mounts tracefs just
+        # before modprobe. Mount that same filesystem early for this witness.
+        if ! grep -q " $root tracefs " /proc/mounts; then
+            mount -t tracefs tracefs "$root"
+        fi
+        preprobe || { echo BOOT_WMI_ARM_RACE; exit 1; }
         [ ! -e "$inst" ]
         mkdir "$inst"
         trap 'cleanup || :' EXIT
