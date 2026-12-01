@@ -230,7 +230,7 @@ def main():
                 check(f.is_file() and not f.is_symlink() and sha(f) == before, 'parent band pin ' + name)
                 if before != after:
                     donor = a.band_files / Path(name).name
-                    check(donor.is_file() and not donor.is_symlink() and sha(donor) == after and donor.stat().st_size == 109568,
+                    check(donor.is_file() and not donor.is_symlink() and sha(donor) == after,
                           'destination board/calibration pin ' + name)
                     f.write_bytes(donor.read_bytes())
                     radio_delta.add(f.relative_to(root).as_posix())
@@ -253,6 +253,15 @@ def main():
         if policy_trial:
             fields['trial_lab_primary_channel'] = '36'
             fields['trial_lab_wireless_sha256'] = profile_spec['lab_primary_channel']['after']
+        if band_trial and 'wave7_trial_kernel' in meta:
+            inherited_kernel = meta['wave7_trial_kernel']
+            check(set(inherited_kernel) == kernel_keys and
+                  inherited_kernel['replacement_fit_sha'] == parent_fit_sha == fields['trial_fit_sha256'] and
+                  inherited_kernel['kernel_config_sha'] == fields['trial_kernel_config_sha256'] and
+                  inherited_kernel['kernel_closure_sha'] == fields['trial_kernel_closure_sha256'],
+                  'inherited diagnostic kernel identity')
+            fields['trial_fit_sha256'] = fit_sha
+            inherited_kernel['replacement_fit_sha'] = fit_sha
         if band_trial:
             fields['trial_lab_band_profile'] = band['name']
             fields['trial_lab_primary_channel'] = str(bands['PROFILES'][band['name']][1])
