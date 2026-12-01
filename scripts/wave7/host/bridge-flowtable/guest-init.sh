@@ -14,6 +14,7 @@ finish() {
     trap - EXIT
     if (( rc == 0 )); then echo BRIDGE_GUEST_TEST_PASS; else echo "BRIDGE_GUEST_TEST_FAIL rc=$rc"; fi
     # No disk is attached. QEMU -no-reboot exits on this guest-only reboot.
+    sleep 1
     echo b > /proc/sysrq-trigger
 }
 trap finish EXIT
