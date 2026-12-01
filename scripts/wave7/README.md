@@ -13,26 +13,41 @@ and trace features, and LZMA initramfs. Mold linking is disabled.
 It contains no wireless credentials, private configuration, fixed lab RSS
 seeds or experimental runtime treatments.
 
-On the managed Acer build host, from a clean dedicated worktree:
+## Routine integration and optional broad builds
+
+The required hosted Wave 7 gate validates change scope, build recipes and
+host-side regression fixtures. It does **not** certify a compiled board
+image. Do source compilation on the managed build host before requesting
+integration, and record the exact revision and build result in the PR.
+A source-only/incremental module result must be identified as such; it
+is not a successful fresh board build.
+
+From a clean dedicated source worktree with managed sccache available:
 
 ~~~sh
-cp scripts/wave7/acer-wave7.config .config
-printf '%s\n' CONFIG_EXTERNAL_SCCACHE=y >> .config
-make defconfig
-rg -x 'CONFIG_EXTERNAL_SCCACHE=y' .config
-rg -x 'CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7=y' .config
-make -j5 tools/install
-make -j5 toolchain/install
-make -j5 target/compile
+git fetch origin main
+bash scripts/wave7/host/validate-local.sh origin/main /path/to/new/evidence-directory 5
 ~~~
 
-Stage the private radio firmware below before building/installing packages
-and images. Keep build artifacts in the dedicated build tree; never replace
-a qualified image's source or private firmware inputs in place.
-Public hosted CI starts with the same board profile, selects in-tree ccache
-and additional validation packages, and compiles source without assembling
-a firmware image. The private firmware manifest remains mandatory for
-actual images.
+Reuse the existing managed toolchain, build directory and object cache.
+The runner selects normal Acer board packages for shared build-system
+changes, kernel and backports for kernel changes, and exact changed
+package directories for scoped changes. It never sets CONFIG_ALL or
+CONFIG_ALL_KMODS. It initializes the tracked board profile if needed,
+otherwise preserves the dedicated worktree's configuration, requiring
+the Acer target, managed compiler and kernel WERROR. For a new compiler
+or configuration, use a fresh dedicated build tree.
+
+Hosted board compilation is available on workflow dispatch: `kernel`
+(kernel and backports), `board` (normal selected board packages),
+`prebuild` (compiler archive), or `packages` (exhaustive package and
+module selection). The full upstream matrices remain separate explicit
+options. None runs automatically on ordinary PRs or main pushes.
+
+Stage the private radio firmware below before building/installing images.
+Keep build artifacts in the dedicated build tree; never replace a
+qualified image's source or private firmware inputs in place.
+The private firmware manifest remains mandatory for actual images.
 
 ## Local source regression tests
 

@@ -9,14 +9,13 @@ build() {
 }
 configure() {
     # Use the same board/toolchain selection as the normal source build.
-    # Hosted validation deliberately selects more packages than the image.
+    # Exhaustive package selection is explicitly opt-in.
     cat scripts/wave7/acer-wave7.config > .config
     cat >> .config <<'CONFIG'
 CONFIG_AUTOREMOVE=y
 CONFIG_CCACHE=y
-CONFIG_ALL_KMODS=y
 CONFIG
-    if [[ "$1" == packages ]]; then printf '%s\n' CONFIG_ALL=y >> .config; fi
+    if [[ "${2:-}" == all ]]; then printf '%s\n' CONFIG_ALL=y CONFIG_ALL_KMODS=y >> .config; fi
     make defconfig
     grep -Fxq CONFIG_TARGET_qualcommbe=y .config
     grep -Fxq CONFIG_TARGET_qualcommbe_ipq53xx=y .config || {

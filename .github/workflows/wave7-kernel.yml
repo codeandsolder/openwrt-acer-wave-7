@@ -11,7 +11,7 @@ on:
         description: Validation scope (full upstream is explicitly opt-in)
         type: choice
         default: kernel
-        options: [kernel, packages, prebuild, upstream-kernel, upstream-packages]
+        options: [kernel, board, packages, prebuild, upstream-kernel, upstream-packages]
       source-ref:
         description: Optional trusted refs/heads/wave7-* source to build from main
         type: string
@@ -68,7 +68,7 @@ jobs:
   board:
     name: Validate qualcommbe/ipq53xx
     needs: plan
-    if: needs.plan.outputs.mode != 'none'
+    if: github.event_name == 'workflow_dispatch' && needs.plan.outputs.mode != 'none'
     runs-on: ubuntu-latest
     # Cold toolchain preparation and package validation can exceed two hours.
     timeout-minutes: 360
@@ -146,7 +146,7 @@ jobs:
           PACKAGES: ${{ needs.plan.outputs.packages }}
         run: |
           if [ -d .ccache ]; then chown -R buildbot:buildbot .ccache; fi
-          [[ "$MODE" == kernel || "$MODE" == packages ]]
+          [[ "$MODE" == kernel || "$MODE" == board || "$MODE" == packages ]]
           [[ "$PACKAGES" =~ ^[-A-Za-z0-9_./+[:blank:]]*$ ]]
           su buildbot -c "bash ../ci/.github/workflows/scripts/wave7-ci-build.sh validate '$MODE' '$PACKAGES'"
       - name: Save trusted compiler object cache
@@ -195,26 +195,25 @@ jobs:
           command -v rg
       - run: bash .github/workflows/scripts/test-wave7-hostcxx.sh
       - run: bash .github/workflows/scripts/test-wave7-cmake.sh
+      - run: bash .github/workflows/scripts/test-wave7-local.sh
       - run: bash .github/workflows/scripts/test-wave7-harness.sh
 
   gate:
     name: Wave 7 gate
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'push')
-    needs: [plan, board, harness]
+    needs: [plan, harness]
     runs-on: ubuntu-slim
     steps:
-      - name: Require complete selected validation
+      - name: Require scope planning and host regression fixtures
         shell: bash
         env:
           PLAN: ${{ needs.plan.result }}
           MODE: ${{ needs.plan.outputs.mode }}
-          BOARD: ${{ needs.board.result }}
           HARNESS: ${{ needs.harness.result }}
         run: |
           [[ "$PLAN" == success && "$HARNESS" == success ]]
           case "$MODE" in
-            none) [[ "$BOARD" == skipped ]] ;;
-            kernel|packages) [[ "$BOARD" == success ]] ;;
+            none|kernel|board|packages) ;;
             *) exit 1 ;;
           esac
 

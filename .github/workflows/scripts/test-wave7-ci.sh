@@ -53,7 +53,7 @@ git add .
 git commit -qm firmware
 : > "$tmp/plan"
 bash "$scripts/wave7-ci-plan.sh" "$repo" push '' "$firmware_base" "$tmp/plan"
-grep -Fxq mode=packages "$tmp/plan"
+grep -Fxq mode=board "$tmp/plan"
 package_base=$(git rev-parse HEAD)
 mkdir -p package/libs/duplicate/src package/utils/duplicate
 echo fixture > package/libs/duplicate/Makefile
@@ -68,8 +68,8 @@ grep -Fxq mode=packages "$tmp/plan"
 grep -Fxq 'packages=example libs/duplicate utils/duplicate' "$tmp/plan"
 : > "$tmp/plan"
 bash "$scripts/wave7-ci-plan.sh" "$repo" push '' "$base" "$tmp/plan"
-grep -Fxq mode=packages "$tmp/plan"
-grep -Fxq packages=all "$tmp/plan"
+grep -Fxq mode=board "$tmp/plan"
+grep -Fxq 'packages=example libs/duplicate utils/duplicate' "$tmp/plan"
 # A synthetic pull-request merge must use its first parent and obtain
 # exactly the same scope as the subsequent main push.
 current_branch=$(git symbolic-ref --short HEAD)
@@ -94,7 +94,8 @@ git rm -qr package/utils/duplicate
 git commit -qm removed-package
 : > "$tmp/plan"
 bash "$scripts/wave7-ci-plan.sh" "$repo" push '' "$delete_base" "$tmp/plan"
-grep -Fxq packages=all "$tmp/plan"
+grep -Fxq mode=board "$tmp/plan"
+grep -Fxq packages= "$tmp/plan"
 
 for input in wave7-ci-common wave7-toolchain-prepare wave7-toolchain-key show_build_failures; do
     recipe_base=$(git rev-parse HEAD)
@@ -106,6 +107,18 @@ for input in wave7-ci-common wave7-toolchain-prepare wave7-toolchain-key show_bu
     bash "$scripts/wave7-ci-plan.sh" "$repo" push '' "$recipe_base" "$tmp/plan"
     grep -Fxq mode=kernel "$tmp/plan"
 done
+
+for mode in kernel board packages prebuild; do
+    : > "$tmp/plan"
+    bash "$scripts/wave7-ci-plan.sh" "$repo" workflow_dispatch "$mode" '' "$tmp/plan"
+    grep -Fxq "mode=$mode" "$tmp/plan"
+    if [[ "$mode" == packages ]]; then grep -Fxq packages=all "$tmp/plan"
+    else grep -Fxq packages= "$tmp/plan"; fi
+done
+: > "$tmp/plan"
+bash "$scripts/wave7-ci-plan.sh" "$repo" push '' '' "$tmp/plan"
+grep -Fxq mode=board "$tmp/plan"
+grep -Fxq packages= "$tmp/plan"
 
 echo changed > toolchain/Makefile
 git add .

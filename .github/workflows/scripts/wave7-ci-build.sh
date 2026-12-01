@@ -15,13 +15,13 @@ check_tree() {
 # entries are complete paths below package/, not OpenWrt basename aliases.
 validate_package_scope() {
     local mode=$1 scope=$2 package
-    [[ "$mode" == kernel || "$mode" == packages ]] || return 1
+    [[ "$mode" == kernel || "$mode" == board || "$mode" == packages ]] || return 1
     if [[ "$mode" == kernel ]]; then
         [[ -z "$scope" ]]
         return
     fi
-    [[ -n "$scope" ]] || return 1
-    [[ "$scope" != all ]] || return 0
+    if [[ -z "$scope" ]]; then [[ "$mode" == board ]]; return; fi
+    if [[ "$scope" == all ]]; then [[ "$mode" == packages ]]; return; fi
     [[ "$scope" =~ ^[-A-Za-z0-9_./+[:blank:]]+$ ]] || return 1
     local -a packages
     read -r -a packages <<< "$scope"
@@ -66,7 +66,7 @@ case "${1:-}" in
         mode=$2
         packages=$3
         validate_package_scope "$mode" "$packages" || { echo "Invalid package scope" >&2; exit 2; }
-        configure "$mode"
+        configure "$mode" "$packages"
         native_gcc=$(sed -n 's/^CONFIG_GCC_VERSION="\(.*\)"$/\1/p' .config)
         [[ "$native_gcc" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
         # Both cold and warm validation use the exact same external compiler.
@@ -86,8 +86,13 @@ case "${1:-}" in
         grep -Fxq CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7=y .config
         grep -Fxq CONFIG_CCACHE=y .config
         grep -Fxq CONFIG_KERNEL_WERROR=y .config
-        grep -Fxq CONFIG_ALL_KMODS=y .config
-        if [[ "$mode" == packages ]]; then grep -Fxq CONFIG_ALL=y .config; fi
+        if [[ "$packages" == all ]]; then
+            grep -Fxq CONFIG_ALL_KMODS=y .config
+            grep -Fxq CONFIG_ALL=y .config
+        else
+            ! grep -Fxq CONFIG_ALL=y .config
+            ! grep -Fxq CONFIG_ALL_KMODS=y .config
+        fi
         # Use the archive's actual digest, not a mutable version label.
         compiler=$(sha256sum "$cache/toolchain.tar.zst" | cut -d' ' -f1)
         mkdir -p staging_dir/host/etc .ccache
@@ -103,7 +108,7 @@ CONFIG
         ./scripts/diffconfig.sh
         build tools/install
         build toolchain/install
-        if [[ "$mode" == packages ]]; then check_package_sources "$packages"; fi
+        if [[ -n "$packages" ]]; then check_package_sources "$packages"; fi
         # Test the actual ordered patch stack on pristine sources. Reject
         # fuzzy hunks without making unrelated offset-only refreshes fail CI.
         # Apply the same strict policy to the backports stack, including
@@ -122,7 +127,8 @@ CONFIG
         # Public CI lacks the intentionally private vendor radio payload.
         # Compile selected packages, but never weaken the image recipe's
         # firmware verification to synthesize a distributable image.
-        if [[ "$mode" == packages ]]; then compile_packages "$packages"; fi
+        if [[ "$mode" == board ]]; then build package/compile; fi
+        if [[ -n "$packages" ]]; then compile_packages "$packages"; fi
         staging_dir/host/bin/ccache -vv --show-stats
         ;;
     *) echo "usage: $0 validate MODE PACKAGES" >&2; exit 2 ;;

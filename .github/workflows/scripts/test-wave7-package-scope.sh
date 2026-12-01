@@ -16,6 +16,8 @@ git add .
 git commit -qm fixture
 valid='kernel/mac80211 libs/duplicate utils/duplicate'
 validate_package_scope kernel ''
+validate_package_scope board ''
+validate_package_scope board "$valid"
 validate_package_scope packages all
 validate_package_scope packages "$valid"
 for bad in '' ' ' duplicate 'libs/missing' '../libs/duplicate' 'libs/../utils/duplicate' '/libs/duplicate' 'all libs/duplicate' 'libs/duplicate;echo' $'libs/duplicate\nutils/duplicate'; do
@@ -24,7 +26,7 @@ for bad in '' ' ' duplicate 'libs/missing' '../libs/duplicate' 'libs/../utils/du
         exit 1
     fi
 done
-if validate_package_scope kernel all || validate_package_scope unknown all; then exit 1; fi
+if validate_package_scope kernel all || validate_package_scope board all || validate_package_scope unknown all; then exit 1; fi
 build(){ printf 'build %s\n' "$*"; }
 check_tree(){ printf 'check_tree %s\n' "$*"; }
 actual=$(check_package_sources "$valid"; compile_packages "$valid")
