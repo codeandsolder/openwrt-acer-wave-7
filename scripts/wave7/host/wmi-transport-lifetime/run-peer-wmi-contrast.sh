@@ -3,7 +3,9 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "PEER_WMI_CONTRAST_FAIL $*" >&2; exit 1; }
-[[ $# == 5 ]] || fail 'usage: CONTROL_6G WITNESS_6G WITNESS_5G PREDECESSOR_RUN OUTPUT'
+[[ $# == 5 || ( $# == 6 && $6 == --boot-log ) ]] || fail 'usage: CONTROL_6G WITNESS_6G WITNESS_5G PREDECESSOR_RUN OUTPUT [--boot-log]'
+boot_log=0
+[[ $# != 6 ]] || boot_log=1
 parent=$(realpath -e "$1"); six=$(realpath -e "$2"); five=$(realpath -e "$3")
 prev=$(realpath -e "$4"); out=$(realpath -m "$5")
 lab=/home/jan/firmware/wave7/trials
@@ -36,7 +38,7 @@ exec > >(tee "$out/wrapper.log") 2>&1
 transition(){
     local dest=$1 from=$2 predecessor=$3 label=$4 rc=0
     local -a trace_option=()
-    [[ $dest == "$parent" ]] || trace_option=(--boot-wmi-trace)
+    if [[ $dest != "$parent" ]] && (( ! boot_log )); then trace_option=(--boot-wmi-trace); fi
     bash "$t" --run-native "$dest" "$from" "$predecessor" "${trace_option[@]}" | tee "$out/$label.log" || rc=$?
     next=$(sed -n 's/^RUN_DIR=//p' "$out/$label.log" | tail -1)
     [[ "$next" == "$dest"/runs/native-* && -f $next/status ]] || fail "unknown $label state rc=$rc; inspect supervisor"
@@ -45,6 +47,16 @@ transition(){
 }
 capture(){
     local run=$1 base=$2 label=$3 result
+    if (( boot_log )); then
+        local seal="$out/$label-boot-log.sha256"
+        sha256sum "$run/initial-radio.txt" "$run/soak-final.txt" "$run/last-state.txt" \
+            "$run/observer.log" "$run/status" "$base/native-manifest.json" > "$seal" || return 1
+        uv run --offline --no-project python -B "$h/summarize-vdev-boot-log.py" --run "$run" \
+            --manifest "$base/native-manifest.json" > "$out/$label-boot-wmi.json" || return 1
+        sha256sum --strict -c "$seal" || return 1
+        echo "BOOT_WMI_LOG_WITNESS_PASS $label"
+        return 0
+    fi
     result=$(contrast_load_output "$base" "$out" "$label")
     bash "$h/run-association-diagnostic.sh" "$run" "$result" || return 1
     (cd "$result"; sha256sum --strict -c diagnostic.sha256) || return 1
@@ -80,5 +92,5 @@ if (( ! rc )); then
     six_run=$next
 fi
 transition "$parent" "$six" "$six_run" restore-parent
-(( ! rc )) || fail 'association evidence incomplete; parent restored'
+(( ! rc )) || fail 'diagnostic evidence incomplete; parent restored'
 echo "PEER_WMI_CONTRAST_COMPLETE $(date -Is)"

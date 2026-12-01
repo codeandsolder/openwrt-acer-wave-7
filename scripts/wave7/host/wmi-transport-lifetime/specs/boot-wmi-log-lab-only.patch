@@ -1,0 +1,44 @@
+diff --git a/drivers/net/wireless/ath/ath12k/wmi.c b/drivers/net/wireless/ath/ath12k/wmi.c
+index 10eaa38..a72693a 100644
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -1361,6 +1361,20 @@ int ath12k_wmi_vdev_start(struct ath12k *ar, struct wmi_vdev_start_req_arg *arg,
+ 		   arg->freq, arg->mode);
+ 
+ 	trace_ath12k_wmi_vdev_channel(ar, cmd, chan, restart);
++	/* Lab-only boot witness: the network observer may attach after
++	 * the first VDEV start. Log only the scalar wire configuration.
++	 */
++	ath12k_info(ar->ab,
++		    "WAVE7_VDEV_CHANNEL device=%s pdev=%u vdev=%u restart=%u primary=%u center1=%u center2=%u chan_info=%u reg_info1=%u reg_info2=%u cac_ms=%u regdomain=%u tx_streams=%u rx_streams=%u punct=%u\n",
++		    dev_name(ar->ab->dev), ar->pdev->pdev_id,
++		    le32_to_cpu(cmd->vdev_id), restart,
++		    le32_to_cpu(chan->mhz), le32_to_cpu(chan->band_center_freq1),
++		    le32_to_cpu(chan->band_center_freq2), le32_to_cpu(chan->info),
++		    le32_to_cpu(chan->reg_info_1), le32_to_cpu(chan->reg_info_2),
++		    le32_to_cpu(cmd->cac_duration_ms), le32_to_cpu(cmd->regdomain),
++		    le32_to_cpu(cmd->preferred_tx_streams),
++		    le32_to_cpu(cmd->preferred_rx_streams),
++		    le32_to_cpu(cmd->punct_bitmap));
+ 	if (restart)
+ 		ret = ath12k_wmi_cmd_send(wmi, skb,
+ 					  WMI_VDEV_RESTART_REQUEST_CMDID);
+@@ -7288,6 +7302,18 @@ static void ath12k_vdev_start_resp_event(struct ath12k_base *ab, struct sk_buff
+ 	ar->last_wmi_vdev_start_status = 0;
+ 
+ 	status = le32_to_cpu(vdev_start_resp.status);
++	ath12k_info(ar->ab,
++		    "WAVE7_VDEV_RESPONSE device=%s pdev=%u vdev=%u resp_type=%u status=%u requestor=%u chain_mask=%u smps=%u fw_pdev=%u tx_streams=%u rx_streams=%u max_tx_power_raw=%u\n",
++		    dev_name(ar->ab->dev), ar->pdev->pdev_id,
++		    le32_to_cpu(vdev_start_resp.vdev_id),
++		    le32_to_cpu(vdev_start_resp.resp_type), status,
++		    le32_to_cpu(vdev_start_resp.requestor_id),
++		    le32_to_cpu(vdev_start_resp.chain_mask),
++		    le32_to_cpu(vdev_start_resp.smps_mode),
++		    le32_to_cpu(vdev_start_resp.pdev_id),
++		    le32_to_cpu(vdev_start_resp.cfgd_tx_streams),
++		    le32_to_cpu(vdev_start_resp.cfgd_rx_streams),
++		    le32_to_cpu(vdev_start_resp.max_allowed_tx_power));
+ 	if (WARN_ON_ONCE(status)) {
+ 		ath12k_warn(ab, "vdev start resp error status %d (%s)\n",
+ 			    status, ath12k_wmi_vdev_resp_print(status));
