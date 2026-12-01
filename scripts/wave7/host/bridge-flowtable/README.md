@@ -61,6 +61,19 @@ bash build-guest-kernel.sh /path/to/copied-source /path/to/source-inventory.json
     /path/to/new-kernel-output gcc 6
 ```
 
+### First functional qualification
+
+The 2026-12-01 20:33 CET managed-GCC 6.18.64 guest completed all 32
+baseline and 32 accelerated cases. Eligible UDP flows traversed the ordinary
+forwarding chain once per direction during 64 exchanges, and tagged/stripped
+tag traffic stayed on the ordinary path. The input hashes and full serial log
+are retained on Asus under
+`/home/jan/build/wave7/bridge-flowtable-vm-20261201/temporary-580/guest-result`.
+This first guest enumerated only one CPU despite QEMU requesting two.
+For subsequent runs, ACPI and file locking are required, both guest CPUs must
+be online, and endpoint processes are pinned to separate CPUs. Passing these
+tests is functional evidence, not a throughput or comprehensive race proof.
+
 ### Boot the isolated guest
 
 On the x86_64 build host, with the managed-sccache-built static echo peer:
