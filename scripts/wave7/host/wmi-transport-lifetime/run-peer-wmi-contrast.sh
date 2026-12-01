@@ -43,7 +43,15 @@ transition(){
     bash "$t" --run-native "$dest" "$from" "$predecessor" "${trace_option[@]}" | tee "$out/$label.log" || rc=$?
     next=$(sed -n 's/^RUN_DIR=//p' "$out/$label.log" | tail -1)
     [[ "$next" == "$dest"/runs/native-* && -f $next/status ]] || fail "unknown $label state rc=$rc; inspect supervisor"
-    [[ $rc == 0 && $(cat "$next/status") == SOAK_PASS ]] || fail "$label not qualified: $(cat "$next/status"); inspect supervisor"
+    local status
+    status=$(cat "$next/status")
+    if [[ $rc == 0 && $status == ROLLED_BACK ]] &&
+        grep -Eq ' ROLLBACK_IDENTITY_VERIFIED$' "$next/observer.log" &&
+        grep -Eq ' ROLLED_BACK$' "$next/observer.log"; then
+        printf '%s\n' "$next" > "$out/$label-rollback-run.txt"
+        return 2
+    fi
+    [[ $rc == 0 && $status == SOAK_PASS ]] || fail "$label not qualified: $status; inspect supervisor"
     printf '%s\n' "$next" > "$out/$label-run.txt"
 }
 capture(){
@@ -93,8 +101,16 @@ six_run=$next
 rc=0
 capture "$six_run" "$six" six || rc=$?
 if (( ! rc )); then
-    transition "$five" "$six" "$six_run" witness-five
-    five_run=$next
+    if transition "$five" "$six" "$six_run" witness-five; then
+        five_run=$next
+    else
+        rollback_rc=$?
+        [[ $rollback_rc == 2 ]] || fail '5 GHz transition unverified'
+        # The supervisor proved the witness-six rollback. The next flash
+        # revalidates the live boot and exact runtime against that record.
+        transition "$parent" "$six" "$next" restore-parent
+        fail '5 GHz transition rolled back; parent restored'
+    fi
     capture "$five_run" "$five" five || rc=$?
     transition "$six" "$five" "$five_run" restore-six
     six_run=$next
