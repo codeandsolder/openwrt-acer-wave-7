@@ -121,6 +121,22 @@ def selftest():
     bad_geometry = parse(initial.replace('primary=5180','primary=5200'),
                          final.replace('primary=5180','primary=5200'),state,observer,'SOAK_PASS',manifest)
     assert not bad_geometry['vdev_commands'][1]['expected_geometry']
+    failed = high.replace('status=0','status=3')
+    r = parse(profile+pre+low+failed,boot+'\n'+pre+low+failed,state,observer,'SOAK_PASS',manifest)
+    assert r['vdev_commands'][1]['response']['status'] == 3
+    # Equal vdev IDs on different devices are independent commands; they
+    # may both be outstanding before either firmware response arrives.
+    low_cmd, low_rsp = low.splitlines(keepends=True)
+    high_cmd, high_rsp = high.splitlines(keepends=True)
+    high_cmd = high_cmd.replace('[41.000000]', '[40.001000]')
+    concurrent = low_cmd+high_cmd+low_rsp+high_rsp
+    r = parse(profile+pre+concurrent,boot+'\n'+pre+concurrent,state,observer,'SOAK_PASS',manifest)
+    assert len(r['vdev_commands']) == 2
+    for bad in (low_cmd+low_cmd+low_rsp+high, low_rsp+low_cmd+high):
+        try: parse(profile+pre+bad,boot+'\n'+pre+bad,state,observer,'SOAK_PASS',manifest)
+        except ValueError: pass
+        else: raise AssertionError('ambiguous/orphan response accepted')
+
     for a,b,s,o,st in ((initial,final.replace(boot,'wrong'),state,observer,'SOAK_PASS'),
                         (initial,final,state,observer,'SOAKING'),
                         (initial.replace('a'*64,'c'*64),final,state,observer,'SOAK_PASS'),
