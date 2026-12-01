@@ -20,5 +20,6 @@ for test in \
     test-association-trace.sh test-peer-wmi-contrast.sh test-client-width-contrast.sh test-boot-wmi-observer.sh test-lab-lock.sh test-native-predecessor.sh test-trial-output.sh test-client-restore.sh; do
     bash "$test"
 done
+uv run --offline --no-project python -B ../bridge-flowtable/check-source-inventory.py selftest
 bash ../secondary-ap/test-stage.sh
 echo 'Wave 7 hardware-independent harness fixtures passed'

@@ -2,12 +2,21 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Run only in a dedicated guest or isolated user/mount/network namespace.
 set -Eeuo pipefail
-[[ $# -ge 2 && $# -le 3 ]] || { echo 'usage: test-netns.sh baseline|accelerated ECHO_PEER [CASE]' >&2; exit 2; }
+[[ $# -ge 2 && $# -le 4 ]] || { echo 'usage: test-netns.sh baseline|accelerated ECHO_PEER [CASE [--split-cpus]]' >&2; exit 2; }
 mode=$1
 peer=$(realpath -e "$2")
 selected=${3:-all}
 [[ $mode == baseline || $mode == accelerated ]] || exit 2
 [[ -x $peer ]]
+client_prefix=() server_prefix=()
+if [[ $# == 4 ]]; then
+    [[ $4 == --split-cpus ]]
+    # Explicitly place the two endpoint processes on different online CPUs.
+    # Only the disposable two-vCPU guest uses this mode.
+    [[ $(cat /sys/devices/system/cpu/online) == 0-1 ]]
+    client_prefix=(taskset -c 0)
+    server_prefix=(taskset -c 1)
+fi
 umask 077
 scratch=$(mktemp -d)
 a="w7-$BASHPID-a"
@@ -162,12 +171,12 @@ table bridge wave {
 }
 EOF
     ip netns exec "$sw" sysctl -qw net.netfilter.nf_conntrack_acct=1
-    ip netns exec "$b" "$peer" server "$proto" "$dest" "$gate" > "$gate/server.log" 2>&1 &
+    ip netns exec "$b" "${server_prefix[@]}" "$peer" server "$proto" "$dest" "$gate" > "$gate/server.log" 2>&1 &
     server_pid=$!
     wait_file "$gate/ready" "$server_pid" || fail "$name server not ready"
     local role=client
     case "$action" in isolation|stp|fdb|rules|locked|detach|vlan-change) role=client-block;; esac
-    ip netns exec "$a" "$peer" "$role" "$proto" "$dest" "$gate" > "$gate/client.log" 2>&1 &
+    ip netns exec "$a" "${client_prefix[@]}" "$peer" "$role" "$proto" "$dest" "$gate" > "$gate/client.log" 2>&1 &
     client_pid=$!
     wait_file "$gate/phase" "$client_pid" || fail "$name first phase"
     local slow_ab slow_ba recv_a recv_b
