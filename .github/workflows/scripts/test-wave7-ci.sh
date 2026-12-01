@@ -16,6 +16,22 @@ git commit -qm initial
 base=$(git rev-parse HEAD)
 echo CONFIG_TARGET_qualcommbe_ipq53xx=y > "$tmp/config"
 key=$(bash "$scripts/wave7-toolchain-key.sh" "$repo" "$tmp/config")
+# Validation-only recipe edits must not invalidate compiler provenance.
+# Actual preparation, common configuration, key policy and build helper
+# changes must invalidate it. Test the real key script, not a mock.
+mkdir "$tmp/recipe"
+cp "$scripts/"{wave7-ci-build,wave7-ci-common,wave7-toolchain-prepare,wave7-toolchain-key,show_build_failures}.sh "$tmp/recipe/"
+recipe_key(){ bash "$tmp/recipe/wave7-toolchain-key.sh" "$repo" "$tmp/config"; }
+test "$key" = "$(recipe_key)"
+printf '\n# validation-only change\n' >> "$tmp/recipe/wave7-ci-build.sh"
+test "$key" = "$(recipe_key)"
+for input in wave7-ci-common wave7-toolchain-prepare wave7-toolchain-key show_build_failures; do
+    printf '\n# preparation change\n' >> "$tmp/recipe/$input.sh"
+    test "$key" != "$(recipe_key)"
+    cp "$scripts/$input.sh" "$tmp/recipe/"
+    test "$key" = "$(recipe_key)"
+done
+
 echo patch > target/linux/qualcommbe/ipq53xx/test.patch
 git add .
 git commit -qm kernel
@@ -80,6 +96,17 @@ git commit -qm removed-package
 bash "$scripts/wave7-ci-plan.sh" "$repo" push '' "$delete_base" "$tmp/plan"
 grep -Fxq packages=all "$tmp/plan"
 
+for input in wave7-ci-common wave7-toolchain-prepare wave7-toolchain-key show_build_failures; do
+    recipe_base=$(git rev-parse HEAD)
+    mkdir -p .github/workflows/scripts
+    echo fixture > ".github/workflows/scripts/$input.sh"
+    git add .
+    git commit -qm "change $input"
+    : > "$tmp/plan"
+    bash "$scripts/wave7-ci-plan.sh" "$repo" push '' "$recipe_base" "$tmp/plan"
+    grep -Fxq mode=kernel "$tmp/plan"
+done
+
 echo changed > toolchain/Makefile
 git add .
 git commit -qm toolchain
@@ -95,3 +122,5 @@ done
 echo 'Wave 7 CI scope and toolchain provenance tests passed'
 
 bash "$scripts/test-wave7-package-scope.sh"
+
+bash "$scripts/test-wave7-toolchain-cache.sh"

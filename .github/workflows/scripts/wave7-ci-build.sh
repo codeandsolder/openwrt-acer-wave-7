@@ -1,33 +1,6 @@
 #!/usr/bin/env bash
 # Run inside the pinned OpenWrt buildworker as buildbot, in the source root.
-set -euo pipefail
-shopt -s nullglob
-cache=.wave7-toolchain-cache
-recipe=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-build() {
-    make -j"$(nproc)" BUILD_LOG=1 "$@" ||
-        ret=$? .github/workflows/scripts/show_build_failures.sh
-}
-configure() {
-    # Use the same board/toolchain selection as the normal source build.
-    # Hosted validation deliberately selects more packages than the image.
-    cat scripts/wave7/acer-wave7.config > .config
-    cat >> .config <<'CONFIG'
-CONFIG_AUTOREMOVE=y
-CONFIG_CCACHE=y
-CONFIG_ALL_KMODS=y
-CONFIG
-    if [[ "$1" == packages ]]; then printf '%s\n' CONFIG_ALL=y >> .config; fi
-    make defconfig
-    grep -Fxq CONFIG_TARGET_qualcommbe=y .config
-    grep -Fxq CONFIG_TARGET_qualcommbe_ipq53xx=y .config || {
-        echo "Kconfig did not select the Wave 7 subtarget" >&2
-        exit 1
-    }
-    grep -Fxq CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7=y .config
-    grep -Fxq CONFIG_GCC_USE_VERSION_14=y .config
-    grep -Fxq CONFIG_CCACHE=y .config
-}
+source "$(dirname "${BASH_SOURCE[0]}")/wave7-ci-common.sh"
 check_tree() {
     local destination=$1
     if git diff --exit-code; then return; fi
@@ -89,33 +62,6 @@ compile_packages() {
 }
 main() {
 case "${1:-}" in
-    identity)
-        # Fixed toolchain configuration, independent of kernel/package mode.
-        configure kernel
-        key=$(bash "$recipe/wave7-toolchain-key.sh" "$PWD" "$PWD/.config")
-        printf 'key=%s\n' "$key" >> "$2"
-        ;;
-    prepare)
-        key=$2
-        [[ "$key" =~ ^[0-9a-f]{64}$ ]]
-        if [[ "${3:-}" == true ]]; then
-            test "$(cat "$cache/inputs")" = "$key"
-            (cd "$cache" && sha256sum -c SHA256SUMS)
-            ./scripts/ext-tools.sh --tools "$cache/host-tools.tar.zst"
-            echo "Restored source-matched Wave 7 host tools and compiler"
-        else
-            mkdir -p "$cache"
-            build tools/install
-            build toolchain/install
-            build target/toolchain/compile
-            archives=(bin/targets/qualcommbe/ipq53xx/openwrt-toolchain*.tar.*)
-            (( ${#archives[@]} == 1 ))
-            mv -- "${archives[0]}" "$cache/toolchain.tar.zst"
-            tar -I 'zstd -T0 -3' -cf "$cache/host-tools.tar.zst" staging_dir/host build_dir/host
-            printf '%s\n' "$key" > "$cache/inputs"
-            (cd "$cache" && sha256sum host-tools.tar.zst toolchain.tar.zst > SHA256SUMS)
-        fi
-        ;;
     validate)
         mode=$2
         packages=$3
@@ -179,7 +125,7 @@ CONFIG
         if [[ "$mode" == packages ]]; then compile_packages "$packages"; fi
         staging_dir/host/bin/ccache -vv --show-stats
         ;;
-    *) echo "usage: $0 identity|prepare|validate ..." >&2; exit 2 ;;
+    *) echo "usage: $0 validate MODE PACKAGES" >&2; exit 2 ;;
 esac
 }
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

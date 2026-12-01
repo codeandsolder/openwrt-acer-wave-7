@@ -43,7 +43,7 @@ else
         git diff --no-renames --name-only -z "$before" HEAD > "$changed"
         while IFS= read -r -d '' file; do
             case "$file" in
-                .github/workflows/wave7-kernel.yml|.github/workflows/scripts/wave7-ci-build.sh|.github/workflows/scripts/wave7-toolchain-key.sh)
+                .github/workflows/wave7-kernel.yml|.github/workflows/scripts/wave7-ci-build.sh|.github/workflows/scripts/wave7-ci-common.sh|.github/workflows/scripts/wave7-toolchain-prepare.sh|.github/workflows/scripts/wave7-toolchain-key.sh|.github/workflows/scripts/show_build_failures.sh)
                     [[ "$mode" != none ]] || mode=kernel
                     ;;
                 scripts/wave7/host/*|*.md|.github/*|renovate.json|LICENSE*|COPYING*)

@@ -104,7 +104,7 @@ jobs:
         run: |
           output=$(mktemp)
           chown buildbot:buildbot "$output"
-          su buildbot -c "bash ../ci/.github/workflows/scripts/wave7-ci-build.sh identity '$output'"
+          su buildbot -c "bash ../ci/.github/workflows/scripts/wave7-toolchain-prepare.sh identity '$output'"
           cat "$output" >> "$GITHUB_OUTPUT"
           rm -f "$output"
       - name: Restore exact source-matched toolchain
@@ -112,7 +112,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: openwrt/.wave7-toolchain-cache
-          key: wave7-toolchain-v2-${{ steps.toolchain.outputs.key }}
+          key: wave7-toolchain-v3-${{ steps.toolchain.outputs.key }}
       - name: Prepare source-matched host tools and compiler
         working-directory: openwrt
         shell: bash
@@ -121,22 +121,22 @@ jobs:
           CACHE_HIT: ${{ steps.prebuilt.outputs.cache-hit }}
         run: |
           if [ -d .wave7-toolchain-cache ]; then chown -R buildbot:buildbot .wave7-toolchain-cache; fi
-          su buildbot -c "bash ../ci/.github/workflows/scripts/wave7-ci-build.sh prepare '$TOOLCHAIN_KEY' '$CACHE_HIT'"
+          su buildbot -c "bash ../ci/.github/workflows/scripts/wave7-toolchain-prepare.sh prepare '$TOOLCHAIN_KEY' '$CACHE_HIT'"
       - name: Save trusted immutable toolchain
         if: steps.prebuilt.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: openwrt/.wave7-toolchain-cache
-          key: wave7-toolchain-v2-${{ steps.toolchain.outputs.key }}
+          key: wave7-toolchain-v3-${{ steps.toolchain.outputs.key }}
       - name: Restore compiler object cache
         if: needs.plan.outputs.mode != 'prebuild'
         id: ccache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: openwrt/.ccache
-          key: wave7-ccache-v2-${{ steps.toolchain.outputs.key }}-${{ needs.plan.outputs.sha }}
+          key: wave7-ccache-v3-${{ steps.toolchain.outputs.key }}-${{ needs.plan.outputs.sha }}
           restore-keys: |
-            wave7-ccache-v2-${{ steps.toolchain.outputs.key }}-
+            wave7-ccache-v3-${{ steps.toolchain.outputs.key }}-
       - name: Check packages and patches, build kernel/modules and requested packages
         if: needs.plan.outputs.mode != 'prebuild'
         working-directory: openwrt
@@ -154,7 +154,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: openwrt/.ccache
-          key: wave7-ccache-v2-${{ steps.toolchain.outputs.key }}-${{ needs.plan.outputs.sha }}
+          key: wave7-ccache-v3-${{ steps.toolchain.outputs.key }}-${{ needs.plan.outputs.sha }}
       - name: Upload failure details and source fixups
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -11,7 +11,7 @@ source=$1
 config=$2
 recipe=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 {
-    printf '%s\n' 'wave7-toolchain-v2' 'sha256:3d9edeb63c9bee5151b314f9620d9565657abba6e1450b2959e66bdeade286fe'
+    printf '%s\n' 'wave7-toolchain-v3' 'sha256:3d9edeb63c9bee5151b314f9620d9565657abba6e1450b2959e66bdeade286fe'
     git -C "$source" ls-tree -r -z --full-tree HEAD -- \
         Makefile rules.mk Config.in feeds.conf.default \
         include tools toolchain config scripts \
@@ -25,5 +25,9 @@ recipe=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
                 *) printf '%s\0' "$entry" ;;
             esac
         done
-    sha256sum "$config" "$recipe/wave7-ci-build.sh" "$recipe/wave7-toolchain-key.sh" | cut -d' ' -f1
+    sha256sum "$config" \
+        "$recipe/wave7-ci-common.sh" \
+        "$recipe/wave7-toolchain-prepare.sh" \
+        "$recipe/wave7-toolchain-key.sh" \
+        "$recipe/show_build_failures.sh" | cut -d' ' -f1
 } | sha256sum | cut -d' ' -f1
