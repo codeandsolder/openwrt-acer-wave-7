@@ -49,6 +49,10 @@ capture(){
     jq -e '.peer_wmi.available and (.peer_wmi.peer_commands | length > 0) and
         ([.attempts[] | select(.subtype == "assoc-response" and .terminal_phase == "complete")] |
             length > 0 and all(.[]; .firmware_completion != null))' "$result/management.json" >/dev/null || return 1
+    jq -e '.tx_ready == true' "$result/rf-after.json" >/dev/null || return 1
+    if [[ $label == six ]]; then
+        [[ $(cat "$result/client-exit.txt") == 0 ]] || return 1
+    fi
     printf '%s\n' "$result" > "$out/$label-evidence.txt"
 }
 transition "$six" "$parent" "$prev" witness-six
