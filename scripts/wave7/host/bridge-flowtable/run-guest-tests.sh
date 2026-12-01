@@ -14,7 +14,7 @@ sha256sum "$kernel" "$initramfs" > "$out/inputs.sha256"
 timeout 600 qemu-system-x86_64 -machine accel=kvm -cpu host -smp 2 -m 512 \
     -nodefaults -display none -serial stdio -monitor none -nic none -no-reboot \
     -kernel "$kernel" -initrd "$initramfs" \
-    -append 'console=ttyS0 rdinit=/init panic=1' 2>&1 | tee "$out/serial.log"
+    -append 'console=ttyS0 loglevel=5 rdinit=/init panic=1' 2>&1 | tee "$out/serial.log"
 # Serial console uses CRLF. Require actual test witnesses, not only QEMU exit.
 tr -d '\r' < "$out/serial.log" > "$out/result.log"
 rg -qx 'BRIDGE_GUEST_CPU_ONLINE=0-1' "$out/result.log"
