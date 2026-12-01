@@ -34,6 +34,23 @@ and additional validation packages, and compiles source without assembling
 a firmware image. The private firmware manifest remains mandatory for
 actual images.
 
+## Local source regression tests
+
+After preparing the kernel and backports sources, run the actual-source
+regressions using the managed compiler and a built host ucode:
+
+~~~sh
+bash scripts/wave7/host/test-source-regressions.sh \
+    /path/to/linux-6.18.64 /path/to/backports-7.2 \
+    /path/to/host/ucode /path/to/new/evidence-directory
+~~~
+
+Append test names (for example `packet-steering tx-aql-ownership`) to run
+only affected fixtures. The runner resolves each fixture's source root,
+writes separate logs and a pass/fail inventory, and rejects reused output
+directories. These tests are complementary to a complete configured board
+build, not a substitute for it or for hardware qualification.
+
 ## Radio firmware
 
 The Acer Wave 7 requires Qualcomm IPQ5332 and QCN6432 firmware,
