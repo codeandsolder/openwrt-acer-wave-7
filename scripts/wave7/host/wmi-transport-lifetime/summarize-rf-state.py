@@ -7,7 +7,7 @@ import re
 import runpy
 
 PROFILES = runpy.run_path(str(Path(__file__).with_name('band-profile.py')))['PROFILES']
-SECTIONS = ('IW_TOOL', 'UPTIME', 'LINK', 'PHY', 'REG', 'HOSTAPD', 'CONFIG', 'DFS_LOG', 'END')
+SECTIONS = ('IW_TOOL', 'UPTIME', 'LINK', 'CHANNELS', 'REG', 'HOSTAPD', 'CONFIG', 'DFS_LOG', 'END')
 CHANNEL = re.compile(r'^\s*\*\s+(\d+)(?:\.0+)? MHz\s+\[(\d+)\](.*)$')
 GEOMETRY = re.compile(r'channel (\d+) \((\d+) MHz\), width: (\d+) MHz, center1: (\d+) MHz')
 
@@ -48,40 +48,52 @@ def parse(text, boot, profile, iw_sha256):
     geometry_matches = links.count(expected) == 1
     frequencies = {}
     current = None
-    for line in parts['PHY']:
+    for line in parts['CHANNELS']:
         m = CHANNEL.match(line)
         if m:
             freq, num = map(int, m.groups()[:2])
-            require(freq not in frequencies, f'duplicate PHY channel {freq}')
+            require(freq not in frequencies, f'duplicate wiphy channel {freq}')
             flags = m[3]
             current = dict(frequency_mhz=freq, channel=num, flags=flags.strip(),
-                           radar='radar detection' in flags.lower(),
+                           radar=False,
                            disabled='(disabled)' in flags.lower(), dfs_state=None,
-                           dfs_cac_ms=None)
+                           dfs_cac_ms=None, dfs_state_age_s=None)
             frequencies[freq] = current
         elif current is not None:
-            m = re.search(r'DFS state:\s+(\w+)', line)
+            detail = line.strip()
+            if detail == 'Radar detection':
+                current['radar'] = True
+            m = re.fullmatch(r'DFS state:\s+(\w+)(?: \(for (\d+) sec\))?', detail)
             if m:
+                require(current['dfs_state'] is None, 'duplicate DFS state')
                 current['dfs_state'] = m[1]
+                current['dfs_state_age_s'] = int(m[2]) if m[2] is not None else None
             m = re.search(r'DFS CAC time:\s+(\d+) ms', line)
             if m:
+                require(current['dfs_cac_ms'] is None, 'duplicate DFS CAC time')
                 current['dfs_cac_ms'] = int(m[1])
     occupied = list(range(center - width // 2 + 10, center + width // 2, 20))
-    require(all(f in frequencies for f in occupied), 'occupied channel missing from PHY')
+    require(all(f in frequencies for f in occupied), 'occupied channel missing from wiphy dump')
     channels = [frequencies[f] for f in occupied]
     require(primary in occupied, 'primary outside occupied channels')
+    require(all(c['radar'] or (c['dfs_state'] is None and c['dfs_cac_ms'] is None)
+                for c in channels), 'DFS attributes without radar flag')
     hostapd = json.loads('\n'.join(parts['HOSTAPD']))
     require(isinstance(hostapd, dict) and isinstance(hostapd.get('links'), list),
             'hostapd MLD status')
     high_links = [link for link in hostapd['links'] if link.get('freq') == primary]
     require(parts['REG'] and parts['CONFIG'], 'regulatory/config evidence absent')
+    dfs_state_complete = all(c['dfs_state'] in {'usable', 'available', 'unavailable'} and
+                             c['dfs_cac_ms'] is not None for c in channels if c['radar'])
+    tx_ready = (geometry_matches and hostapd.get('status') == 'ENABLED' and len(high_links) == 1 and
+                dfs_state_complete and all(not c['disabled'] and
+                    (not c['radar'] or c['dfs_state'] == 'available') for c in channels))
     return dict(boot=boot, profile=profile, iw_sha256=iw_sha256, uptime_s=uptime, expected=expected,
                 links=links, geometry_matches=geometry_matches,
                 hostapd_status=hostapd.get('status'), hostapd_high_links=high_links,
                 occupied_channels=channels,
                 radar_channels=[c['channel'] for c in channels if c['radar']],
-                dfs_state_complete=all(c['dfs_state'] is not None and c['dfs_cac_ms'] is not None
-                                       for c in channels if c['radar']),
+                dfs_state_complete=dfs_state_complete, tx_ready=tx_ready,
                 dfs_log_records=parts['DFS_LOG'])
 
 

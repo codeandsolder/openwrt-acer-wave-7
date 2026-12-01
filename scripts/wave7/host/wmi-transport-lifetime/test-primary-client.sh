@@ -852,8 +852,8 @@ if (( ap_association_trace )); then
             > "$out/rf-$side.json"
     }
     capture_rf before || fail 'RF before capture'
-    jq -e '.geometry_matches and (.hostapd_high_links | length == 1) and .hostapd_status == "ENABLED"' \
-        "$out/rf-before.json" >/dev/null || fail 'RF preflight geometry/status'
+    jq -e '.tx_ready == true' \
+        "$out/rf-before.json" >/dev/null || fail 'RF preflight geometry/status/DFS'
 fi
 if (( ap_pmu )); then
     [[ $(remote 'sha256sum /sys/kernel/notes') == "$pmu_notes  /sys/kernel/notes" ]] ||
