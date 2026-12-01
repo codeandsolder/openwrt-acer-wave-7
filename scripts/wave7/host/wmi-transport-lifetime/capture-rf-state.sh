@@ -2,18 +2,22 @@
 # Read-only AP witness, with boot identity bracketing the entire capture.
 set -eu
 set -o pipefail
-[ "$#" -eq 1 ]
+[ "$#" -eq 2 ]
 boot=$1
+iw=$2
+[ -x "$iw" ]
 [ "$(cat /proc/sys/kernel/random/boot_id)" = "$boot" ]
 printf 'RF_STATE_BEGIN %s\n' "$boot"
+printf '=== IW_TOOL\n'
+sha256sum "$iw" | cut -d' ' -f1
 printf '=== UPTIME\n'
 cat /proc/uptime
 printf '=== LINK\n'
-iw dev ap-mld0 info
+"$iw" dev ap-mld0 info
 printf '=== PHY\n'
-iw phy phy0 info
+"$iw" phy phy0 info
 printf '=== REG\n'
-iw reg get
+"$iw" reg get
 printf '=== HOSTAPD\n'
 ubus call hostapd.ap-mld0 get_status
 printf '=== CONFIG\n'

@@ -7,7 +7,7 @@ import re
 import runpy
 
 PROFILES = runpy.run_path(str(Path(__file__).with_name('band-profile.py')))['PROFILES']
-SECTIONS = ('UPTIME', 'LINK', 'PHY', 'REG', 'HOSTAPD', 'CONFIG', 'DFS_LOG', 'END')
+SECTIONS = ('IW_TOOL', 'UPTIME', 'LINK', 'PHY', 'REG', 'HOSTAPD', 'CONFIG', 'DFS_LOG', 'END')
 CHANNEL = re.compile(r'^\s*\*\s+(\d+)(?:\.0+)? MHz\s+\[(\d+)\](.*)$')
 GEOMETRY = re.compile(r'channel (\d+) \((\d+) MHz\), width: (\d+) MHz, center1: (\d+) MHz')
 
@@ -17,7 +17,7 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
-def parse(text, boot, profile):
+def parse(text, boot, profile, iw_sha256):
     lines = text.splitlines()
     require(bool(lines) and lines[0] == f'RF_STATE_BEGIN {boot}' and
             lines[-1] == f'RF_STATE_END {boot}', 'RF capture boot/termination')
@@ -32,6 +32,8 @@ def parse(text, boot, profile):
             require(section is not None, 'RF capture missing section')
             parts[section].append(line)
     require(tuple(parts) == SECTIONS and not parts['END'], 'RF capture incomplete')
+    require(re.fullmatch(r'[0-9a-f]{64}', iw_sha256) is not None and
+            parts['IW_TOOL'] == [iw_sha256], 'full iw identity')
     uptime = float(' '.join(parts['UPTIME']).split()[0])
     require(uptime >= 0, 'uptime')
     links = []
@@ -73,11 +75,13 @@ def parse(text, boot, profile):
             'hostapd MLD status')
     high_links = [link for link in hostapd['links'] if link.get('freq') == primary]
     require(parts['REG'] and parts['CONFIG'], 'regulatory/config evidence absent')
-    return dict(boot=boot, profile=profile, uptime_s=uptime, expected=expected,
+    return dict(boot=boot, profile=profile, iw_sha256=iw_sha256, uptime_s=uptime, expected=expected,
                 links=links, geometry_matches=geometry_matches,
                 hostapd_status=hostapd.get('status'), hostapd_high_links=high_links,
                 occupied_channels=channels,
                 radar_channels=[c['channel'] for c in channels if c['radar']],
+                dfs_state_complete=all(c['dfs_state'] is not None and c['dfs_cac_ms'] is not None
+                                       for c in channels if c['radar']),
                 dfs_log_records=parts['DFS_LOG'])
 
 
@@ -86,8 +90,9 @@ def main():
     p.add_argument('capture', type=Path)
     p.add_argument('--boot', required=True)
     p.add_argument('--profile', required=True, choices=PROFILES)
+    p.add_argument('--iw-sha256', required=True)
     a = p.parse_args()
-    print(json.dumps(parse(a.capture.read_text(), a.boot, a.profile), indent=2))
+    print(json.dumps(parse(a.capture.read_text(), a.boot, a.profile, a.iw_sha256), indent=2))
 
 
 if __name__ == '__main__':
