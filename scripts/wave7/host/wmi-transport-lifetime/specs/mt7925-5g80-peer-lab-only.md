@@ -34,3 +34,19 @@ control result, not a harness error; an absent or differently configured peer
 is inconclusive. Keep the existing guarded AP restore sequence. If bandwidth
 restriction changes association, investigate the peer programming/firmware
 interaction, not a regulatory bypass.
+
+## Exact built module and guarded sequence
+
+The full diagnostic closure compiled with managed Clang 23.1.5, BTF, and an
+identical Module.symvers. Only replace `mt7925-common.ko`; retain the four
+original module pins. Replacement SHA256
+`425c51da6cc9c89845ecfd8ae7fb43a441f3073300b22112e9143b0485d550e2`,
+srcversion `BB3145467E6C1497CFBD9D1`, build ID
+`5b62ea16be706621e4663ff7bbac4cfa0630ec65`. The exact guarded registry
+name is `upstream-prefix22-authorize-single-link-5g80-trace`.
+
+Use `run-peer-wmi-contrast.sh CONTROL_6G WITNESS_6G WITNESS_5G PREDECESSOR
+OUTPUT --client-width`. It performs the successful six GHz control, then
+three association-only cases on the same 5g160 AP boot, and restores the
+original image through the intermediate witness6. An incomplete observer or
+nonmatching actual peer mode is inconclusive, and restoration is mandatory.

@@ -12,12 +12,12 @@ for test in \
     test-edma-affinity.py test-rps-profile.py test-rebuild-module-roots.py test-rf-state.py; do
     uv run --offline --no-project python -B "$test"
 done
-for test in summarize-mgmt-lifetime.py summarize-mgmt-driver-lifetime.py summarize-boot-wmi.py summarize-vdev-boot-log.py check-client-width.py; do
+for test in summarize-mgmt-lifetime.py summarize-mgmt-driver-lifetime.py summarize-boot-wmi.py summarize-vdev-boot-log.py check-client-width.py summarize-client-width-contrast.py; do
     uv run --offline --no-project python -B "$test" --selftest
 done
 for test in \
     test-band-load-options.sh test-profiled-native-trial.sh test-profiled-module-ab.sh test-guarded-native-load.sh \
-    test-association-trace.sh test-peer-wmi-contrast.sh test-boot-wmi-observer.sh test-lab-lock.sh test-native-predecessor.sh test-trial-output.sh test-client-restore.sh; do
+    test-association-trace.sh test-peer-wmi-contrast.sh test-client-width-contrast.sh test-boot-wmi-observer.sh test-lab-lock.sh test-native-predecessor.sh test-trial-output.sh test-client-restore.sh; do
     bash "$test"
 done
 uv run --offline --no-project python -B ../bridge-flowtable/check-source-inventory.py selftest

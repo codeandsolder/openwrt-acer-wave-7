@@ -3,9 +3,10 @@
 set -Eeuo pipefail
 umask 077
 fail(){ echo "PEER_WMI_CONTRAST_FAIL $*" >&2; exit 1; }
-[[ $# == 5 || ( $# == 6 && $6 == --boot-log ) ]] || fail 'usage: CONTROL_6G WITNESS_6G WITNESS_5G PREDECESSOR_RUN OUTPUT [--boot-log]'
-boot_log=0
-[[ $# != 6 ]] || boot_log=1
+[[ $# == 5 || ( $# == 6 && ( $6 == --boot-log || $6 == --client-width ) ) ]] || fail 'usage: CONTROL_6G WITNESS_6G WITNESS_5G PREDECESSOR_RUN OUTPUT [--boot-log|--client-width]'
+boot_log=0 client_width=0
+if [[ ${6:-} == --boot-log ]]; then boot_log=1; fi
+if [[ ${6:-} == --client-width ]]; then client_width=1; fi
 parent=$(realpath -e "$1"); six=$(realpath -e "$2"); five=$(realpath -e "$3")
 prev=$(realpath -e "$4"); out=$(realpath -m "$5")
 lab=/home/jan/firmware/wave7/trials
@@ -38,7 +39,7 @@ exec > >(tee "$out/wrapper.log") 2>&1
 transition(){
     local dest=$1 from=$2 predecessor=$3 label=$4 rc=0
     local -a trace_option=()
-    if [[ $dest != "$parent" ]] && (( ! boot_log )); then trace_option=(--boot-wmi-trace); fi
+    if [[ $dest != "$parent" ]] && (( ! boot_log && ! client_width )); then trace_option=(--boot-wmi-trace); fi
     bash "$t" --run-native "$dest" "$from" "$predecessor" "${trace_option[@]}" | tee "$out/$label.log" || rc=$?
     next=$(sed -n 's/^RUN_DIR=//p' "$out/$label.log" | tail -1)
     [[ "$next" == "$dest"/runs/native-* && -f $next/status ]] || fail "unknown $label state rc=$rc; inspect supervisor"
@@ -58,6 +59,13 @@ capture(){
         return 0
     fi
     result=$(contrast_load_output "$base" "$out" "$label")
+    if (( client_width )) && [[ $label == five ]]; then
+        bash "$h/run-client-width-contrast.sh" "$run" "$result" || return 1
+        rg -q '^CLIENT_WIDTH_CONTRAST_COMPLETE ' "$result/wrapper.log" || return 1
+        sha256sum --strict -c "$result/contrast.sha256" || return 1
+        printf '%s\n' "$result" > "$out/$label-evidence.txt"
+        return 0
+    fi
     bash "$h/run-association-diagnostic.sh" "$run" "$result" || return 1
     (cd "$result"; sha256sum --strict -c diagnostic.sha256) || return 1
     jq -e '.peer_wmi.available and (.peer_wmi.peer_commands | length > 0) and
