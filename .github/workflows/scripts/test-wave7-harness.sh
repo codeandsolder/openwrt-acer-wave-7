@@ -21,5 +21,6 @@ for test in \
     bash "$test"
 done
 uv run --offline --no-project python -B ../bridge-flowtable/check-source-inventory.py selftest
+uv run --offline --no-project python -B bridge-load-witness.py selftest
 bash ../secondary-ap/test-stage.sh
 echo 'Wave 7 hardware-independent harness fixtures passed'

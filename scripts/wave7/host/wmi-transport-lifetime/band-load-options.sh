@@ -13,9 +13,13 @@ parse_band_load_options(){
     ppe_seed=''
     reo_seed=''
     aql_be_high=''
+    bridge_table=''
     local mode='' observer='' flow_set=0 arg
     for arg in "$@"; do
         case "$arg" in
+            --bridge-table=*)
+                [[ -z $bridge_table && $arg =~ ^--bridge-table=(wave7_bridge_[0-9a-f]{12})$ ]] || fail 'bridge table pin'
+                bridge_table=${BASH_REMATCH[1]} ;;
             --flow-plan=*)
                 (( ! flow_set )) || fail 'duplicate flow plan'
                 flow_plan=${arg#*=}; flow_set=1 ;;
@@ -63,6 +67,11 @@ parse_band_load_options(){
             fail 'AQL limit requires an independent TCP load'
         single_link=1
         profile_args+=("--ap-aql-be-high=$aql_be_high")
+    fi
+    if [[ -n $bridge_table ]]; then
+        [[ $mode == --irq-diagnostic=reo-all && -z $resume && -z $observer && -z $aql_be_high ]] ||
+            fail 'bridge witness requires independent reo-all TCP load'
+        profile_args+=("--ap-bridge-table=$bridge_table")
     fi
     if [[ -n $observer ]]; then
         [[ -z $resume && $rate_diagnostic == 0 && $tso_payload == none ]] ||

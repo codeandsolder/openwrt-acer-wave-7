@@ -44,18 +44,23 @@ release(){
     fi
     return "$rc"
 }
+unload(){
+    if (( loaded )); then
+        remote "set -e; test \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot'; rmmod nf_conntrack_bridge; test ! -d /sys/module/nf_conntrack_bridge" || return 1
+        loaded=0
+    fi
+}
 cleanup(){
     local rc=$?
     trap - EXIT INT TERM
     release || rc=1
-    if (( loaded )); then
-        remote "set -e; test \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot'; rmmod nf_conntrack_bridge; test ! -d /sys/module/nf_conntrack_bridge" || rc=1
-    fi
+    unload || rc=1
     exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap '' PIPE
 # Validate all input interpolations before accessing the device.
 table=wave7_bridge_$(printf '%s' "$out" | sha256sum | cut -c1-12)
 witness rules "$table" "$peer" "$plan" baseline > "$out/preflight.nft"
@@ -79,6 +84,12 @@ remote "set -e
 # Avoid unrelated existing bridge rules or flowtables which could intercept
 # the test before our software shortcut. No changes to the ordinary fw4 table.
 jq -e 'all(.nftables[]; (.table.family // "") != "bridge" and (has("flowtable") | not))' "$out/preflight-ruleset.json" >/dev/null || fail 'existing bridge policy/flowtable'
+policy_structure(){
+    jq -cS '[.nftables[] | select(has("metainfo")|not)] |
+        walk(if type=="object" and has("counter") and (.counter|type=="object")
+             then .counter |= del(.packets,.bytes) else . end)' "$1"
+}
+policy_structure "$out/preflight-ruleset.json" > "$out/preflight-policy.json"
 if ! remote 'test -d /sys/module/nf_conntrack_bridge'; then
     remote "set -e; test \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot'; insmod /lib/modules/$kernel/nf_conntrack_bridge.ko"
     loaded=1
@@ -110,22 +121,31 @@ $(cat "$h/bridge-load-guard.sh")"
     done
     remote "set -e; test \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot'; nft -j list table bridge $table" > "$case_dir/before.json"
     result=$(contrast_load_output "$base" "$out" "$label")
-    bash "$h/run-band-load.sh" "$run" "$result" --irq-diagnostic=reo-all "--flow-plan=$plan" || fail 'load qualification'
+    bash "$h/run-band-load.sh" "$run" "$result" --irq-diagnostic=reo-all "--flow-plan=$plan" "--bridge-table=$table" || fail 'load qualification'
     remote "set -e; test \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot'; nft -j list table bridge $table" > "$case_dir/after.json"
     release || fail 'table cleanup'
     rg -qx BRIDGE_TABLE_REMOVED "$case_dir/guard.log" || fail 'missing cleanup witness'
     remote "set -e; test \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot'; ! nft list table bridge $table >/dev/null 2>&1" || fail 'table remained'
+    remote "set -e; test \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot'; nft -j list ruleset" > "$case_dir/policy-after.json"
+    [[ $(policy_structure "$case_dir/policy-after.json") == "$(cat "$out/preflight-policy.json")" ]] || fail 'unrelated firewall policy changed'
     archive=$(realpath -e "$(cat "$result/single-6-dir.txt")")
     [[ "$archive" == "$run"/client-ab-* && $(cat "$archive/status") == exit=0 ]] || fail 'load archive'
     (cd "$archive"; sha256sum --strict -c SHA256SUMS >/dev/null) || fail 'load archive seal'
     cp "$archive/band-6.load-result.json" "$case_dir/traffic.json"
+    for direction in uplink downlink bidirectional; do
+        for side in before after; do
+            cp "$archive/band-6.load-$direction-bridge-$side.json" "$case_dir/$direction-$side.json"
+        done
+    done
     cp "$result/single-6-qualified.json" "$case_dir/load.json"
-    witness witness "$table" "$peer" "$plan" "$mode" "$case_dir/before.json" "$case_dir/after.json" "$case_dir/traffic.json" > "$case_dir/witness.json"
-    (cd "$case_dir"; sha256sum rules.nft guard.log before.json after.json traffic.json load.json witness.json > SHA256SUMS)
+    witness witness "$table" "$peer" "$plan" "$mode" "$case_dir/before.json" "$case_dir/after.json" "$case_dir/traffic.json" --phase-dir "$case_dir" > "$case_dir/witness.json"
+    (cd "$case_dir"; sha256sum rules.nft guard.log before.json after.json *-before.json *-after.json traffic.json load.json witness.json policy-after.json > SHA256SUMS)
     printf '%s\n' "$archive" > "$case_dir/archive.txt"
     cases+=("$case_dir")
 done
 witness summarize "${cases[@]}" > "$out/summary.json"
+unload || fail 'conntrack module restoration'
+sha256sum "$out/summary.json" > "$out/summary.sha256"
 # A lack of shortcut hits is evidence too; do not claim acceleration
 # solely because iperf throughput changed.
 echo "BRIDGE_LOAD_CONTRAST_COMPLETE $(date -Is) shortcut=$(jq -er .bidirectional_shortcut_proven "$out/summary.json")"

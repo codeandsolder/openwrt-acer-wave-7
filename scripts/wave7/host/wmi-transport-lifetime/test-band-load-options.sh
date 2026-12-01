@@ -41,3 +41,12 @@ parse_band_load_options --irq-diagnostic=reo-all --flow-plan=c
 [[ $flow_plan == c && $(resolve_flow_plan c | jq -er .streams) == 8 ]]
 reject --flow-plan=nonexistent
 echo FLOW_PLAN_OPTIONS_PASS
+
+table=wave7_bridge_0123456789ab
+parse_band_load_options --irq-diagnostic=reo-all "--bridge-table=$table"
+[[ ${profile_args[-1]} == --ap-bridge-table=$table ]]
+reject "--bridge-table=$table" --single-link
+reject "--bridge-table=$table" --irq-diagnostic=reo-all --profile=perf
+reject --bridge-table=invalid --irq-diagnostic=reo-all
+reject "--bridge-table=$table" "--bridge-table=$table" --irq-diagnostic=reo-all
+echo BRIDGE_TABLE_OPTIONS_PASS
