@@ -24,7 +24,7 @@ copy_dep() {
     mkdir -p "$root$(dirname -- "$dep")"
     cp -L -- "$dep" "$root$dep"
 }
-for tool in bash ip bridge nft tc awk sysctl mount umount sleep mkdir mktemp rm touch realpath cat; do
+for tool in bash ip bridge nft tc awk sysctl mount umount sleep mkdir mktemp rm touch realpath cat taskset; do
     binary=$(type -P "$tool")
     [[ $binary == /* && -x $binary ]]
     cp -L -- "$binary" "$root/usr/bin/$tool"

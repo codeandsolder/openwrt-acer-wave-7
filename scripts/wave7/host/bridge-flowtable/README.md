@@ -47,10 +47,32 @@ destination, not merely a missing reply.
 `build-guest-kernel.sh` builds an isolated minimal x86_64 guest from a clean
 patched source tree using managed sccache, with required config attested.
 The actual Wave 7 target still needs a complete ARM kernel/module closure.
-As of 2026-12-01, the VM build is blocked during Kbuild fixdep compile/link by
-managed sccache GCC missing system includes (#553) and LLVM invalid dependency
-rule. The source copy and strict patch application succeeded; no patched
-guest boot or accelerated-path pass has yet been obtained.
+Record the path/type/symlink inventory on the original clean, patched source
+**before** copying it to the guest build host. Copy the complete tree (excluding
+only repository metadata), and the manifest separately. The build rejects
+missing or unexpected files and changed link targets, including real linker
+script sources named `vmlinux.lds.S`. This gate checks transfer completeness,
+not source contents; retain the exact patch and source provenance separately.
+
+```sh
+uv run --offline --no-project python -B check-source-inventory.py record \
+    /path/to/clean-patched-source /path/to/source-inventory.json
+bash build-guest-kernel.sh /path/to/copied-source /path/to/source-inventory.json \
+    /path/to/new-kernel-output gcc 6
+```
+
+### First functional qualification
+
+The 2026-12-01 20:33 CET managed-GCC 6.18.64 guest completed all 32
+baseline and 32 accelerated cases. Eligible UDP flows traversed the ordinary
+forwarding chain once per direction during 64 exchanges, and tagged/stripped
+tag traffic stayed on the ordinary path. The input hashes and full serial log
+are retained on Asus under
+`/home/jan/build/wave7/bridge-flowtable-vm-20261201/temporary-580/guest-result`.
+This first guest enumerated only one CPU despite QEMU requesting two.
+For subsequent runs, ACPI and file locking are required, both guest CPUs must
+be online, and endpoint processes are pinned to separate CPUs. Passing these
+tests is functional evidence, not a throughput or comprehensive race proof.
 
 ### Boot the isolated guest
 

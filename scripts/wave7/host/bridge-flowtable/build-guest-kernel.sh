@@ -3,11 +3,12 @@
 # Build the isolated x86 guest from the patched, clean Linux 6.18 source.
 # Use the configured managed sccache for both kernel and host C compilation.
 set -Eeuo pipefail
-[[ $# -ge 3 && $# -le 4 ]] || { echo 'usage: build-guest-kernel.sh SOURCE NEW_OUTPUT gcc|llvm [JOBS]' >&2; exit 2; }
+[[ $# -ge 4 && $# -le 5 ]] || { echo 'usage: build-guest-kernel.sh SOURCE INVENTORY NEW_OUTPUT gcc|llvm [JOBS]' >&2; exit 2; }
 src=$(realpath -e "$1")
-out=$(realpath -m "$2")
-compiler=$3
-jobs=${4:-4}
+manifest=$(realpath -e "$2")
+out=$(realpath -m "$3")
+compiler=$4
+jobs=${5:-4}
 [[ $jobs =~ ^[1-9][0-9]*$ && ! -e $out && ! -L $out ]]
 [[ "$out/" != "$src/"* && "$src/" != "$out/"* ]]
 [[ -f $src/Makefile && ! -e $src/.config && ! -e $src/include/config/auto.conf ]]
@@ -17,11 +18,13 @@ case "$compiler" in
     *) exit 2 ;;
 esac
 command -v sccache >/dev/null
+uv run --offline --no-project python -B "$(dirname "$(realpath "$0")")/check-source-inventory.py" verify "$src" "$manifest"
 mkdir "$out"
+sha256sum "$manifest" > "$out/source-inventory.sha256"
 build(){ make -C "$src" O="$out" ARCH=x86_64 "${args[@]}" "$@"; }
 build tinyconfig 2>&1 | tee "$out/config.log"
 c="$out/.config"
-required=(64BIT SMP PRINTK MAGIC_SYSRQ TTY SERIAL_8250 SERIAL_8250_CONSOLE BLK_DEV_INITRD RD_GZIP
+required=(64BIT SMP ACPI FILE_LOCKING PRINTK MAGIC_SYSRQ TTY SERIAL_8250 SERIAL_8250_CONSOLE BLK_DEV_INITRD RD_GZIP
     BINFMT_ELF BINFMT_SCRIPT DEVTMPFS PROC_FS SYSFS SHMEM TMPFS MULTIUSER
     POSIX_TIMERS FUTEX EPOLL SIGNALFD TIMERFD EVENTFD NAMESPACES NET_NS
     NET UNIX PACKET INET IPV6 NETDEVICES VETH BRIDGE VLAN_8021Q BRIDGE_VLAN_FILTERING
