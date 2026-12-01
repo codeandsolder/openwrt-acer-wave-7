@@ -17,5 +17,8 @@ finish() {
     echo b > /proc/sysrq-trigger
 }
 trap finish EXIT
-bash /wave7/test-netns.sh baseline /wave7/echo-peer
-bash /wave7/test-netns.sh accelerated /wave7/echo-peer
+online=$(cat /sys/devices/system/cpu/online)
+[[ $online == 0-1 ]]
+echo "BRIDGE_GUEST_CPU_ONLINE=$online"
+bash /wave7/test-netns.sh baseline /wave7/echo-peer all --split-cpus
+bash /wave7/test-netns.sh accelerated /wave7/echo-peer all --split-cpus
