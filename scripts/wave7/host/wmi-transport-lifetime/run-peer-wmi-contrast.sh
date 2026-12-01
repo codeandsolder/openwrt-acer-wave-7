@@ -35,7 +35,9 @@ exec > >(tee "$out/wrapper.log") 2>&1
 # failure without a verified rollback is never followed by another flash.
 transition(){
     local dest=$1 from=$2 predecessor=$3 label=$4 rc=0
-    bash "$t" --run-native "$dest" "$from" "$predecessor" | tee "$out/$label.log" || rc=$?
+    local -a trace_option=()
+    [[ $dest == "$parent" ]] || trace_option=(--boot-wmi-trace)
+    bash "$t" --run-native "$dest" "$from" "$predecessor" "${trace_option[@]}" | tee "$out/$label.log" || rc=$?
     next=$(sed -n 's/^RUN_DIR=//p' "$out/$label.log" | tail -1)
     [[ "$next" == "$dest"/runs/native-* && -f $next/status ]] || fail "unknown $label state rc=$rc; inspect supervisor"
     [[ $rc == 0 && $(cat "$next/status") == SOAK_PASS ]] || fail "$label not qualified: $(cat "$next/status"); inspect supervisor"
@@ -52,6 +54,17 @@ capture(){
     jq -e '.tx_ready == true' "$result/rf-after.json" >/dev/null || return 1
     if [[ $label == six ]]; then
         [[ $(cat "$result/client-exit.txt") == 0 ]] || return 1
+    fi
+    local boot module
+    boot=$(jq -er .boot "$result/management.json")
+    module=$(jq -er '.module_sha256["ath12k.ko"]' "$base/native-manifest.json")
+    if [[ -f $run/boot-wmi-$boot.sha256 ]] &&
+       (cd "$run"; sha256sum --strict -c "boot-wmi-$boot.sha256") &&
+       uv run --offline --no-project python -B "$h/summarize-boot-wmi.py" --boot "$boot" --module "$module" \
+          --arm "$run/boot-wmi-$boot-arm.txt" --trace "$run/boot-wmi-$boot-trace.txt" > "$out/$label-boot-wmi.json"; then
+        echo "BOOT_WMI_WITNESS_PASS $label"
+    else
+        echo "BOOT_WMI_WITNESS_UNAVAILABLE $label"
     fi
     printf '%s\n' "$result" > "$out/$label-evidence.txt"
 }
