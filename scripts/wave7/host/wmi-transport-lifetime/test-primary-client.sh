@@ -118,6 +118,7 @@ for arg in "$@"; do
             client_pm_profile="--pm=${arg#--client-pm=}" ;;
         --client-rx-trace) client_rx_arg=--rx-data ;;
         --client-single-link) select_variant upstream-prefix22-authorize-single-link-trace --none --none ;;
+        --client-single-link-5g80) select_variant upstream-prefix22-authorize-single-link-5g80-trace --none --none ;;
         --client-delayed-links) select_variant upstream-prefix22-authorize-delayed-links-trace --none --none ;;
         --client-delayed-links-fw20261016) select_variant upstream-prefix22-authorize-delayed-links-fw20261016 --none --none ;;
         --client-header-trace) select_variant upstream-prefix22-authorize-delayed-links-header-trace --none --none ;;
@@ -202,8 +203,13 @@ fi
 if (( ap_association_trace )); then
     (( !dual_hold && !dual_load && !dual_reconnect && ${#bands[@]} == 1 )) ||
         fail 'association trace requires one short association case'
-    [[ $variant == upstream-prefix22-authorize-single-link-trace ]] ||
+    [[ $variant == upstream-prefix22-authorize-single-link-trace ||
+       $variant == upstream-prefix22-authorize-single-link-5g80-trace ]] ||
         fail 'association trace requires the single-link client variant'
+fi
+if [[ $variant == upstream-prefix22-authorize-single-link-5g80-trace ]]; then
+    (( ap_association_trace && ${#bands[@]} == 1 )) && [[ ${bands[0]} == 5 ]] ||
+        fail '80 MHz peer control requires a short 5 GHz association trace'
 fi
 boundary_profiles=()
 if (( dhcp_boundaries )); then boundary_profiles+=(dhcp4); fi

@@ -32,6 +32,7 @@ declare -A trace_profiles=(
     [upstream-prefix22-authorize-links-trace]=association-rxtx
     [upstream-prefix22-authorize-delayed-links-trace]=association-rxtx
     [upstream-prefix22-authorize-single-link-trace]=association-rxtx
+    [upstream-prefix22-authorize-single-link-5g80-trace]=association-rxtx
     [upstream-prefix22-authorize-primary-mld-trace]=association-rxtx
     [upstream-prefix22-postscan-txroute-trace]=association-rxtx
     [upstream-prefix22-force-secondary-data-trace]=association-rxtx
@@ -457,6 +458,29 @@ declare -A candidate_id=(
     [mt76_connac_lib]=3756b43dbaa4ca6523f224617bc1044415515e56
     [mt792x_lib]=7269e2a6738450d36cd1cbf3d6c21e39401c973b
     [mt7925_common]=188bd44c51a8e593aa8d39d05a94f28b4c7d289e
+    [mt7925e]=21c5aed41e79bab96f5f197b51ea2ec2cd3fd5f9
+)
+;;
+upstream-prefix22-authorize-single-link-5g80-trace)
+declare -A candidate_hash=(
+    [mt76]=9755bbdb8bcb58f86f23893b01d89033384589480913cfb88898493dab271430
+    [mt76_connac_lib]=e01ba97984128b386e8e213d3a5f90be0d9be1cc06e1f861b126d9d6d3750807
+    [mt792x_lib]=66601d8ffa7ace2deed154a4f19bb23e7443c285e53bd83d2feb5c212d69c153
+    [mt7925_common]=425c51da6cc9c89845ecfd8ae7fb43a441f3073300b22112e9143b0485d550e2
+    [mt7925e]=bb02cce89c807b57b5fca607da64afb6818bdc976a530498c54a66ede68814c3
+)
+declare -A candidate_version=(
+    [mt76]=DEF56EC1D966C3C1D7AC35A
+    [mt76_connac_lib]=749A4015F0F3E1F3C96A6C9
+    [mt792x_lib]=A681310C17DD1275877F354
+    [mt7925_common]=BB3145467E6C1497CFBD9D1
+    [mt7925e]=9987F1D81F5F315E616BA00
+)
+declare -A candidate_id=(
+    [mt76]=4c299910de6d2cb8712a617385f05506aab814e6
+    [mt76_connac_lib]=3756b43dbaa4ca6523f224617bc1044415515e56
+    [mt792x_lib]=7269e2a6738450d36cd1cbf3d6c21e39401c973b
+    [mt7925_common]=5b62ea16be706621e4663ff7bbac4cfa0630ec65
     [mt7925e]=21c5aed41e79bab96f5f197b51ea2ec2cd3fd5f9
 )
 ;;
