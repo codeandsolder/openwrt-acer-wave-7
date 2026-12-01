@@ -52,6 +52,8 @@ for side in before after; do
 done
 jq -e '.tx_ready == true' \
     "$out/rf-before.json" >/dev/null || fail 'RF preflight geometry/status/DFS'
-(cd "$out"; sha256sum rf-before.txt rf-before.json rf-after.txt rf-after.json management.json > diagnostic.sha256)
+[[ -s $trial/client-phy.txt ]] || fail 'client PHY capability evidence'
+cp "$trial/client-phy.txt" "$out/"
+(cd "$out"; sha256sum rf-before.txt rf-before.json rf-after.txt rf-after.json management.json client-phy.txt > diagnostic.sha256)
 # Do not promote a failed association or turn this short case into a load result.
 echo "ASSOCIATION_DIAGNOSTIC_COMPLETE $(date -Is) client_rc=$rc"

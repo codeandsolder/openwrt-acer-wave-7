@@ -877,6 +877,11 @@ active=1
 wyse "sudo -n bash $client/client-module-stack.sh $variant --activate" > "$out/client-activate.txt" 2>&1
 client_boot=$(wyse 'cat /proc/sys/kernel/random/boot_id')
 [[ $client_boot =~ ^[0-9a-f-]{36}$ ]] || fail 'client boot'
+if (( ap_association_trace )); then
+    wyse 'iw phy' > "$out/client-phy.txt" || fail 'client PHY capability capture'
+    [[ -s $out/client-phy.txt && $(wyse 'cat /proc/sys/kernel/random/boot_id') == "$client_boot" ]] ||
+        fail 'client PHY capture identity'
+fi
 # Packet timestamp correlation must not straddle the client's first NTP
 # correction after boot. Wait for synchronization without changing its clock
 # or time-service policy; retain the strict observer clock-step checks.
