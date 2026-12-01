@@ -2,12 +2,14 @@
 # Independent cross-kernel native AP qualification; exact candidate and rollback images.
 set -Eeuo pipefail
 umask 077
-usage(){ echo "usage: $0 --verify-artifacts CANDIDATE_DIR ROLLBACK_DIR | --run-native CANDIDATE_DIR ROLLBACK_DIR PREDECESSOR_RUN | --watch CANDIDATE_DIR ROLLBACK_DIR RUN" >&2; exit 2; }
+usage(){ echo "usage: $0 --verify-artifacts CANDIDATE_DIR ROLLBACK_DIR | --run-native CANDIDATE_DIR ROLLBACK_DIR PREDECESSOR_RUN [--boot-wmi-trace] | --watch CANDIDATE_DIR ROLLBACK_DIR RUN [--boot-wmi-trace]" >&2; exit 2; }
 case "${1:-}" in
   --verify-artifacts) [[ $# == 3 ]] || usage ;;
-  --run-native|--watch) [[ $# == 4 ]] || usage ;;
+  --run-native|--watch) [[ $# == 4 || ( $# == 5 && $5 == --boot-wmi-trace ) ]] || usage ;;
   *) usage ;;
 esac
+boot_wmi_option=()
+[[ $# != 5 ]] || boot_wmi_option=(--boot-wmi-trace)
 base=$(realpath -e "$2")
 parent=$(realpath -e "$3")
 [[ -d $base && -d $parent && $base != "$parent" ]] || usage
@@ -182,6 +184,9 @@ pin_native(){
         iface=$nic
         ip=$source
         log "NATIVE_PIN path=$iface source=$ip"
+        if (( ${#boot_wmi_option[@]} )) && [[ ${restoring:-0} == 0 ]]; then
+            boot_wmi_arm "$(remote 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || :)"
+        fi
         return 0
     done
     rm -f "$known.new"
@@ -189,6 +194,37 @@ pin_native(){
 }
 remote(){
     ssh -n -T -i "$key" -o "BindInterface=$iface" -o "BindAddress=$ip"         -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=4         -o ConnectionAttempts=1 -o ServerAliveInterval=4 -o ServerAliveCountMax=2 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known"         "root@$router" "$@"
+}
+# Optional diagnostics never extend or waive the independent acceptance gate.
+boot_wmi_remote(){
+    local action=$1 boot=$2 script
+    script=$(cat "$(dirname "$(realpath "$0")")/../wmi-transport-lifetime/ap-boot-wmi-trace.sh") || return 1
+    remote "set -- '$action' '$boot' '$rev' '$builder' '$kernel' '$boot_wmi_sha'; $script"
+}
+boot_wmi_arm(){
+    local boot=$1
+    [[ $boot =~ ^[a-f0-9-]{36}$ && $boot != "$boot_wmi_attempted" ]] || return 0
+    boot_wmi_attempted=$boot
+    if boot_wmi_remote arm "$boot" > "$out/boot-wmi-$boot-arm.txt" 2>&1; then
+        boot_wmi_armed=$boot
+        log BOOT_WMI_ARMED
+    else
+        log BOOT_WMI_ARM_FAILED
+    fi
+}
+boot_wmi_collect(){
+    local boot=$1
+    [[ $boot == "$boot_wmi_armed" ]] || return 0
+    if boot_wmi_remote collect "$boot" > "$out/boot-wmi-$boot-trace.txt" 2>&1 &&
+       (cd "$out"; sha256sum "boot-wmi-$boot-arm.txt" "boot-wmi-$boot-trace.txt" > "boot-wmi-$boot.sha256"); then
+        log BOOT_WMI_COLLECTED
+        boot_wmi_armed=''
+    else
+        log BOOT_WMI_COLLECT_FAILED
+    fi
+}
+boot_wmi_cleanup(){
+    [[ -z $boot_wmi_armed ]] || boot_wmi_remote discard "$boot_wmi_armed" >/dev/null 2>&1 || :
 }
 upload(){
     scp -q -O -i "$key" -o "BindInterface=$iface" -o "BindAddress=$ip"         -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=5         -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known"         "$1" "root@$router:$2"
@@ -364,7 +400,7 @@ case "${1:-}" in
         fi
     }
     trap cleanup_native EXIT
-    user_systemd_run --quiet --unit="$unit" --property=RuntimeMaxSec=1500 -- "$(realpath "$0")" --watch "$base" "$parent" "$out"
+    user_systemd_run --quiet --unit="$unit" --property=RuntimeMaxSec=1500 -- "$(realpath "$0")" --watch "$base" "$parent" "$out" "${boot_wmi_option[@]}"
     user_systemd_run --quiet --unit="$fallback" --property=RuntimeMaxSec=1500 -- /home/jan/scripts/wave7/wave7-fallback-watch.sh "$tag"
     for _ in {1..15}; do
         [[ -r $out/status && $(cat "$out/status") == ARMED ]] && break
@@ -409,6 +445,9 @@ case "${1:-}" in
     deadline=$(( $(date +%s) + 1350 ))
     current_boot='' verified=0 healthy_since=0 first_seen=0 accepted=0 restoring=0 attempted=0
     prior_state='' prior_failures=''
+    boot_wmi_attempted='' boot_wmi_armed=''
+    boot_wmi_sha=$(jq -er '.module_sha256["ath12k.ko"]' "$candidate_manifest")
+    if (( ${#boot_wmi_option[@]} )); then trap boot_wmi_cleanup EXIT; fi
     while (( $(date +%s) < deadline )); do
         now=$(date +%s)
         if [[ ! -s $known ]] && ! pin_native; then
@@ -459,10 +498,12 @@ case "${1:-}" in
             sleep 3; continue
         fi
         [[ $gotrev == "$rev" && $(value "$state" merged_rev) == "$rev" && $(value "$state" builder) == "$builder" && $(value "$state" kernel) == "$kernel" ]] || finish UNKNOWN_REVISION 2
+        if (( ${#boot_wmi_option[@]} )); then boot_wmi_arm "$boot"; fi
         if (( ! verified )) && [[ $(value "$state" q6) == 3 && $(value "$state" ap) == 2 ]]; then
             if verify_runtime "$candidate_manifest"; then
                 verified=1
                 log RADIO_IDENTITY_VERIFIED
+                if (( ${#boot_wmi_option[@]} )); then boot_wmi_collect "$boot"; fi
                 remote 'cat /rom/etc/wave7-role-profile; dmesg; iw dev ap-mld0 info' > "$out/initial-radio.txt" 2>&1 || :
             fi
         fi
