@@ -38,3 +38,21 @@ VLAN uppers and untagged PVID, tagged traffic fallback, FDB learning and ageing,
 MAC movement, STP/MST, locked and isolated ports, interface removal, ruleset
 replacement, MTU/GSO, and switchdev interactions. Verify that normal routed
 flowtables are unchanged. No acceleration or policy-equivalence result yet.
+
+## Full kernel trial packaging
+
+Use the full kernel closure audit with explicit `--add-module NAME.ko`
+for each newly introduced module. The candidate must retain every module in
+the parent. An addition has `parent_sha256: null`; no removal, undeclared
+addition, duplicate filename, unresolved import, invalid vermagic or
+dependency cycle is permitted. The kernel-trial spec pins the resulting
+closure, config, replacement FIT and every candidate module. Only declared
+module additions are allowed to extend the root inventory; they are
+regular root-owned 0644 files and do not alter autoload policy. All existing
+RF/policy/FIT metadata and root roundtrip gates remain active. Runtime
+attestation checks the complete module-file inventory and exact hashes,
+not only the expected files. Load the new conntrack module explicitly for
+the isolated bridge experiment, and require an eligible bridge ruleset and
+actual shortcut counters before measuring load. This generic identity
+gate does not assert PMU availability; measurement-specific feature gates
+belong to the corresponding experiment.
