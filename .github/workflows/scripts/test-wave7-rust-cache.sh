@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+source scripts/wave7/host/require-no-match.sh
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 install -m755 tools/rust/files/kernel-compiler-wrapper.sh "$tmp/kernel-rustc"
@@ -49,13 +50,24 @@ grep -F 'RUSTC="/staging/bin/kernel-rustc"' "$tmp/external"
 grep -F 'HOSTRUSTC_LINKER="/usr/bin/cc"' "$tmp/external"
 grep -Fx 'managed cc' "$tmp/external"
 grep -Fx 'managed target-gcc' "$tmp/external"
-! grep -q 'SCCACHE_SERVER_UDS=' "$tmp/external"
+require_no_match -q 'SCCACHE_SERVER_UDS=' "$tmp/external"
 make --no-print-directory -f "$tmp/flags.mk" all > "$tmp/normal"
-! grep -q 'HOSTRUSTC_LINKER=' "$tmp/normal"
-! grep -q 'kernel-rustc' "$tmp/normal"
+require_no_match -q 'HOSTRUSTC_LINKER=' "$tmp/normal"
+require_no_match -q 'kernel-rustc' "$tmp/normal"
 grep -Fx 'cc' "$tmp/normal"
 grep -Fx 'target-gcc' "$tmp/normal"
 make --no-print-directory -f "$tmp/flags.mk" CONFIG_RUST_SCCACHE=y all > "$tmp/private"
 grep -F 'RUSTC_WRAPPER=/staging/bin/sccache' "$tmp/private"
 grep -F 'RUST_TARGET_WRAPPER_NEXT=/staging/bin/sccache' "$tmp/private"
+# Check the actual shared negative assertion on all three grep outcomes.
+printf '%s\n' present > "$tmp/match"
+require_no_match -Fxq absent "$tmp/match"
+if require_no_match -Fxq present "$tmp/match"; then
+    echo 'negative assertion accepted a match' >&2
+    exit 1
+fi
+if require_no_match -Fxq absent "$tmp/missing"; then
+    echo 'negative assertion accepted an unreadable input' >&2
+    exit 1
+fi
 echo 'Wave 7 Rust cache fixtures passed'

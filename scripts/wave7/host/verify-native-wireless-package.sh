@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Verify the actual OpenWrt APK against the normal target kernel build.
 set -euo pipefail
+source "$(dirname "$(realpath "$0")")/require-no-match.sh"
 if (( $# != 5 )); then
     echo "usage: $0 OPENWRT_CONFIG KERNEL_DIR APK APK_TOOL SCRATCH_DIR" >&2
     exit 2
@@ -16,10 +17,10 @@ trap 'rm -rf -- "$work"' EXIT
 grep -Fxq 'CONFIG_KERNEL_RUST=y' "$config"
 grep -Fxq 'CONFIG_PACKAGE_kmod-wireless-redox-qualification=m' "$config"
 for legacy in ath12k ath mac80211 cfg80211; do
-    ! grep -Eq "^CONFIG_PACKAGE_kmod-$legacy=[ym]$" "$config"
+    require_no_match -Eq "^CONFIG_PACKAGE_kmod-$legacy=[ym]$" "$config"
 done
 grep -Fxq 'CONFIG_RUST=y' "$kernel/.config"
-! grep -Eq '^CONFIG_CFG80211=[ym]$' "$kernel/.config"
+require_no_match -Eq '^CONFIG_CFG80211=[ym]$' "$kernel/.config"
 abi=$(cat "$kernel/.vermagic")
 [[ "$abi" =~ ^[0-9a-f]{32}$ ]]
 test -s "$kernel/Module.symvers"
@@ -38,11 +39,11 @@ awk '
 grep -Fxq '!kmod-cfg80211' "$work/deps"
 grep -Fxq '!kmod-mac80211' "$work/deps"
 [[ $(wc -l < "$work/deps") == 3 ]]
-! awk '
+awk '
   /^  provides:/ { provides=1; next }
   /^  [^ ]/ { provides=0 }
   provides && /kmod-(cfg80211|mac80211)/ { found=1 }
-  END { exit !found }
+  END { exit !!found }
 ' "$work/metadata"
 mkdir "$work/files"
 "$apk" --allow-untrusted extract --destination "$work/files" --no-chown "$package"
@@ -62,7 +63,23 @@ grep -Eq "^kernel=$release~$abi-r[0-9]+$" "$work/deps"
 llvm-readelf -h "$module" > "$work/elf"
 grep -Eq 'Machine:[[:space:]]+AArch64' "$work/elf"
 llvm-nm --undefined-only "$module" > "$work/undefined"
-! grep -Eq ' U (cfg80211_|__[us]?(div|mod)(ti3|modti4)|__multi3|__muloti4)' "$work/undefined"
+require_no_match -Eq ' U (cfg80211_|ieee80211_|wiphy_|__[us]?(div|mod)(ti3|modti4)|__multi3|__muloti4)' "$work/undefined"
+# Use an actual in-tree module, not the package itself, as the exact
+# vermagic witness. modules.order names objects before final linking.
+IFS= read -r witness < "$kernel/modules.order"
+[[ "$witness" == *.o && "$witness" != /* && "$witness" != *..* ]]
+witness="$kernel/${witness%.o}.ko"
+test -f "$witness"
+[[ $(cat "$kernel/include/config/kernel.release") == "$release" ]]
+audit=$(dirname "$(realpath "$0")")/wmi-transport-lifetime/audit-kernel-module-closure.py
+uv run --offline --no-project python -B "$audit" \
+    --candidate "$work/files/lib/modules/$release" --kernel-symvers "$kernel/Module.symvers" \
+    --nm llvm-nm --kernel "$release" --vermagic "$(modinfo -F vermagic "$witness")" \
+    --require-module wireless_production_test.ko \
+    --forbid-module cfg80211.ko --forbid-module mac80211.ko \
+    --forbid-module ath.ko --forbid-module ath12k.ko --forbid-module ath12k_wifi7.ko \
+    > "$work/closure.json"
+cat "$work/closure.json"
 cat "$work/metadata" "$work/elf"
 modinfo "$module"
 llvm-size "$module"

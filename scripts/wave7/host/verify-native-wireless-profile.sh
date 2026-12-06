@@ -3,6 +3,7 @@
 # Requires the generated OpenWrt package metadata and scripts/config/conf
 # from make defconfig. Write all three alternate configs outside the tree.
 set -euo pipefail
+source "$(dirname "$(realpath "$0")")/require-no-match.sh"
 if (( $# != 1 )); then
     echo "usage: $0 SCRATCH_DIR" >&2
     exit 2
@@ -22,12 +23,12 @@ grep -Fxq 'CONFIG_RUST_TOOLCHAIN_PREBUILT=y' "$work/native.config"
 grep -Fxq 'CONFIG_KERNEL_RUST=y' "$work/native.config"
 grep -Fxq 'CONFIG_BUILD_BINDGEN=y' "$work/native.config"
 grep -Fxq 'CONFIG_PACKAGE_kmod-wireless-redox-qualification=m' "$work/native.config"
-! grep -Eq '^CONFIG_PACKAGE_kmod-(ath12k|ath|mac80211|cfg80211)=[ym]' "$work/native.config"
+require_no_match -Eq '^CONFIG_PACKAGE_kmod-(ath12k|ath|mac80211|cfg80211)=[ym]' "$work/native.config"
 "$conf" --defconfig "$base" -w "$work/stock.config" Config.in
 grep -Fxq 'CONFIG_PACKAGE_kmod-ath12k=y' "$work/stock.config"
 grep -Fxq 'CONFIG_PACKAGE_kmod-cfg80211=y' "$work/stock.config"
 grep -Fxq 'CONFIG_PACKAGE_kmod-mac80211=y' "$work/stock.config"
-! grep -Eq '^CONFIG_PACKAGE_kmod-wireless-redox-qualification=[ym]' "$work/stock.config"
+require_no_match -Eq '^CONFIG_PACKAGE_kmod-wireless-redox-qualification=[ym]' "$work/stock.config"
 # Explicitly requesting the native package in the legacy image must fail
 # to select it even when the Rust toolchain has been enabled.
 cat "$base" > "$work/conflict.input"
@@ -36,5 +37,5 @@ printf '%s\n' CONFIG_RUST_TOOLCHAINOPTS=y CONFIG_RUST_TOOLCHAIN_PREBUILT=y \
     CONFIG_PACKAGE_kmod-wireless-redox-qualification=m >> "$work/conflict.input"
 "$conf" --defconfig "$work/conflict.input" -w "$work/conflict.config" Config.in
 grep -Fxq 'CONFIG_PACKAGE_kmod-cfg80211=y' "$work/conflict.config"
-! grep -Eq '^CONFIG_PACKAGE_kmod-wireless-redox-qualification=[ym]' "$work/conflict.config"
+require_no_match -Eq '^CONFIG_PACKAGE_kmod-wireless-redox-qualification=[ym]' "$work/conflict.config"
 echo 'WAVE7_NATIVE_WIRELESS_PROFILE_PASS'
