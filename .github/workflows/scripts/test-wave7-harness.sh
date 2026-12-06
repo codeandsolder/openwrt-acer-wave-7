@@ -22,4 +22,5 @@ for test in \
 done
 uv run --offline --no-project python -B ../bridge-flowtable/check-source-inventory.py selftest
 bash ../secondary-ap/test-stage.sh
+bash .github/workflows/scripts/test-wave7-apk-dependencies.sh
 echo 'Wave 7 hardware-independent harness fixtures passed'
