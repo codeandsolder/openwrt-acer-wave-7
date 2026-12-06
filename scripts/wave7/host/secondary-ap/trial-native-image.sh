@@ -318,7 +318,17 @@ predecessor_ok(){
     # A failed restore may have successfully booted and soaked its
     # rollback image. The record belongs to the attempted target, not
     # the currently running image. Do not rewrite or copy its status.
-    [[ $run == "$base"/runs/native-* && $status == ROLLED_BACK ]] || return 1
+    local run_base state
+    run_base=$(dirname "$(dirname "$run")")
+    [[ $(dirname "$run_base") == "$(dirname "$parent")" &&
+       $run == "$run_base"/runs/native-* &&
+       $(dirname "$run") == "$run_base/runs" &&
+       $status == ROLLED_BACK ]] || return 1
+    state=$(cat "$run/last-state.txt")
+    [[ $(value "$state" rev) == "$rollback_rev" &&
+       $(value "$state" merged_rev) == "$rollback_rev" &&
+       $(value "$state" kernel) == "$rollback_kernel" &&
+       $(value "$state" builder) == "$rollback_builder" ]] || return 1
     grep -Eq ' ROLLBACK_IDENTITY_VERIFIED$' "$run/observer.log" &&
         grep -Eq ' ROLLED_BACK$' "$run/observer.log"
 }
