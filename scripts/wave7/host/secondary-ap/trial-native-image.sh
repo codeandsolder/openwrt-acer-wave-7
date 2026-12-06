@@ -276,6 +276,10 @@ verify_runtime(){
         esac
         for root in /rom /; do
             path="${root%/}/$field"
+            if [[ $group == full_module_sha256 ]]; then
+                got=$(remote "cd '$path' && find . -name '*.ko' -print | LC_ALL=C sort") || return 1
+                [[ $got == "$(printf './%s\n' "${paths[@]}" | LC_ALL=C sort)" ]] || return 1
+            fi
             got=$(remote "cd '$path' && sha256sum ${paths[*]}") || return 1
             [[ $got == "$expect" ]] || return 1
         done
