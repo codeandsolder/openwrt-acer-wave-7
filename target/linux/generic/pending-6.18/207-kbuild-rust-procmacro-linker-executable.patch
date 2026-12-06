@@ -1,0 +1,25 @@
+From: OpenWrt
+Subject: [PATCH] kbuild: accept a separate Rust proc-macro linker executable
+
+HOSTCC can include a compiler-cache command. Rustc's -Clinker requires a
+single executable instead. A managed Rust compilation also needs the
+actual host linker driver for toolchain dependency discovery. Keep the
+default unchanged, but permit the build system to specify that driver
+separately.
+
+--- a/rust/Makefile
++++ b/rust/Makefile
+@@ -422,10 +422,12 @@
+ $(obj)/exports_kernel_generated.h: $(obj)/kernel.o FORCE
+ 	$(call if_changed,exports)
+ 
++HOSTRUSTC_LINKER ?= $(HOSTCC)
++
+ quiet_cmd_rustc_procmacro = $(RUSTC_OR_CLIPPY_QUIET) P $@
+       cmd_rustc_procmacro = \
+ 	$(RUSTC_OR_CLIPPY) $(rust_common_flags) $(rustc_target_flags) \
+-		-Clinker-flavor=gcc -Clinker=$(HOSTCC) \
++		-Clinker-flavor=gcc -Clinker=$(HOSTRUSTC_LINKER) \
+ 		-Clink-args='$(call escsq,$(KBUILD_PROCMACROLDFLAGS))' \
+ 		--emit=dep-info=$(depfile) --emit=link=$@ --extern proc_macro \
+ 		--crate-type proc-macro \

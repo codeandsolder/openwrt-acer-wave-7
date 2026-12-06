@@ -141,8 +141,18 @@ endif
 ifdef CONFIG_KERNEL_RUST
   include $(INCLUDE_DIR)/rust-values.mk
 
+  KERNEL_RUSTC:=$(RUSTC)
+  ifdef CONFIG_EXTERNAL_SCCACHE
+    ifneq ($(origin RUSTC),command line)
+      KERNEL_RUSTC:=$(STAGING_DIR_HOST)/bin/kernel-rustc
+    endif
+    # Linker execution is part of the managed Rust compilation. Give rustc
+    # the actual host driver so the cache can discover the linker closure.
+    KERNEL_MAKE_FLAGS += HOSTRUSTC_LINKER="$(EXTERNAL_SCCACHE_HOST_CC)"
+  endif
+
   KERNEL_MAKE_FLAGS += \
-	RUSTC="$(RUSTC)" \
+	RUSTC="$(KERNEL_RUSTC)" \
 	BINDGEN="$(STAGING_DIR_HOST)/bin/bindgen" \
 	RUST_LIB_SRC="$(STAGING_DIR_HOST)/lib/rustlib/src/rust/library" \
 	LIBCLANG_PATH="$(RUST_LIBCLANG_PATH)"

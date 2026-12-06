@@ -178,6 +178,10 @@ jobs:
             .github/workflows/scripts
             scripts/wave7
             include/cmake.mk
+            include/kernel.mk
+            include/rust-values.mk
+            include/package-pack.mk
+            tools/rust/files
             config/check-hostcxx.sh
             tools/xxhash/Makefile
             tools/ccache/Makefile

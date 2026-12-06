@@ -22,7 +22,8 @@ endif
 # All modes share one build directory, so that a mode change prepares anew.
 HOST_PREPARED_DEPENDS:= \
 	CONFIG_USE_RUST_BUILD CONFIG_USE_RUST_PREBUILT CONFIG_USE_RUST_HOST \
-	CONFIG_RUST_TOOLCHAIN_HOST_PATH
+	CONFIG_RUST_TOOLCHAIN_HOST_PATH CONFIG_EXTERNAL_SCCACHE \
+	CONFIG_EXTERNAL_SCCACHE_COMMAND
 
 include $(INCLUDE_DIR)/host-build.mk
 
@@ -217,9 +218,17 @@ endef
 
 endif
 
+ifdef CONFIG_EXTERNAL_SCCACHE
+define Host/Install/KernelWrappers
+	$(INSTALL_BIN) ./files/kernel-compiler-wrapper.sh $(RUST_PREFIX_DIR)/bin/kernel-rustc
+	printf '%s\n' "$(EXTERNAL_SCCACHE_COMMAND)" > $(RUST_PREFIX_DIR)/bin/kernel-cache.command
+endef
+endif
+
 define Host/Install
 	$(call Host/Install/Prefix)
 	$(call Host/Install/RemoveInstallerData)
+	$(call Host/Install/KernelWrappers)
 	ln -sf $(RUST_CC_WRAPPER) $(RUST_PREFIX_DIR)/bin/rust-cc-wrapper
 	ln -sf $(RUST_CC_WRAPPER) $(RUST_PREFIX_DIR)/bin/rust-cxx-wrapper
 	$(call Host/Uninstall)

@@ -127,6 +127,14 @@ $(strip
 )
 endef
 
+# APK represents conflicts as negative dependencies, not a separate field.
+# Keep the original name: ABI-versioned packages provide their base name too.
+# 1: formatted, comma-separated dependencies
+# 2: original package conflicts
+define FormatApkDependencies
+$(strip $(subst $(comma),$(space),$(subst $(space),,$(subst $(paren_right),,$(subst $(paren_left),,$(1))))) $(addprefix !,$(sort $(2))))
+endef
+
 # Format provide and add ABI and version if it's not a virtual provide marked
 # with an @.
 #
@@ -621,7 +629,7 @@ else
 	  $$(if $$(Package/$(1)/PROVIDES),--info "provides:$$(Package/$(1)/PROVIDES)") \
 	  $$(if $$(Package/$(1)/PRIORITY),--info "provider-priority:$$(Package/$(1)/PRIORITY)") \
 	  $$(APK_SCRIPTS_$(1)) \
-	  --info "depends:$$(foreach depends,$$(subst $$(comma),$$(space),$$(subst $$(space),,$$(subst $$(paren_right),,$$(subst $$(paren_left),,$$(Package/$(1)/DEPENDS))))),$$(depends))" \
+	  --info "depends:$$(call FormatApkDependencies,$$(Package/$(1)/DEPENDS),$(CONFLICTS))" \
 	  --files "$$(IDIR_$(1))" \
 	  $(if $(CONFIG_SIGN_EACH_PACKAGE),--sign $(BUILD_KEY_APK_SEC),) \
 	  --output "$$(PACK_$(1))"

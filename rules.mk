@@ -413,14 +413,15 @@ export HOSTCXX_NOCACHE
 host_cc_id = $(if $(filter undefined,$(origin __host_cc_id)),$(eval __host_cc_id:=$(shell $(HOSTCC_NOCACHE) --version 2>/dev/null | head -1 | $(MKHASH) md5)))$(__host_cc_id)
 
 ifneq ($(CONFIG_EXTERNAL_SCCACHE),)
-  TARGET_CC:= sccache $(TARGET_CC)
-  TARGET_CXX:= sccache $(TARGET_CXX)
+  EXTERNAL_SCCACHE_COMMAND:=$(or $(call qstrip,$(CONFIG_EXTERNAL_SCCACHE_COMMAND)),sccache)
+  TARGET_CC:= $(EXTERNAL_SCCACHE_COMMAND) $(TARGET_CC)
+  TARGET_CXX:= $(EXTERNAL_SCCACHE_COMMAND) $(TARGET_CXX)
   # Host staging aliases can themselves be strict cache wrappers. Pass the
   # explicitly configured real drivers to sccache, never another wrapper.
   EXTERNAL_SCCACHE_HOST_CC:=$(call qstrip,$(CONFIG_EXTERNAL_SCCACHE_HOST_CC))
   EXTERNAL_SCCACHE_HOST_CXX:=$(call qstrip,$(CONFIG_EXTERNAL_SCCACHE_HOST_CXX))
-  HOSTCC:= sccache $(EXTERNAL_SCCACHE_HOST_CC)
-  HOSTCXX:= sccache $(EXTERNAL_SCCACHE_HOST_CXX)
+  HOSTCC:= $(EXTERNAL_SCCACHE_COMMAND) $(EXTERNAL_SCCACHE_HOST_CC)
+  HOSTCXX:= $(EXTERNAL_SCCACHE_COMMAND) $(EXTERNAL_SCCACHE_HOST_CXX)
 else ifneq ($(CONFIG_CCACHE),)
   TARGET_CC:= ccache $(TARGET_CC)
   TARGET_CXX:= ccache $(TARGET_CXX)
