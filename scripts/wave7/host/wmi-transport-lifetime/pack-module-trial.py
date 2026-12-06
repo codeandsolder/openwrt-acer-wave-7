@@ -21,6 +21,7 @@ verify_special_nodes = helpers['verify_special_nodes']
 IDENTITIES = helpers['IDENTITIES']
 RADIO = helpers['RADIO']
 bands = runpy.run_path(str(Path(__file__).with_name('band-profile.py')))
+closure_helpers = runpy.run_path(str(Path(__file__).with_name('kernel-module-inventory.py')))
 dependencies = runpy.run_path(str(Path(__file__).with_name('module-dependencies.py')))['dependencies']
 
 
@@ -104,7 +105,12 @@ def main():
     check(all(re.fullmatch(r'[a-f0-9]{64}', profile_spec[k]) for k in ('parent_sha', 'fit_sha')), 'image pins')
     check(all(re.fullmatch(r'[a-f0-9]{40}', profile_spec[k]) for k in ('parent_builder', 'patch_commit')), 'commit pins')
     modules = profile_spec['modules']
-    check((modules or policy_trial or band_trial or script_trial) and all(re.fullmatch(r'[a-zA-Z0-9_-]+\.ko', n) and len(pair) == 2 and (kernel_trial or pair[0] != pair[1]) and all(re.fullmatch(r'[a-f0-9]{64}', h) for h in pair) for n, pair in modules.items()), 'module pins')
+    check((modules or policy_trial or band_trial or script_trial) and
+          all(re.fullmatch(r'[a-zA-Z0-9_-]+[.]ko', name) and
+              isinstance(pair, list) and len(pair) == 2 and
+              (kernel_trial or pair[0] != pair[1]) and
+              (closure_helpers['digest'](pair[0]) or (kernel_trial and pair[0] is None)) and
+              closure_helpers['digest'](pair[1]) for name, pair in modules.items()), 'module pins')
     if kernel_trial:
         check(all(re.fullmatch(r'[a-f0-9]{64}', profile_spec[key]) for key in kernel_keys), 'kernel pins')
         check(fit_sha != parent_fit_sha and sha(a.replacement_fit) == fit_sha, 'replacement FIT pin')
@@ -112,7 +118,7 @@ def main():
               sha(a.kernel_config) == profile_spec['kernel_config_sha'], 'kernel evidence pins')
         closure = json.loads(a.kernel_closure.read_text())
         check(closure['kernel'] == profile_spec['kernel'] and closure['module_count'] == len(modules), 'complete kernel closure')
-        check({m['filename']: [m['parent_sha256'], m['sha256']] for m in closure['modules'].values()} == modules, 'kernel module closure pins')
+        check(closure_helpers['pins'](closure) == modules, 'kernel module closure pins')
     patch_key = profile_spec['patch_key']
     repo = Path(__file__).resolve().parents[4]
     builder = cmd('git', '-C', repo, 'rev-parse', 'HEAD').strip()
@@ -186,14 +192,25 @@ def main():
         original = read_manifest(root)
         check([p.name for p in (root / 'lib/modules').iterdir() if p.is_dir()] == [profile_spec['kernel']], 'parent kernel directory')
         if kernel_trial:
-            check({f.name for f in (root / moddir).glob('*.ko')} == modules.keys(), 'full parent module inventory')
+            check({f.name for f in (root / moddir).glob('*.ko')} == {name for name, pair in modules.items() if pair[0] is not None}, 'full parent module inventory')
         module_delta = set()
+        added_paths = set()
         for name, (before, _) in modules.items():
             module = root / moddir / name
-            check(module.is_file() and not module.is_symlink() and sha(module) == before, f'parent module digest: {name}')
-            check(cmd('modinfo', '-F', 'vermagic', module) == cmd('modinfo', '-F', 'vermagic', a.modules / name), f'module vermagic: {name}')
-            check(dependencies(cmd('modinfo', '-F', 'depends', module)) == dependencies(cmd('modinfo', '-F', 'depends', a.modules / name)), f'module depends: {name}')
+            if before is None:
+                check(kernel_trial and not module.exists() and not module.is_symlink(),
+                      f'new module already present: {name}')
+                check(cmd('modinfo', '-F', 'vermagic', a.modules / name).split()[0] == profile_spec['kernel'],
+                      f'new module vermagic: {name}')
+                added_paths.add(module.relative_to(root).as_posix())
+            else:
+                check(module.is_file() and not module.is_symlink() and sha(module) == before, f'parent module digest: {name}')
+                check(cmd('modinfo', '-F', 'vermagic', module) == cmd('modinfo', '-F', 'vermagic', a.modules / name), f'module vermagic: {name}')
+                if not kernel_trial:
+                    check(dependencies(cmd('modinfo', '-F', 'depends', module)) == dependencies(cmd('modinfo', '-F', 'depends', a.modules / name)), f'module depends: {name}')
             module.write_bytes((a.modules / name).read_bytes())
+            if before is None:
+                module.chmod(0o644)
             if before != modules[name][1]:
                 module_delta.add(module.relative_to(root).as_posix())
         script_delta = set()
@@ -271,11 +288,12 @@ def main():
         current = read_manifest(root)
         delta = sorted(k for k in original.keys() | current.keys() if original.get(k) != current.get(k))
         check(set(delta) == set(IDENTITIES) | module_delta | policy_delta | radio_delta | script_delta, 'unexpected root delta: ' + str(delta))
-        check(original.keys() == current.keys() and all(original[k][0] == current[k][0] and original[k][2] == current[k][2] for k in original), 'root inventory/types/modes')
+        check(original.keys() | added_paths == current.keys() and all(original[k][0] == current[k][0] and original[k][2] == current[k][2] for k in original), 'root inventory/types/modes')
         cmd(mksq, root, t / 'new.sq', '-nopad', '-noappend', '-root-owned', '-comp', 'xz', '-Xpreset', '9', '-Xe', '-Xlc', '0', '-Xlp', '2', '-Xpb', '2', '-b', '256k', '-p', '/dev d 755 0 0', '-p', '/dev/console c 600 0 0 5 1', '-no-xattrs', '-block-readers', '4', '-small-readers', '4')
         check((t / 'new.sq').stat().st_size <= 29204480, 'rootfs limit')
         verify_special_nodes(unsq, t / 'new.sq')
-        check(modes(cmd(unsq, '-ll', t / 'new.sq')) == old_modes, 'archive owner/mode mismatch')
+        expected_modes = old_modes | {'squashfs-root/' + path: ('-rw-r--r--', 'root/root') for path in added_paths}
+        check(modes(cmd(unsq, '-ll', t / 'new.sq')) == expected_modes, 'archive owner/mode mismatch')
         old_umask = os.umask(0)
         try:
             cmd(unsq, '-no-progress', '-d', t / 'roundtrip', '-exclude-file', t / 'exclude', t / 'new.sq')

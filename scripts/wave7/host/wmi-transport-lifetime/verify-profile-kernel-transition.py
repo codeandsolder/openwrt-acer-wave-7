@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a profiling-kernel transition without changing the RF/boot contract."""
+"""Verify a full-closure kernel transition without changing the RF/boot contract."""
 import argparse
 import hashlib
 import json
@@ -42,7 +42,6 @@ def verify(candidate, parent):
                         if k not in ('etc/openwrt_version', 'etc/wave7-role-profile')}
     require(policy(diag) == policy(base), 'AP policy changed')
     require(diag['module_sha256'] == diag['full_module_sha256'], 'incomplete diagnostic modules')
-    require(diag['module_sha256'].keys() == base['module_sha256'].keys(), 'module inventory changed')
     report = json.loads((diagnostic / 'report.json').read_text())
     require(report['status'] == 'OFFLINE_VERIFIED' and report['roundtrip_identical'] is True,
             'missing verified pack result')
@@ -56,15 +55,10 @@ def verify(candidate, parent):
     closure = json.loads(closure)
     require(closure['kernel'] == diag['kernel'] and closure['module_count'] == len(diag['module_sha256']),
             'closure inventory mismatch')
-    records = list(closure['modules'].values())
-    require(len(records) == closure['module_count'], 'duplicate closure entries')
-    for key, field in ((base, 'parent_sha256'), (diag, 'sha256')):
-        require({m['filename']: m[field] for m in records} == key['module_sha256'],
-                'module closure digest mismatch')
+    helper = runpy.run_path(str(Path(__file__).with_name('kernel-module-inventory.py')))
+    helper['verify'](closure, base['module_sha256'], diag['module_sha256'])
     config = (diagnostic / 'kernel.config').read_bytes()
     require(sha(config) == report['kernel_config_sha'], 'config digest mismatch')
-    for key in (b'CONFIG_PERF_EVENTS=y', b'CONFIG_ARM_PMU=y', b'CONFIG_ARM_PMUV3=y'):
-        require(key in config.splitlines(), 'missing PMU kernel feature')
     notes = (diagnostic / 'kernel.notes').read_bytes()
     require(sha(notes) == diag['kernel_notes_sha256'] and len(notes) >= 36 and b'GNU\0' in notes,
             'kernel note witness mismatch')

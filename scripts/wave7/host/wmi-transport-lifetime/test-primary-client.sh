@@ -32,6 +32,7 @@ ap_rps_mask=none
 ap_edma_tx=0
 flow_plan=a
 flow_plan_selected=0
+ap_bridge_table=''
 ap_aql=none
 ap_aql_high=''
 ap_pmu=0
@@ -84,6 +85,9 @@ for arg in "$@"; do
         --client-reconnect-twice) dual_hold=1; dual_reconnect=1; reconnect_count=2 ;;
         --reconnect-datapath) reconnect_datapath=1 ;;
         --ap-association-trace) ap_association_trace=1 ;;
+        --ap-bridge-table=*)
+            [[ -z $ap_bridge_table && $arg =~ ^--ap-bridge-table=(wave7_bridge_[0-9a-f]{12})$ ]] || fail 'bridge table pin'
+            ap_bridge_table=${BASH_REMATCH[1]} ;;
         --flow-plan=*)
             (( !flow_plan_selected )) || fail 'one TCP flow plan'
             flow_plan=${arg#--flow-plan=}
@@ -214,6 +218,13 @@ fi
 boundary_profiles=()
 if (( dhcp_boundaries )); then boundary_profiles+=(dhcp4); fi
 if (( icmp_boundaries )); then boundary_profiles+=(echo4); fi
+if [[ -n $ap_bridge_table ]]; then
+    (( dual_load && ${#bands[@]} == 1 )) && [[ ${bands[0]} == 6 &&
+        $ap_irq_plan == reo-all && $variant == upstream-prefix22-authorize-single-link-trace ]] ||
+        fail 'bridge table witness requires single-link 6 GHz reo-all TCP load'
+    jq -e 'has("kernel_notes_sha256") and (.full_module_sha256 | has("nf_conntrack_bridge.ko"))' "$manifest" >/dev/null ||
+        fail 'bridge-capable full kernel closure required'
+fi
 if (( flow_plan_selected && !dual_load )); then fail 'flow plan requires TCP load'; fi
 if (( dual_load )); then
     source "$(dirname "$(realpath "$0")")/flow-plan-options.sh"
@@ -1204,6 +1215,10 @@ for band in "${bands[@]}"; do
                     sleep .1
                 done
             fi
+            if [[ -n $ap_bridge_table ]]; then
+                remote "set -e; test \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot'; nft -j list table bridge $ap_bridge_table" \
+                    > "$prefix.load-$direction-bridge-before.json" || { cases_failed=1; break; }
+            fi
             snapshot_load before > "$prefix.load-$direction-ap-before.txt" || { cases_failed=1; break; }
             args=()
             case $direction in
@@ -1219,6 +1234,10 @@ for band in "${bands[@]}"; do
             printf '%s\n' "$load_rc" > "$prefix.load-$direction-exit.txt"
             if (( load_rc )); then cases_failed=1; break; fi
             snapshot_load after > "$prefix.load-$direction-ap-after.txt" || { cases_failed=1; break; }
+            if [[ -n $ap_bridge_table ]]; then
+                remote "set -e; test \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$boot'; nft -j list table bridge $ap_bridge_table" \
+                    > "$prefix.load-$direction-bridge-after.json" || { cases_failed=1; break; }
+            fi
         done
         wait "$load_client_pid" || rc=$?
         load_client_pid=''
