@@ -276,6 +276,10 @@ verify_runtime(){
         esac
         for root in /rom /; do
             path="${root%/}/$field"
+            if [[ $group == full_module_sha256 ]]; then
+                got=$(remote "cd '$path' && find . -name '*.ko' -print | LC_ALL=C sort") || return 1
+                [[ $got == "$(printf './%s\n' "${paths[@]}" | LC_ALL=C sort)" ]] || return 1
+            fi
             got=$(remote "cd '$path' && sha256sum ${paths[*]}") || return 1
             [[ $got == "$expect" ]] || return 1
         done
@@ -314,7 +318,17 @@ predecessor_ok(){
     # A failed restore may have successfully booted and soaked its
     # rollback image. The record belongs to the attempted target, not
     # the currently running image. Do not rewrite or copy its status.
-    [[ $run == "$base"/runs/native-* && $status == ROLLED_BACK ]] || return 1
+    local run_base state
+    run_base=$(dirname "$(dirname "$run")")
+    [[ $(dirname "$run_base") == "$(dirname "$parent")" &&
+       $run == "$run_base"/runs/native-* &&
+       $(dirname "$run") == "$run_base/runs" &&
+       $status == ROLLED_BACK ]] || return 1
+    state=$(cat "$run/last-state.txt")
+    [[ $(value "$state" rev) == "$rollback_rev" &&
+       $(value "$state" merged_rev) == "$rollback_rev" &&
+       $(value "$state" kernel) == "$rollback_kernel" &&
+       $(value "$state" builder) == "$rollback_builder" ]] || return 1
     grep -Eq ' ROLLBACK_IDENTITY_VERIFIED$' "$run/observer.log" &&
         grep -Eq ' ROLLED_BACK$' "$run/observer.log"
 }
