@@ -30,12 +30,14 @@ It never claims the exported C cfg80211/mac80211 ABI.
 
 A local managed build may select the version-matched host Rust toolchain
 instead of the prebuilt choice and use the existing external cross-toolchain
-and `CONFIG_EXTERNAL_SCCACHE=y`. Disable OpenWrt's optional private C/Rust
-cache. For kernel builds under the external cache use its installed single
-executable Rust, host C and host C++ wrappers as the `RUSTC`, `HOSTCC` and
-`HOSTCXX` make arguments; rustc and bindgen must be from the configured
-toolchain. The single executable matters for Kbuild's Rust compiler
-availability probe and proc-macro linker. No new cache daemon is required.
+and `CONFIG_EXTERNAL_SCCACHE=y`. The external mode excludes OpenWrt's optional
+private C/Rust cache. Set `CONFIG_EXTERNAL_SCCACHE_COMMAND` to the managed
+compiler-client executable (on the fleet, `/usr/local/libexec/sccache-client`).
+Rust tool staging installs a single-executable Kbuild rustc wrapper. The
+kernel's proc-macro linker receives the actual configured host C driver,
+not a multiword cache command; its execution is already part of the managed
+Rust job. Cargo Rust builds and separate C/C++ build-script compilations
+also use the selected external cache.
 
 Build the normal target and the selected package:
 
@@ -47,8 +49,7 @@ make -j6 package/linux/compile
 make -j6 package/kernel/wireless-redox/compile
 ```
 
-Pass the same managed compiler make arguments to each applicable command
-when using the external cache. The package is pinned by source commit and
+The package is pinned by source commit and
 archive hash in `package/kernel/wireless-redox/Makefile`; prepare verifies
 the checked-in generic-netlink kernel patch against the archive. Compile
 requires actual kernel Rust support, absence of the in-tree C cfg80211

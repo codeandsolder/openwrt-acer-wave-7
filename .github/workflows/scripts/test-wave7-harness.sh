@@ -23,5 +23,6 @@ done
 uv run --offline --no-project python -B ../bridge-flowtable/check-source-inventory.py selftest
 uv run --offline --no-project python -B bridge-load-witness.py selftest
 bash ../secondary-ap/test-stage.sh
-bash .github/workflows/scripts/test-wave7-apk-dependencies.sh
+bash "$root/.github/workflows/scripts/test-wave7-apk-dependencies.sh"
+bash "$root/.github/workflows/scripts/test-wave7-rust-cache.sh"
 echo 'Wave 7 hardware-independent harness fixtures passed'

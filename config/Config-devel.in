@@ -146,10 +146,18 @@ menuconfig DEVEL
 		  If not set, uses './.ccache'
 
 	config EXTERNAL_SCCACHE
-		bool "Use externally managed sccache for C/C++" if DEVEL
+		bool "Use externally managed sccache for C/C++ and Rust" if DEVEL
 		help
-		  Wrap host and target C/C++ compiler invocations with the existing
-		  sccache executable on PATH. Do not build or launch a local cache.
+		  Wrap host and target C/C++ and Rust compiler invocations with the existing
+		  compiler-cache executable. Do not build or launch a local cache.
+
+	config EXTERNAL_SCCACHE_COMMAND
+		string "Managed compiler-cache command" if EXTERNAL_SCCACHE
+		default "sccache"
+		help
+		  Single executable name or absolute path, not shell arguments.
+		  Select the compiler-client entry point when the managed cache
+		  uses a distinct wrapper for nested compiler/linker invocations.
 
 	config EXTERNAL_SCCACHE_HOST_CC
 		string "Unwrapped host C compiler path" if EXTERNAL_SCCACHE
@@ -166,7 +174,7 @@ menuconfig DEVEL
 
 	config RUST_SCCACHE
 		bool "Use sccache for Rust" if DEVEL
-		depends on USE_RUST_TOOLCHAIN
+		depends on USE_RUST_TOOLCHAIN && !EXTERNAL_SCCACHE
 		help
 		  Rust compiler cache; see https://github.com/mozilla/sccache
 		  Builds sccache in tools/ and wraps the rustc invocations of

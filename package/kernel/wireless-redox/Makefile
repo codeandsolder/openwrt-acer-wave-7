@@ -49,7 +49,8 @@ endef
 define Build/Compile
 	grep -Fxq 'CONFIG_RUST=y' "$(LINUX_DIR)/.config"
 	! grep -Eq '^CONFIG_CFG80211=[ym]' "$(LINUX_DIR)/.config"
-	awk '$$2 == "genl_sender_cookie" { sender=1 } $$2 == "netlink_unicast_cookie" { unicast=1 } END { exit !(sender && unicast) }' "$(LINUX_DIR)/Module.symvers"
+	grep -Eq '^[^[:space:]]+[[:space:]]+genl_sender_cookie[[:space:]]+vmlinux[[:space:]]+EXPORT_SYMBOL_GPL' "$(LINUX_DIR)/Module.symvers"
+	grep -Eq '^[^[:space:]]+[[:space:]]+netlink_unicast_cookie[[:space:]]+vmlinux[[:space:]]+EXPORT_SYMBOL_GPL' "$(LINUX_DIR)/Module.symvers"
 	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/kernel/probe" \
 		WIRELESS_REDOX_PRODUCTION_TEST=1 modules
 endef

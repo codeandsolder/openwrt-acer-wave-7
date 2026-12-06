@@ -248,7 +248,8 @@ $(curdir)/install: $(curdir)/compile
 tools_enabled = $(foreach tool,$(sort $(tools-y) $(tools-)),$(if $(filter $(tool),$(tools-y)),y,n))
 # The Rust toolchain choice changes what tools/rust installs, not the tool list.
 tools_config = $(if $(CONFIG_USE_RUST_TOOLCHAIN),_$(call confvar,CONFIG_USE_RUST_BUILD \
-	CONFIG_USE_RUST_PREBUILT CONFIG_USE_RUST_HOST CONFIG_RUST_TOOLCHAIN_HOST_PATH))
+	CONFIG_USE_RUST_PREBUILT CONFIG_USE_RUST_HOST CONFIG_RUST_TOOLCHAIN_HOST_PATH \
+	CONFIG_EXTERNAL_SCCACHE CONFIG_EXTERNAL_SCCACHE_COMMAND))
 $(eval $(call stampfile,$(curdir),tools,compile,,_$(subst $(space),,$(tools_enabled))$(tools_config),$(STAGING_DIR_HOST)))
 $(eval $(call stampfile,$(curdir),tools,check,$(TMP_DIR)/.build,,$(STAGING_DIR_HOST)))
 $(eval $(call subdir,$(curdir)))
