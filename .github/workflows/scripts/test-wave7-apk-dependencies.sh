@@ -55,6 +55,22 @@ if (( $# == 1 )); then
         grep -F "[!$legacy]" "$tmp/rejected"
         rm "$tmp/legacy.apk"
     done
+    # OpenWrt alternatives may declare both PROVIDES and CONFLICTS for
+    # the original name. APK permits the alternative itself, but not a
+    # second provider. Exercise this case before applying the common fix
+    # to every package.
+    "$apk" mkpkg --info name:alternative --info version:1-r1 --info arch:noarch \
+        --info provides:original=1-r1 --info 'depends:!original' \
+        --files "$tmp/empty" --output "$tmp/alternative.apk"
+    "$apk" mkpkg --info name:original --info version:1-r1 --info arch:noarch \
+        --files "$tmp/empty" --output "$tmp/original.apk"
+    solve "$tmp/alternative.apk"
+    solve "$tmp/original.apk"
+    if solve "$tmp/alternative.apk" "$tmp/original.apk" > "$tmp/rejected" 2>&1; then
+        echo 'APK solver admitted alternative and original' >&2
+        exit 1
+    fi
+    grep -F '[!original]' "$tmp/rejected"
 elif (( $# != 0 )); then
     echo "usage: $0 [apk-tools executable]" >&2
     exit 2

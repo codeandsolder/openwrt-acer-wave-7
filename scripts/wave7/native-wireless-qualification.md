@@ -14,6 +14,13 @@ cat scripts/wave7/acer-wave7.config \
 make defconfig
 ```
 
+Verify both profiles and the explicit conflict case without overwriting the
+active build configuration:
+
+```sh
+scripts/wave7/host/verify-native-wireless-profile.sh "$SCRATCH"
+```
+
 The fragment selects the pinned OpenWrt Rust 1.99.1 toolchain, kernel Rust
 and bindgen through ordinary OpenWrt configuration. It builds the qualification
 APK as a module package only (not part of the image) and deselects C ath12k,

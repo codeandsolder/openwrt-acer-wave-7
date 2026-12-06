@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=wireless-redox
-PKG_VERSION:=20261206.bef56d6
+PKG_VERSION:=20261206~bef56d6
 PKG_RELEASE:=1
 PKG_SOURCE_VERSION:=bef56d62a72c4826ab9a411308872d87ad6002db
 PKG_SOURCE_URL:=https://codeload.github.com/codeandsolder/wireless-redox/tar.gz/$(PKG_SOURCE_VERSION)?
