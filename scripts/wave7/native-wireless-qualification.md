@@ -66,16 +66,26 @@ scripts/wave7/host/verify-native-wireless-package.sh \
 
 The verifier checks config, real kernel ABI, APK metadata and conflicts,
 absence of autoload files, extracts the single AArch64 module, checks its
-vermagic and undefined symbols, records hashes and sizes, and removes its
-temporary extraction. The APK formatter regression uses the real shared
+vermagic against an actual in-tree kernel module, independently checks every
+strong undefined symbol against the genuine kernel exports, records hashes
+and sizes, and removes its temporary extraction. The full replacement image
+can use the same common module closure audit in standalone mode with its
+actual root module directory, exact kernel vermagic and explicit required
+and forbidden module filenames. This verifies candidate dependencies and
+exports without assuming the legacy C modules remain installed. The APK formatter regression uses the real shared
 make function, with an optional actual apk solver fixture:
 
 ```sh
 .github/workflows/scripts/test-wave7-apk-dependencies.sh staging_dir/host/bin/apk
 ```
 
-The physical production image must wait for the real shared netdev and
-ath12k platform composite (wireless-redox #273 and #265). It will select
+The physical production image must wait for the concrete ath12k platform
+composite and shared wiphy sysfs projection (wireless-redox #265 and #274). It will select
 that actual module and its explicit firmware, QMI/QRTR, crypto and userspace
-dependencies, not this diagnostic fixture. No device deployment is part of
+dependencies, not this diagnostic fixture. The production package must
+explicitly select iw, wifi-scripts, wireless-regdb and the appropriate
+hostapd capability selectors (DRIVER_11AC_SUPPORT, DRIVER_11AX_SUPPORT,
+DRIVER_11BE_SUPPORT); hidden Kconfig capability symbols cannot be enabled
+by simply assigning them in a profile fragment. Select them only for the
+qualified frontend's actual capabilities. No device deployment is part of
 this qualification.

@@ -4,7 +4,8 @@ import runpy
 from pathlib import Path
 import tempfile
 
-audit = runpy.run_path(str(Path(__file__).with_name('audit-kernel-module-closure.py')))['audit']
+helpers = runpy.run_path(str(Path(__file__).with_name('audit-kernel-module-closure.py')))
+audit, audit_inventory = helpers['audit'], helpers['audit_inventory']
 
 
 def test():
@@ -47,8 +48,33 @@ def test():
         undefined['added.ko']=' U missing\n'
         reject({'added.ko'})
         undefined['added.ko']=' U provided\n'
+        def standalone(required=None, forbidden=None, vermagic='6.18.64 SMP'):
+            return audit_inventory(new, symvers, 'nm', '6.18.64', vermagic,
+                                   required or set(), forbidden or set())
+        def reject_standalone(**kwargs):
+            try: standalone(**kwargs)
+            except ValueError: pass
+            else: raise AssertionError('invalid standalone inventory accepted')
+        result = standalone(required={'added.ko'}, forbidden={'legacy.ko'})
+        assert result['module_count']==2 and result['modules']['added']['vermagic']=='6.18.64 SMP'
+        assert 'parent_sha256' not in result['modules']['added']
+        reject_standalone(required={'legacy.ko'})
+        reject_standalone(forbidden={'base.ko'})
+        reject_standalone(vermagic='6.18.64 SMP mod_unload')
+        reject_standalone(vermagic='6.18.55 SMP')
+        metadata['added.ko']['name']='legacy'
+        reject_standalone(forbidden={'legacy.ko'})
+        metadata['added.ko']['name']='added'
+        (new/'hidden.ko.zst').write_bytes(b'compressed')
+        reject_standalone()
+        (new/'hidden.ko.zst').unlink()
         (new/'base.ko').unlink()
         reject({'added.ko'})
+        reject_standalone()
+        metadata['added.ko']['depends']=''
+        undefined['added.ko']=' U core\n'
+        # A standalone image can intentionally omit predecessor modules.
+        assert standalone(required={'added.ko'}, forbidden={'base.ko'})['module_count']==1
     print('KERNEL_MODULE_CLOSURE_SELFTEST_PASS')
 
 
