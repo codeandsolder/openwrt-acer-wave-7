@@ -72,7 +72,17 @@ and sizes, and removes its temporary extraction. The full replacement image
 can use the same common module closure audit in standalone mode with its
 actual root module directory, exact kernel vermagic and explicit required
 and forbidden module filenames. This verifies candidate dependencies and
-exports without assuming the legacy C modules remain installed. The APK formatter regression uses the real shared
+exports without assuming the legacy C modules remain installed. It decodes
+the actual AArch64 PREL32 export tables and name/namespace relocations
+instead of relying on local symbol names that OpenWrt may strip or rename.
+GPL-only imports, ordinary and module-restricted namespaces, and inherited
+proprietary taint are checked in dependency order. Weak references with
+no provider are allowed; available weak providers must satisfy the same
+deterministic dependency and loader-policy checks. This audit applies to
+the Wave7 kernel's non-MODVERSIONS configuration; it rejects CRC-enabled
+modules rather than pretending to verify their version records.
+
+The APK formatter regression uses the real shared
 make function, with an optional actual apk solver fixture:
 
 ```sh
