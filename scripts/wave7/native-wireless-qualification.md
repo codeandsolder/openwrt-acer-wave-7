@@ -1,8 +1,9 @@
 # Native wireless qualification package (Wave 7)
 
 This is the isolated production-registration test, not a radio driver. It
-registers only a management-only native nl80211 fixture, with no physical
-netdev, RF, firmware or data-plane capability. It must not be autoloaded or
+registers only a management-only native nl80211 fixture with the shared
+wiphy sysfs projection. It has no physical netdev, RF, firmware or
+data-plane capability. It must not be autoloaded or
 loaded with the original C cfg80211 family.
 
 The normal `acer-wave7.config` and device package defaults remain unchanged.
@@ -89,8 +90,9 @@ make function, with an optional actual apk solver fixture:
 .github/workflows/scripts/test-wave7-apk-dependencies.sh staging_dir/host/bin/apk
 ```
 
-The physical production image must wait for the concrete ath12k platform
-composite and shared wiphy sysfs projection (wireless-redox #265 and #274). It will select
+The shared wiphy sysfs projection (wireless-redox #274) is included in
+the pinned diagnostic package. The physical production image must wait
+for the concrete ath12k platform composite (#265). It will select
 that actual module and its explicit firmware, QMI/QRTR, crypto and userspace
 dependencies, not this diagnostic fixture. The production package must
 explicitly select iw, wifi-scripts, wireless-regdb and the appropriate
