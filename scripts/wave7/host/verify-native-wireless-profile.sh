@@ -54,4 +54,32 @@ printf '%s\n' CONFIG_RUST_TOOLCHAINOPTS=y CONFIG_RUST_TOOLCHAIN_PREBUILT=y \
 "$conf" --defconfig "$work/conflict.input" -w "$work/conflict.config" Config.in
 grep -Fxq 'CONFIG_PACKAGE_kmod-cfg80211=y' "$work/conflict.config"
 require_no_match -Eq '^CONFIG_PACKAGE_kmod-wireless-redox-qualification=[ym]' "$work/conflict.config"
+# Production is a different image profile, not a package overlay of stock.
+cat "$base" scripts/wave7/native-wireless-production.config > "$work/production.input"
+"$conf" --defconfig "$work/production.input" -w "$work/production.config" Config.in
+grep -Fxq 'CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native=y' "$work/production.config"
+grep -Fxq 'CONFIG_TARGET_PROFILE="DEVICE_acer_wave7_native"' "$work/production.config"
+grep -Fxq 'CONFIG_KERNEL_RUST=y' "$work/production.config"
+grep -Fxq 'CONFIG_BUILD_BINDGEN=y' "$work/production.config"
+grep -Fxq 'CONFIG_RUST_TOOLCHAIN_PREBUILT=y' "$work/production.config"
+grep -Fxq 'CONFIG_PACKAGE_kmod-wireless-redox-ath12k=y' "$work/production.config"
+require_no_match -Eq '^CONFIG_TARGET_(MULTI_PROFILE|qualcommbe_ipq53xx_DEVICE_acer_wave7)=y' "$work/production.config"
+require_no_match -Eq '^CONFIG_PACKAGE_kmod-(ath12k|ath|mac80211|cfg80211|qcom-qmi-helpers|wireless-redox-qualification)=[ym]' "$work/production.config"
+for feature in 11AC 11AX 11BE; do
+    grep -Fxq "CONFIG_DRIVER_${feature}_SUPPORT=y" "$work/production.config"
+done
+for pkg in iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
+    ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr \
+    kmod-qrtr-smd kmod-qrtr-mhi kmod-mhi-bus; do
+    grep -Fxq "CONFIG_PACKAGE_$pkg=y" "$work/production.config"
+done
+grep -Fxq 'CONFIG_WIFI_SCRIPTS_UCODE=y' "$work/production.config"
+for profile in stock native conflict; do
+    require_no_match -Eq '^CONFIG_PACKAGE_kmod-wireless-redox-ath12k=[ym]' "$work/$profile.config"
+done
+# Explicitly request the production driver while retaining the legacy stack.
+printf '%s\n' CONFIG_PACKAGE_kmod-wireless-redox-ath12k=y >> "$work/conflict.input"
+"$conf" --defconfig "$work/conflict.input" -w "$work/production-conflict.config" Config.in
+grep -Fxq 'CONFIG_PACKAGE_kmod-cfg80211=y' "$work/production-conflict.config"
+require_no_match -Eq '^CONFIG_PACKAGE_kmod-wireless-redox-ath12k=[ym]' "$work/production-conflict.config"
 echo 'WAVE7_NATIVE_WIRELESS_PROFILE_PASS'

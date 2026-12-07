@@ -237,4 +237,30 @@ reject wave7_firstboot_native_accept_loop
 [ "$attempts" -eq 45 ]
 sh -n "$base/lib/preinit/05_wave7_firstboot_watchdog"
 sh -n "$base/etc/init.d/wave7-firstboot-failsafe"
+# Image-assembly guard: structural fixtures, not a radio or ELF test.
+image="$work/image"
+guard_image="$repo/scripts/wave7/verify-native-radio-image.sh"
+mkdir -p "$image/etc/wave7" "$image/etc/modules.d" "$image/etc/modules-boot.d" "$image/lib/modules/6.18.64"
+printf '%s\n' 'wireless_ath12k_native separate' > "$image/etc/wave7/native-radio-policy"
+moddir="$image/lib/modules/6.18.64"
+reject "$guard_image" "$image"
+printf 'fixture' > "$moddir/wireless_ath12k_native.ko"
+"$guard_image" "$image"
+for bad in ath12k cfg80211 mac80211 wireless_production_test wireless_genl_probe wireless_redox_probe wireless_mt7925_probe; do
+    printf fixture > "$moddir/$bad.ko"
+    reject "$guard_image" "$image"
+    rm "$moddir/$bad.ko"
+done
+printf 'fixture' > "$moddir/wireless_ath12k_native.ko.zst"
+reject "$guard_image" "$image"
+rm "$moddir/wireless_ath12k_native.ko.zst"
+for dir in modules.d modules-boot.d; do
+    printf 'wireless-ath12k-native\n' > "$image/etc/$dir/90-bad"
+    reject "$guard_image" "$image"
+    rm "$image/etc/$dir/90-bad"
+done
+printf '%s\n' 'wireless_ath12k_native group' > "$image/etc/wave7/native-radio-policy"
+reject "$guard_image" "$image"
+printf '%s\n' 'wireless_ath12k_native separate' > "$image/etc/wave7/native-radio-policy"
+"$guard_image" "$image"
 echo 'WAVE7_NATIVE_RADIO_BOOT_POLICY_PASS'

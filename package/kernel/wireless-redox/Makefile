@@ -16,7 +16,8 @@ PKG_LICENSE_FILES:=LICENSE
 PKG_BUILD_PARALLEL:=1
 NATIVE_GENL_PATCH:=$(TOPDIR)/target/linux/qualcommbe/patches-6.18/0508-netlink-native-family-dispatch-and-socket-cookie.patch
 PKG_FILE_DEPENDS:=$(NATIVE_GENL_PATCH)
-PKG_EXTMOD_SUBDIRS:=kernel/probe
+PKG_CONFIG_DEPENDS:=CONFIG_PACKAGE_kmod-wireless-redox-ath12k CONFIG_PACKAGE_kmod-wireless-redox-qualification
+PKG_EXTMOD_SUBDIRS:=$(if $(filter y m,$(CONFIG_PACKAGE_kmod-wireless-redox-ath12k)),kernel/production/ath12k,kernel/probe)
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -47,6 +48,25 @@ define KernelPackage/wireless-redox-qualification/description
   Not selected in the normal Wave 7 image and not autoloaded.
 endef
 
+# Physical Wave7 driver; the diagnostic module cannot stand in for it.
+define KernelPackage/wireless-redox-ath12k
+  $(call KernelPackage/wireless-redox/Default)
+  TITLE:=Native Rust Wave7 wireless driver
+  DEPENDS+=@!TARGET_MULTI_PROFILE +kmod-qrtr-smd +kmod-qrtr-mhi
+  CONFLICTS+=kmod-wireless-redox-qualification
+  FILES:=$(PKG_BUILD_DIR)/kernel/production/ath12k/wireless_ath12k_native.ko
+endef
+
+define KernelPackage/wireless-redox-ath12k/description
+  Native wireless platform driver for IPQ5332 and QCN6432.
+  The immutable Wave7 boot policy owns the single explicit module load.
+endef
+
+define KernelPackage/wireless-redox-ath12k/install
+	$(INSTALL_DIR) $(1)/etc/wave7
+	printf '%s\n' 'wireless_ath12k_native separate' > "$(1)/etc/wave7/native-radio-policy"
+endef
+
 define Build/Prepare
 	$(call Build/Prepare/Default)
 	cmp "$(NATIVE_GENL_PATCH)" "$(PKG_BUILD_DIR)/kernel/probe/patches/0002-genl-native-dispatch.patch"
@@ -57,11 +77,24 @@ endef
 
 define Build/Compile
 	grep -Fxq 'CONFIG_RUST=y' "$(LINUX_DIR)/.config"
-	! grep -Eq '^CONFIG_CFG80211=[ym]' "$(LINUX_DIR)/.config"
+	! grep -Eq '^CONFIG_(CFG80211|MAC80211)=[ym]' "$(LINUX_DIR)/.config"
 	grep -Eq '^[^[:space:]]+[[:space:]]+genl_sender_cookie[[:space:]]+vmlinux[[:space:]]+EXPORT_SYMBOL_GPL' "$(LINUX_DIR)/Module.symvers"
 	grep -Eq '^[^[:space:]]+[[:space:]]+netlink_unicast_cookie[[:space:]]+vmlinux[[:space:]]+EXPORT_SYMBOL_GPL' "$(LINUX_DIR)/Module.symvers"
+	$(if $(filter y m,$(CONFIG_PACKAGE_kmod-wireless-redox-ath12k)),\
+		$(call Build/Compile/Native),$(call Build/Compile/Diagnostic))
+endef
+
+define Build/Compile/Native
+	test -z "$(filter y m,$(CONFIG_PACKAGE_kmod-wireless-redox-qualification))"
+	test -f "$(PKG_BUILD_DIR)/kernel/production/ath12k/Kbuild" && test -f "$(PKG_BUILD_DIR)/kernel/production/ath12k/module.rs"
+	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/kernel/production/ath12k" modules
+	test -s "$(PKG_BUILD_DIR)/kernel/production/ath12k/wireless_ath12k_native.ko"
+endef
+
+define Build/Compile/Diagnostic
 	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/kernel/probe" \
 		WIRELESS_REDOX_PRODUCTION_TEST=1 modules
 endef
 
 $(eval $(call KernelPackage,wireless-redox-qualification))
+$(eval $(call KernelPackage,wireless-redox-ath12k))
