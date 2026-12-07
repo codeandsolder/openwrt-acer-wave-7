@@ -103,6 +103,30 @@ qualified frontend's actual capabilities. No device deployment is part of
 this qualification.
 
 
+## Userspace and transport configuration
+
+The shared native kernel-package definition selects the hidden
+`DRIVER_11AC_SUPPORT`, `DRIVER_11AX_SUPPORT` and
+`DRIVER_11BE_SUPPORT` Kconfig booleans. These are build-time hostapd/
+supplicant feature selections, not an assertion that any native wiphy
+supports those generations. Without them the actual hostapd Makefile
+omits VHT, HE and EHT when the legacy C ath12k package is absent.
+
+The native qualification profile explicitly selects the unchanged
+userspace nl80211 clients (`iw`, `wifi-scripts` using ucode,
+`wireless-regdb`, and the board's normal `wpad-basic-mbedtls`).
+It also retains the original Wave7 QRTR SMD and MHI transport packages
+and their native kernel dependencies. The wireless-redox QRTR adapter
+uses the kernel socket API and the Rust WLFW/QMI codec; it does not
+require the separate backports `kmod-qcom-qmi-helpers` C module.
+
+The real resolved Kconfig verifier checks all of these selections,
+and confirms the C wireless packages remain absent. Keep these shared
+feature selections when adding the actual production kernel package;
+the production package must declare its own actual runtime transport
+and userspace dependencies. The isolated test module's runtime APK
+dependency contract is unchanged.
+
 ## Native production boot contract
 
 The native production package, once the concrete ath12k frontend is

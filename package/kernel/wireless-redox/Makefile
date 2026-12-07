@@ -20,15 +20,24 @@ PKG_EXTMOD_SUBDIRS:=kernel/probe
 
 include $(INCLUDE_DIR)/package.mk
 
+# Userspace feature selection is not a claim about a physical wiphy.
+# Compile hostapd/supplicant with the full PHY vocabulary; actual runtime
+# capabilities remain qualified by native nl80211. Keep these shared
+# selections independent of the legacy C mac80211 package.
+define KernelPackage/wireless-redox/Default
+  SUBMENU:=Wireless Drivers
+  URL:=https://github.com/codeandsolder/wireless-redox
+  DEPENDS:=@TARGET_qualcommbe_ipq53xx @KERNEL_RUST \
+    @!PACKAGE_kmod-cfg80211 @!PACKAGE_kmod-mac80211 \
+    +@DRIVER_11AC_SUPPORT +@DRIVER_11AX_SUPPORT +@DRIVER_11BE_SUPPORT
+  CONFLICTS:=kmod-cfg80211 kmod-mac80211
+endef
+
 # This package tests the real native registration and owner lifecycle.
 # It is not a physical driver or a replacement for the C kernel ABI.
 define KernelPackage/wireless-redox-qualification
-  SUBMENU:=Wireless Drivers
+  $(call KernelPackage/wireless-redox/Default)
   TITLE:=Native Rust wireless registration qualification
-  URL:=https://github.com/codeandsolder/wireless-redox
-  DEPENDS:=@TARGET_qualcommbe_ipq53xx @KERNEL_RUST \
-    @!PACKAGE_kmod-cfg80211 @!PACKAGE_kmod-mac80211
-  CONFLICTS:=kmod-cfg80211 kmod-mac80211
   FILES:=$(PKG_BUILD_DIR)/kernel/probe/wireless_production_test.ko
 endef
 

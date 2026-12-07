@@ -67,6 +67,9 @@ case "${1:-}" in
         packages=$3
         validate_package_scope "$mode" "$packages" || { echo "Invalid package scope" >&2; exit 2; }
         configure "$mode" "$packages"
+        # Resolve the independent native and stock profiles with the same
+        # generated package metadata. No extra kernel/package compile.
+        scripts/wave7/host/verify-native-wireless-profile.sh "$PWD/tmp"
         native_gcc=$(sed -n 's/^CONFIG_GCC_VERSION="\(.*\)"$/\1/p' .config)
         [[ "$native_gcc" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
         # Both cold and warm validation use the exact same external compiler.
