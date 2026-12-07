@@ -182,6 +182,9 @@ jobs:
             include/rust-values.mk
             include/package-pack.mk
             tools/rust/files
+            target/linux/qualcommbe/ipq53xx/base-files/lib/functions/wave7-native-radio.sh
+            target/linux/qualcommbe/ipq53xx/base-files/lib/preinit/05_wave7_firstboot_watchdog
+            target/linux/qualcommbe/ipq53xx/base-files/etc/init.d/wave7-firstboot-failsafe
             config/check-hostcxx.sh
             tools/xxhash/Makefile
             tools/ccache/Makefile

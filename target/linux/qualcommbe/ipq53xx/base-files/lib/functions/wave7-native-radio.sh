@@ -1,0 +1,255 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Wave7 native radio boot qualification. Only the explicit production
+# package may install the immutable image policy marker. Readiness is
+# read-only; startup performs exactly one explicit module insertion.
+wave7_native_radio_marker_for_cmdline() {
+	# Linux uses the last root= argument, including a board DT override
+	# of an earlier bootloader value.
+	local root
+	root=$(printf '%s\n' "$1" | awk '{
+		for (i = 1; i <= NF; i++)
+			if ($i ~ /^root=/) root = substr($i, 6)
+	} END { print root }') || return 1
+	# The persistent overlay must not select a different module than the
+	# immutable image. The initramfs has no separate /rom.
+	case "$root" in
+		/dev/ram0) printf '%s\n' /etc/wave7/native-radio-policy ;;
+		*) printf '%s\n' /rom/etc/wave7/native-radio-policy ;;
+	esac
+}
+
+wave7_native_radio_marker() {
+	local cmdline
+	cmdline=$(cat /proc/cmdline) || return 1
+	wave7_native_radio_marker_for_cmdline "$cmdline"
+}
+
+wave7_native_radio_policy() {
+	local marker="$1" module layout extra rest
+	[ -f "$marker" ] && [ ! -L "$marker" ] || return 1
+	[ "$(wc -l < "$marker")" -eq 1 ] || return 1
+	{
+		IFS=" " read -r module layout extra || return 1
+		[ -z "$extra" ] || return 1
+		# Reject a second line even if it is not newline-terminated.
+		if IFS= read -r rest || [ -n "$rest" ]; then
+			return 1
+		fi
+	} < "$marker"
+	case "$module" in
+		''|*[!a-zA-Z0-9_]*|ath|ath12k|ath12k_wifi7|cfg80211|mac80211|*_test|*_probe) return 1 ;;
+		wireless_?*) ;;
+		*) return 1 ;;
+	esac
+	case "$layout" in separate|group) ;; *) return 1 ;; esac
+	printf '%s %s\n' "$module" "$layout"
+}
+
+wave7_native_radio_no_autoload() {
+	local etc="$1" module="$2" dir file
+	for dir in "$etc/modules.d" "$etc/modules-boot.d"; do
+		for file in "$dir/"*; do
+			[ -e "$file" ] || [ -L "$file" ] || continue
+			[ -f "$file" ] && [ -r "$file" ] || return 1
+			awk -v module="$module" '
+				{ name = $1; gsub(/-/, "_", name) }
+				name == module || name ~ /^(ath|ath12k|ath12k_wifi7|cfg80211|mac80211|wireless_production_test|wireless_native_netdev_test|wireless_genl_probe)$/ { bad = 1 }
+				END { exit bad ? 1 : 0 }
+			' "$file" || return 1
+		done
+	done
+}
+
+wave7_native_radio_compatible() {
+	local node="$1" compatible="$2"
+	[ -r "$node/compatible" ] || return 1
+	tr '\000' '\n' < "$node/compatible" | grep -Fxq "$compatible"
+}
+
+wave7_native_radio_platform() {
+	local sys="$1" compatible="$2" dev found=''
+	for dev in "$sys/bus/platform/devices/"*; do
+		[ -d "$dev" ] || continue
+		wave7_native_radio_compatible "$dev/of_node" "$compatible" || continue
+		[ -z "$found" ] || return 1
+		found=$(readlink -f "$dev") || return 1
+	done
+	[ -n "$found" ] || return 1
+	printf '%s\n' "$found"
+}
+
+wave7_native_radio_of_processor() {
+	local sys="$1" node="$2" proc found='' actual
+	for proc in "$sys/class/remoteproc/"*; do
+		[ -d "$proc" ] || continue
+		[ -L "$proc/device/of_node" ] || continue
+		actual=$(readlink -f "$proc/device/of_node") || return 1
+		[ "$actual" = "$node" ] || continue
+		[ -z "$found" ] || return 1
+		found=$proc
+	done
+	[ -n "$found" ] || return 1
+	printf '%s\n' "$found"
+}
+
+wave7_native_radio_child() {
+	local sys="$1" dev="$2" compatible="$3" proc node found='' bytes
+	# DT phandles are big-endian cells. Compare bytes, not host integers.
+	bytes=$(wc -c < "$dev/of_node/qcom,rproc") || return 1
+	[ "$bytes" -eq 4 ] || return 1
+	for proc in "$sys/class/remoteproc/"*; do
+		[ -d "$proc" ] || continue
+		node="$proc/device/of_node"
+		wave7_native_radio_compatible "$node" "$compatible" || continue
+		[ -r "$node/phandle" ] || continue
+		cmp -s "$dev/of_node/qcom,rproc" "$node/phandle" || continue
+		[ -z "$found" ] || return 1
+		found=$(readlink -f "$node") || return 1
+	done
+	[ -n "$found" ] || return 1
+	printf '%s\n' "$found"
+}
+
+wave7_native_radio_no_legacy() {
+	local sys="$1" name
+	for name in ath ath12k ath12k_wifi7 cfg80211 mac80211 wireless_production_test wireless_native_netdev_test wireless_genl_probe; do
+		[ ! -e "$sys/module/$name" ] || return 1
+	done
+}
+
+# The group policy is selected only by a driver package qualified to
+# publish one WIPHY_RADIOS entry per original physical radio. Inspect the
+# actual iw 6.17 rendering, including every distinct index and range.
+wave7_native_radio_group_report() {
+	awk '
+		/^Wiphy / { wiphys++; radio_section = 0; next }
+		$0 == "\tSupported wiphy radios:" { radio_section = 1; have_index = 0; next }
+		radio_section && /^\t\t\* Idx [0-9]+:$/ {
+			index_text = $3
+			sub(/:$/, "", index_text)
+			index_number = index_text + 0
+			if (index_number > 4294967295 || seen[index_number]++) bad = 1
+			current = index_number
+			have_index = 1
+			next
+		}
+		radio_section && /^\t\t\tFrequency Range: / {
+			if (!have_index || NF != 7 ||
+			    $3 !~ /^[0-9]+$/ || $4 != "MHz" || $5 != "-" ||
+			    $6 !~ /^[0-9]+$/ || $7 != "MHz" ||
+			    $3 + 0 <= 0 || $6 + 0 < $3 + 0) bad = 1
+			else ranges[current]++
+			next
+		}
+		radio_section && /<failed to parse>/ { bad = 1 }
+		radio_section && /^\t[^\t]/ { radio_section = 0; have_index = 0 }
+		END {
+			for (i in seen) {
+				radios++
+				if (!ranges[i]) bad = 1
+			}
+			exit (bad || wiphys != 1 || radios != 2)
+		}
+	'
+}
+
+# State is offline before the one-shot probe, running after. Derive
+# UserPD identities from each original platform node, never remoteprocN.
+# The separate policy requires a real wiphy under each physical chip.
+# Group mode additionally requires exact two-member native radio reporting.
+wave7_native_radio_check() {
+	local sys="$1" module="$2" state="$3" layout="$4"
+	local ipq qcn pd1 pd2 root proc phy parent owner name report
+	local ipq_phy=0 qcn_phy=0 count=0
+	case "$state" in offline|running) ;; *) return 1 ;; esac
+	case "$layout" in separate|group) ;; *) return 1 ;; esac
+	wave7_native_radio_no_legacy "$sys" || { echo "legacy or diagnostic wireless module loaded"; return 1; }
+	ipq=$(wave7_native_radio_platform "$sys" qcom,ipq5332-wifi) || { echo "IPQ5332 platform identity not unique"; return 1; }
+	qcn=$(wave7_native_radio_platform "$sys" qcom,qcn6432-wifi) || { echo "QCN6432 platform identity not unique"; return 1; }
+	[ "$ipq" != "$qcn" ] || return 1
+	pd1=$(wave7_native_radio_child "$sys" "$ipq" qcom,ipq5332-wcss-ahb-mpd) || { echo "IPQ5332 UserPD identity missing or ambiguous"; return 1; }
+	pd2=$(wave7_native_radio_child "$sys" "$qcn" qcom,ipq5332-wcss-pcie-mpd) || { echo "QCN6432 UserPD identity missing or ambiguous"; return 1; }
+	[ "$pd1" != "$pd2" ] || return 1
+	root=${pd1%/*}
+	[ "$root" = "${pd2%/*}" ] || { echo "UserPDs do not share the original root"; return 1; }
+	wave7_native_radio_compatible "$root" qcom,ipq5332-q6-mpd || return 1
+	for name in "$root" "$pd1" "$pd2"; do
+		proc=$(wave7_native_radio_of_processor "$sys" "$name") || { echo "remoteproc missing or ambiguous: $name"; return 1; }
+		[ "$(cat "$proc/state")" = "$state" ] || { echo "$name is not $state"; return 1; }
+	done
+	if [ "$state" = offline ]; then
+		[ ! -e "$sys/module/$module" ] || { echo "native module already loaded"; return 1; }
+		{ [ ! -L "$ipq/driver" ] && [ ! -L "$qcn/driver" ]; } || { echo "platform device already bound"; return 1; }
+		# No pre-existing nl80211 class owner may be mistaken for ours.
+		[ ! -e "$sys/class/ieee80211" ] || { echo "nl80211 class already exists"; return 1; }
+		return 0
+	fi
+	[ -d "$sys/module/$module" ] || { echo "native module missing"; return 1; }
+	for parent in "$ipq" "$qcn"; do
+		owner=$(readlink -f "$parent/driver/module") || return 1
+		[ "$owner" = "$(readlink -f "$sys/module/$module")" ] || { echo "wrong module owner: $parent"; return 1; }
+	done
+	report=$(iw phy) || { echo "nl80211 wiphy query failed"; return 1; }
+	for phy in "$sys/class/ieee80211/"*; do
+		[ -d "$phy" ] || continue
+		parent=$(readlink -f "$phy/device") || return 1
+		case "$parent" in
+			"$ipq") ipq_phy=$((ipq_phy + 1)) ;;
+			"$qcn") qcn_phy=$((qcn_phy + 1)) ;;
+			*) return 1 ;;
+		esac
+		name=$(cat "$phy/name") || return 1
+		[ "$name" = "${phy##*/}" ] || return 1
+		printf '%s\n' "$report" | grep -Fxq "Wiphy $name" || return 1
+		count=$((count + 1))
+	done
+	[ "$(printf '%s\n' "$report" | grep -c '^Wiphy ' || :)" -eq "$count" ] || return 1
+	case "$layout" in
+		separate)
+			{ [ "$ipq_phy" -ge 1 ] && [ "$qcn_phy" -ge 1 ]; } ||
+				{ echo "missing wiphy for an original physical radio"; return 1; } ;;
+		group)
+			if [ "$count" -ne 1 ] ||
+			   ! printf '%s\n' "$report" | wave7_native_radio_group_report; then
+				echo "missing qualified two-radio group report"
+				return 1
+			fi ;;
+	esac
+}
+
+# Explicit marker presence selects this policy even when malformed. A bad
+# native marker must never fall back to probing the legacy C driver.
+wave7_native_radio_selected() {
+	[ -e "$1" ] || [ -L "$1" ]
+}
+
+wave7_native_radio_guard() {
+	local marker="$1" sys="$2" etc="$3" state="$4" policy module layout
+	policy=$(wave7_native_radio_policy "$marker") || return 1
+	module=${policy% *}
+	layout=${policy##* }
+	wave7_native_radio_no_autoload "$etc" "$module" || return 1
+	wave7_native_radio_check "$sys" "$module" "$state" "$layout"
+}
+
+# The hard watchdog is independent of this worker. No retry of a failed
+# module insertion, no device unbind or remoteproc state writes.
+wave7_native_radio_start() {
+	local marker="$1" sys="$2" etc="$3" output="$4" receipt="$5" policy module layout attempt last
+	policy=$(wave7_native_radio_policy "$marker") || { echo "invalid native module policy"; return 1; }
+	module=${policy% *}
+	layout=${policy##* }
+	wave7_native_radio_no_autoload "$etc" "$module" || { echo "unexpected wireless autoload"; return 1; }
+	wave7_native_radio_check "$sys" "$module" offline "$layout" || return 1
+	touch "$receipt" || return 1
+	printf 'ABOUT_TO_MODPROBE %s\n' "$module"
+	modprobe "$module" > "$output" 2>&1 || { echo "native modprobe failed"; return 1; }
+	attempt=0
+	while [ "$attempt" -lt 45 ]; do
+		attempt=$((attempt + 1))
+		last=$(wave7_native_radio_check "$sys" "$module" running "$layout" 2>&1) && return 0
+		sleep 1
+	done
+	printf 'native readiness timed out after %s checks: %s\n' "$attempt" "$last"
+	return 1
+}

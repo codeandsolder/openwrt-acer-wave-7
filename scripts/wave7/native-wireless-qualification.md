@@ -101,3 +101,47 @@ DRIVER_11BE_SUPPORT); hidden Kconfig capability symbols cannot be enabled
 by simply assigning them in a profile fragment. Select them only for the
 qualified frontend's actual capabilities. No device deployment is part of
 this qualification.
+
+
+## Native production boot contract
+
+The native production package, once the concrete ath12k frontend is
+qualified, installs exactly one immutable image file
+`/etc/wave7/native-radio-policy` containing two space-separated fields:
+the concrete normalized kernel module name and either `separate` or
+`group`. The diagnostic package never installs this marker. A NAND boot
+reads the marker from /rom, not the persistent upperdir; an initramfs
+reads its own root. The final root= argument determines the boot type.
+
+Do not install an autoload entry for the concrete native module. The
+existing one-shot 35-second probe worker checks that neither the native
+nor legacy/diagnostic wireless modules have loaded, both original
+IPQ5332/QCN6432 platform devices exist unbound, and their exact UserPDs
+(selected by original DT phandles) and shared root remoteproc are offline.
+It then inserts the explicitly selected module once, and checks its
+actual device-driver ownership, both UserPDs and root running, and real
+sysfs and nl80211 wiphy publication.
+
+- `separate`: each original platform device must own at least one of the
+  actual wiphys and every reported wiphy must match its sysfs identity.
+- `group`: exactly one actual wiphy under an original physical device,
+  both original platform bindings live, and the concrete frontend must
+  be qualified to publish one WIPHY_RADIOS record per original physical
+  member. The installed iw rendering must show two distinct radio indices
+  and nonempty valid frequency ranges. The package must select group only
+  after that original physical-radio mapping is qualified; this shell
+  verifier cannot derive a chip ID from a radio index alone.
+
+Malformed or unsupported policy is a failure, never an implicit fallback
+to C ath12k. In native mode the probe worker is the sole boot acceptance
+owner: it rechecks the live radio and existing NAND-root/LAN/bootloader
+gates before accepting. Late init cannot accept LAN alone. The independent
+120-second hard recovery deadline never invokes native nl80211 or waits
+on the probe worker; diagnostics record its progress but do not compete
+for boot acceptance or change Ethernet link state. The original C image
+has no marker and retains its established path.
+
+This is a hardware-independent boot-policy qualification, not evidence
+that the production composite has completed real RF startup. The concrete
+module name, layout, physical radio mapping and runtime dependencies are
+part of the #265/#272 production image receipt.

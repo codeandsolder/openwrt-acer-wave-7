@@ -1,0 +1,240 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+repo=$(git rev-parse --show-toplevel)
+base="$repo/target/linux/qualcommbe/ipq53xx/base-files"
+. "$base/lib/functions/wave7-native-radio.sh"
+[ "$(wave7_native_radio_marker_for_cmdline 'root=/dev/ram0 root=/dev/ubiblock0_2')" = /rom/etc/wave7/native-radio-policy ]
+[ "$(wave7_native_radio_marker_for_cmdline 'root=mtd:ubi_rootfs root=/dev/ram0')" = /etc/wave7/native-radio-policy ]
+[ "$(wave7_native_radio_marker_for_cmdline 'console=ttyMSM0')" = /rom/etc/wave7/native-radio-policy ]
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+sys="$work/sys"
+etc="$work/etc"
+marker="$work/native-radio-policy"
+module=wireless_ath12k_fixture
+fixture_module=$module
+mkdir -p "$sys/bus/platform/devices" "$sys/class/remoteproc" "$sys/module" "$sys/devices" "$sys/firmware/devicetree/base/soc@0" "$etc/modules.d" "$etc/modules-boot.d"
+dt="$sys/firmware/devicetree/base/soc@0"
+root="$dt/remoteproc@d100000"
+mkdir -p "$root/remoteproc-pd1" "$root/remoteproc-pd2"
+pd1="$root/remoteproc-pd1"
+pd2="$root/remoteproc-pd2"
+printf 'qcom,ipq5332-q6-mpd\000' > "$root/compatible"
+printf 'qcom,ipq5332-wcss-ahb-mpd\000' > "$pd1/compatible"
+printf 'qcom,ipq5332-wcss-pcie-mpd\000' > "$pd2/compatible"
+printf '\000\000\000\044' > "$pd1/phandle"
+printf '\000\000\001\044' > "$pd2/phandle"
+for name in ipq qcn; do
+    mkdir -p "$dt/$name" "$sys/devices/$name"
+    ln -s "$dt/$name" "$sys/devices/$name/of_node"
+    ln -s "$sys/devices/$name" "$sys/bus/platform/devices/$name"
+done
+printf 'qcom,ipq5332-wifi\000' > "$dt/ipq/compatible"
+printf 'qcom,qcn6432-wifi\000' > "$dt/qcn/compatible"
+cp "$pd1/phandle" "$dt/ipq/qcom,rproc"
+cp "$pd2/phandle" "$dt/qcn/qcom,rproc"
+# Deliberately nonconsecutive, reordered numbers, and unrelated processor.
+make_proc() {
+    local id="$1" node="$2"
+    mkdir -p "$sys/devices/rproc-$id/remoteproc$id"
+    ln -s "$node" "$sys/devices/rproc-$id/of_node"
+    ln -s "$sys/devices/rproc-$id" "$sys/devices/rproc-$id/remoteproc$id/device"
+    ln -s "$sys/devices/rproc-$id/remoteproc$id" "$sys/class/remoteproc/remoteproc$id"
+    printf 'offline\n' > "$sys/class/remoteproc/remoteproc$id/state"
+}
+make_proc 11 "$pd1"
+make_proc 3 "$pd2"
+make_proc 17 "$root"
+mkdir -p "$dt/unrelated"
+printf 'unrelated,processor\000' > "$dt/unrelated/compatible"
+make_proc 1 "$dt/unrelated"
+printf 'running\n' > "$sys/class/remoteproc/remoteproc1/state"
+printf '%s separate\n' "$module" > "$marker"
+reject() {
+    if "$@"; then
+        printf 'Unexpected acceptance: %s\n' "$*" >&2
+        exit 1
+    fi
+}
+guard() { wave7_native_radio_guard "$marker" "$sys" "$etc" "$1"; }
+guard offline
+reject guard running
+for bad in ath12k_wifi7 wireless_production_test wireless_genl_probe wireless_native_netdev_test 'wireless_bad name' 'wireless_/path' wireless_; do
+    printf '%s separate\n' "$bad" > "$marker"
+    reject guard offline
+done
+printf '%s separate\nextra' "$module" > "$marker"
+reject guard offline
+printf '%s separate' "$module" > "$marker"
+reject guard offline
+printf '%s separate\n' "$module" > "$marker"
+mv "$marker" "$work/real-marker"
+ln -s "$work/real-marker" "$marker"
+wave7_native_radio_selected "$marker"
+reject guard offline
+rm "$marker"
+mv "$work/real-marker" "$marker"
+printf 'qrtr\n# %s\n' "$module" > "$etc/modules.d/10-transport"
+guard offline
+printf '%s debug=1\n' "$module" > "$etc/modules-boot.d/20-radio"
+reject guard offline
+printf 'ath12k-wifi7\n' > "$etc/modules-boot.d/20-radio"
+reject guard offline
+rm "$etc/modules-boot.d/20-radio"
+mkdir "$sys/module/cfg80211"
+reject guard offline
+rmdir "$sys/module/cfg80211"
+mkdir "$sys/module/$module"
+reject guard offline
+rmdir "$sys/module/$module"
+mkdir "$sys/class/ieee80211"
+reject guard offline
+rmdir "$sys/class/ieee80211"
+printf 'running\n' > "$sys/class/remoteproc/remoteproc17/state"
+reject guard offline
+printf 'offline\n' > "$sys/class/remoteproc/remoteproc17/state"
+cp "$pd2/phandle" "$dt/ipq/qcom,rproc"
+reject guard offline
+cp "$pd1/phandle" "$dt/ipq/qcom,rproc"
+make_proc 25 "$pd1"
+reject guard offline
+rm "$sys/class/remoteproc/remoteproc25"
+guard offline
+
+# Only real module ownership and a PHY under each original radio may
+# satisfy the native policy. A fake successful modprobe is insufficient.
+iw() { cat "$work/iw-report"; }
+sleep() { :; }
+modprobe() {
+    printf '%s\n' "$1" >> "$work/modprobe"
+    [ "$1" = "$fixture_module" ] || return 1
+    [ -e "$work/probe-succeeds" ] || return 1
+    [ -e "$work/probe-registers" ] || return 0
+    mkdir -p "$sys/module/$module" "$sys/devices/driver" "$sys/class/ieee80211"
+    ln -s "$sys/module/$module" "$sys/devices/driver/module"
+    for name in ipq qcn; do
+        ln -s "$sys/devices/driver" "$sys/devices/$name/driver"
+        mkdir -p "$sys/devices/$name/ieee80211/phy-$name"
+        phy="$sys/devices/$name/ieee80211/phy-$name"
+        ln -s "$sys/devices/$name" "$phy/device"
+        printf 'phy-%s\n' "$name" > "$phy/name"
+        ln -s "$phy" "$sys/class/ieee80211/phy-$name"
+    done
+    for id in 11 3 17; do printf 'running\n' > "$sys/class/remoteproc/remoteproc$id/state"; done
+    printf 'Wiphy phy-ipq\n\tBands:\nWiphy phy-qcn\n' > "$work/iw-report"
+}
+# Invalid policy must not claim to have attempted loading the module.
+printf 'wireless_production_test separate\n' > "$marker"
+reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+[ ! -e "$work/attempted" ] && [ ! -e "$work/modprobe" ]
+printf '%s separate\n' "$module" > "$marker"
+reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+[ -e "$work/attempted" ]
+[ "$(wc -l < "$work/modprobe")" -eq 1 ]
+touch "$work/probe-succeeds"
+reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+[ "$(wc -l < "$work/modprobe")" -eq 2 ]
+touch "$work/probe-registers"
+wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+[ "$(wc -l < "$work/modprobe")" -eq 3 ]
+guard running
+reject guard offline
+reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+[ "$(wc -l < "$work/modprobe")" -eq 3 ]
+# PHY count is not proof of two physical owners.
+phy="$sys/class/ieee80211/phy-qcn"
+rm "$phy/device"
+ln -s "$sys/devices/ipq" "$phy/device"
+reject guard running
+rm "$phy/device"
+ln -s "$sys/devices/qcn" "$phy/device"
+printf 'Wiphy phy-ipq\nWiphy phy-other\n' > "$work/iw-report"
+reject guard running
+printf 'Wiphy phy-ipq\nWiphy phy-qcn\nWiphy phy-other\n' > "$work/iw-report"
+reject guard running
+printf 'Wiphy phy-ipq\nWiphy phy-qcn\n' > "$work/iw-report"
+guard running
+printf 'crashed\n' > "$sys/class/remoteproc/remoteproc3/state"
+reject guard running
+printf 'running\n' > "$sys/class/remoteproc/remoteproc3/state"
+rm "$sys/devices/driver/module"
+mkdir "$sys/module/other"
+ln -s "$sys/module/other" "$sys/devices/driver/module"
+reject guard running
+rm "$sys/devices/driver/module"
+ln -s "$sys/module/$module" "$sys/devices/driver/module"
+guard running
+
+# A group is not an implicit fallback for a missing separate PHY. Only
+# the explicit image policy and two distinct qualified radio records allow
+# the one-wiphy layout; original physical bindings and UserPDs remain live.
+rm "$sys/class/ieee80211/phy-qcn"
+printf 'Wiphy phy-ipq\n\tSupported wiphy radios:\n\t\t* Idx 0:\n\t\t\tFrequency Range: 2400 MHz - 2500 MHz\n\t\t* Idx 1:\n\t\t\tFrequency Range: 5925 MHz - 7125 MHz\n' > "$work/group-report"
+cp "$work/group-report" "$work/iw-report"
+reject guard running
+printf '%s group\n' "$module" > "$marker"
+guard running
+sed 's/Idx 1:/Idx 0:/' "$work/group-report" > "$work/iw-report"
+reject guard running
+sed '/5925 MHz/d' "$work/group-report" > "$work/iw-report"
+reject guard running
+sed 's/5925 MHz - 7125 MHz/7125 MHz - 5925 MHz/' "$work/group-report" > "$work/iw-report"
+reject guard running
+sed 's/5925 MHz - 7125 MHz/<failed to parse>/' "$work/group-report" > "$work/iw-report"
+reject guard running
+cp "$work/group-report" "$work/iw-report"
+printf 'offline\n' > "$sys/class/remoteproc/remoteproc3/state"
+reject guard running
+printf 'running\n' > "$sys/class/remoteproc/remoteproc3/state"
+guard running
+printf '%s unknown\n' "$module" > "$marker"
+reject guard running
+printf '%s group extra\n' "$module" > "$marker"
+reject guard running
+printf '%s group\n' "$module" > "$marker"
+
+# The independent late-init fallback must refuse LAN-only native boot
+# acceptance, even if the primary preinit watchdog was not armed.
+fallback=$(sed -n '/^wave7_firstboot_link_ready() {/,/^}/p' "$base/etc/init.d/wave7-firstboot-failsafe")
+eval "$fallback"
+fixture_marker=$marker
+wave7_native_radio_marker() { printf '%s\n' "$fixture_marker"; }
+ip() { touch "$work/unexpected-ip"; return 0; }
+ping() { touch "$work/unexpected-ping"; return 0; }
+reject wave7_firstboot_link_ready
+[ ! -e "$work/unexpected-ip" ] && [ ! -e "$work/unexpected-ping" ]
+watch="$base/lib/preinit/05_wave7_firstboot_watchdog"
+# Exercise the exact hard-watchdog acceptance dispatch. Native selection
+# must return without even calling the potentially blocking acceptance.
+eval "$(sed -n '/^wave7_firstboot_stock_accept_link() {/,/^}/p' "$watch")"
+# shellcheck disable=SC2329 # called by the extracted watchdog function
+wave7_firstboot_accept_link() { touch "$work/accepted"; return 0; }
+reject wave7_firstboot_stock_accept_link
+[ ! -e "$work/accepted" ]
+mv "$fixture_marker" "$work/saved-policy"
+wave7_firstboot_stock_accept_link
+[ -e "$work/accepted" ]
+mv "$work/saved-policy" "$fixture_marker"
+# One native acceptance owner retries a transient link failure, then
+# returns promptly on the first successful complete acceptance.
+eval "$(sed -n '/^wave7_firstboot_native_accept_loop() {/,/^}/p' "$watch")"
+attempts=0
+# shellcheck disable=SC2329 # called by the extracted acceptance loop
+wave7_firstboot_accept_link() {
+    attempts=$((attempts + 1))
+    [ "$attempts" -ge 3 ]
+}
+wave7_firstboot_native_accept_loop
+[ "$attempts" -eq 3 ]
+attempts=0
+# shellcheck disable=SC2329 # called by the extracted acceptance loop
+wave7_firstboot_accept_link() {
+    attempts=$((attempts + 1))
+    return 1
+}
+reject wave7_firstboot_native_accept_loop
+[ "$attempts" -eq 45 ]
+sh -n "$base/lib/preinit/05_wave7_firstboot_watchdog"
+sh -n "$base/etc/init.d/wave7-firstboot-failsafe"
+echo 'WAVE7_NATIVE_RADIO_BOOT_POLICY_PASS'

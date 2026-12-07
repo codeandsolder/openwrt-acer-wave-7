@@ -3,8 +3,17 @@ START=99
 STOP=1
 
 . /lib/functions/system.sh
+. /lib/functions/wave7-native-radio.sh
 
 wave7_firstboot_link_ready() {
+	# Only the preinit watchdog verifies the native radio, NAND root
+	# and bootloader commit. Never disarm recovery from a LAN-only
+	# check when the immutable image selects the native module.
+	local marker
+	marker=$(wave7_native_radio_marker) || return 1
+	if wave7_native_radio_selected "$marker"; then
+		return 1
+	fi
 	[ "$(cat /sys/class/net/lan/carrier 2>/dev/null)" = 1 ] || return 1
 	ip -4 -o addr show dev br-lan 2>/dev/null | grep -Fq '192.168.76.1/24' || return 1
 	ping -I br-lan -c 1 -W 1 192.168.76.2 >/dev/null 2>&1

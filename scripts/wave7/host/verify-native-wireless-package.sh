@@ -52,6 +52,8 @@ mapfile -t modules < <(find "$work/files/lib/modules" -type f -name '*.ko')
 module=${modules[0]}
 [[ "${module##*/}" == wireless_production_test.ko ]]
 [[ ! -e "$work/files/etc/modules.d" && ! -e "$work/files/etc/modules-boot.d" ]]
+[[ ! -e "$work/files/etc/wave7/native-radio-policy" &&
+   ! -L "$work/files/etc/wave7/native-radio-policy" ]]
 [[ $(modinfo -F name "$module") == wireless_production_test ]]
 [[ -z $(modinfo -F depends "$module") ]]
 vermagic=$(modinfo -F vermagic "$module")
