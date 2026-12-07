@@ -39,6 +39,7 @@ endef
 define KernelPackage/wireless-redox-qualification
   $(call KernelPackage/wireless-redox/Default)
   TITLE:=Native Rust wireless registration qualification
+  DEPENDS+=@!TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native
   FILES:=$(PKG_BUILD_DIR)/kernel/probe/wireless_production_test.ko
 endef
 
@@ -52,7 +53,7 @@ endef
 define KernelPackage/wireless-redox-ath12k
   $(call KernelPackage/wireless-redox/Default)
   TITLE:=Native Rust Wave7 wireless driver
-  DEPENDS+=@!TARGET_MULTI_PROFILE +kmod-qrtr-smd +kmod-qrtr-mhi
+  DEPENDS+=@TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native @!TARGET_MULTI_PROFILE +kmod-qrtr-smd +kmod-qrtr-mhi
   CONFLICTS+=kmod-wireless-redox-qualification
   FILES:=$(PKG_BUILD_DIR)/kernel/production/ath12k/wireless_ath12k_native.ko
 endef

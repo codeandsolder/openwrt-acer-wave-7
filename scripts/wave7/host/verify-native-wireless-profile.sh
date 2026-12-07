@@ -82,4 +82,21 @@ printf '%s\n' CONFIG_PACKAGE_kmod-wireless-redox-ath12k=y >> "$work/conflict.inp
 "$conf" --defconfig "$work/conflict.input" -w "$work/production-conflict.config" Config.in
 grep -Fxq 'CONFIG_PACKAGE_kmod-cfg80211=y' "$work/production-conflict.config"
 require_no_match -Eq '^CONFIG_PACKAGE_kmod-wireless-redox-ath12k=[ym]' "$work/production-conflict.config"
+# A production package may not be manually installed into a stock profile,
+# even if the C wireless family was explicitly deselected.
+cat "$base" "$fragment" > "$work/stock-native.input"
+printf '%s\n' '# CONFIG_PACKAGE_kmod-wireless-redox-qualification is not set' \
+    CONFIG_PACKAGE_kmod-wireless-redox-ath12k=y >> "$work/stock-native.input"
+"$conf" --defconfig "$work/stock-native.input" -w "$work/stock-native.config" Config.in
+grep -Fxq 'CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7=y' "$work/stock-native.config"
+require_no_match -Eq '^CONFIG_PACKAGE_kmod-wireless-redox-ath12k=[ym]' "$work/stock-native.config"
+# The production profile cannot select the diagnostic even as an APK-only
+# build. Verify both tristate requests against the real generated Kconfig.
+for selection in m y; do
+    cp "$work/production.input" "$work/dual.input"
+    printf 'CONFIG_PACKAGE_kmod-wireless-redox-qualification=%s\n' "$selection" >> "$work/dual.input"
+    "$conf" --defconfig "$work/dual.input" -w "$work/dual.config" Config.in
+    grep -Fxq 'CONFIG_PACKAGE_kmod-wireless-redox-ath12k=y' "$work/dual.config"
+    require_no_match -Eq '^CONFIG_PACKAGE_kmod-wireless-redox-qualification=[ym]' "$work/dual.config"
+done
 echo 'WAVE7_NATIVE_WIRELESS_PROFILE_PASS'
