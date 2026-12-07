@@ -23,11 +23,27 @@ grep -Fxq 'CONFIG_RUST_TOOLCHAIN_PREBUILT=y' "$work/native.config"
 grep -Fxq 'CONFIG_KERNEL_RUST=y' "$work/native.config"
 grep -Fxq 'CONFIG_BUILD_BINDGEN=y' "$work/native.config"
 grep -Fxq 'CONFIG_PACKAGE_kmod-wireless-redox-qualification=m' "$work/native.config"
+# The actual hostapd Makefile gates AC/AX/BE on hidden selections made
+# by driver packages. Retain them even when the C stack is entirely absent.
+for feature in 11AC 11AX 11BE; do
+    grep -Fxq "CONFIG_DRIVER_${feature}_SUPPORT=y" "$work/native.config"
+done
+for pkg in iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
+    ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr \
+    kmod-qrtr-smd kmod-qrtr-mhi kmod-mhi-bus; do
+    grep -Fxq "CONFIG_PACKAGE_$pkg=y" "$work/native.config"
+done
+grep -Fxq 'CONFIG_WIFI_SCRIPTS_UCODE=y' "$work/native.config"
+require_no_match -Eq '^CONFIG_PACKAGE_kmod-qcom-qmi-helpers=[ym]' "$work/native.config"
+
 require_no_match -Eq '^CONFIG_PACKAGE_kmod-(ath12k|ath|mac80211|cfg80211)=[ym]' "$work/native.config"
 "$conf" --defconfig "$base" -w "$work/stock.config" Config.in
 grep -Fxq 'CONFIG_PACKAGE_kmod-ath12k=y' "$work/stock.config"
 grep -Fxq 'CONFIG_PACKAGE_kmod-cfg80211=y' "$work/stock.config"
 grep -Fxq 'CONFIG_PACKAGE_kmod-mac80211=y' "$work/stock.config"
+for feature in 11AC 11AX 11BE; do
+    grep -Fxq "CONFIG_DRIVER_${feature}_SUPPORT=y" "$work/stock.config"
+done
 require_no_match -Eq '^CONFIG_PACKAGE_kmod-wireless-redox-qualification=[ym]' "$work/stock.config"
 # Explicitly requesting the native package in the legacy image must fail
 # to select it even when the Rust toolchain has been enabled.
