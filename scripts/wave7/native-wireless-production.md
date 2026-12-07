@@ -6,6 +6,9 @@ physical `kmod-wireless-redox-ath12k` package, not the management-only
 qualification APK. The production package uses the actual ARM64 Kbuild
 composite `kernel/production/ath12k/wireless_ath12k_native.ko`, native Rust
 nl80211, and QRTR SMD/MHI transports, without the legacy wireless family.
+CMAC is an explicit module package dependency: the crypto helper dynamically
+requests cmac(aes), while CCM, GCM, AES, ARC4 and CRC32 are built into the
+pinned Wave7 kernel. These provider prerequisites are checked before Kbuild.
 The initial physical layout is two separate wiphys, not an MLO group.
 
 Build in a dedicated tree using the existing managed compiler client:

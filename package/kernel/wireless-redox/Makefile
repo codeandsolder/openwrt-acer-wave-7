@@ -53,7 +53,7 @@ endef
 define KernelPackage/wireless-redox-ath12k
   $(call KernelPackage/wireless-redox/Default)
   TITLE:=Native Rust Wave7 wireless driver
-  DEPENDS+=@TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native @!TARGET_MULTI_PROFILE +kmod-qrtr-smd +kmod-qrtr-mhi
+  DEPENDS+=@TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native @!TARGET_MULTI_PROFILE +kmod-qrtr-smd +kmod-qrtr-mhi +kmod-crypto-cmac
   CONFLICTS+=kmod-wireless-redox-qualification
   FILES:=$(PKG_BUILD_DIR)/kernel/production/ath12k/wireless_ath12k_native.ko
 endef
@@ -86,6 +86,8 @@ define Build/Compile
 endef
 
 define Build/Compile/Native
+	$(foreach feature,CRYPTO_AEAD CRYPTO_HASH CRYPTO_MANAGER CRYPTO_AES CRYPTO_CTR CRYPTO_CCM CRYPTO_GCM CRYPTO_GHASH CRYPTO_LIB_AES CRYPTO_LIB_ARC4 CRYPTO_LIB_GF128MUL CRC32,grep -Fxq "CONFIG_$(feature)=y" "$(LINUX_DIR)/.config" &&) true
+	grep -Eq '^CONFIG_CRYPTO_CMAC=[ym]$' "$(LINUX_DIR)/.config"
 	test -z "$(filter y m,$(CONFIG_PACKAGE_kmod-wireless-redox-qualification))"
 	test -f "$(PKG_BUILD_DIR)/kernel/production/ath12k/Kbuild" && test -f "$(PKG_BUILD_DIR)/kernel/production/ath12k/module.rs"
 	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/kernel/production/ath12k" modules
