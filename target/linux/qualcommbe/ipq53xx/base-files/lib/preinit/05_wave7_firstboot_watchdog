@@ -1,3 +1,5 @@
+. /lib/functions/wave7-native-radio.sh
+
 wave7_firstboot_kmsg() {
 	while IFS= read -r line; do
 		printf '<6>wave7-firstboot: %s\n' "$line" > /dev/kmsg 2>/dev/null || true
@@ -55,6 +57,10 @@ wave7_firstboot_dump_state() {
 		grep -E 'rxdesc_1[2-5]$' /proc/interrupts 2>&1 || true
 		echo "board=$(board_name 2>/dev/null)"
 		echo "uptime=$(cat /proc/uptime 2>/dev/null)"
+		if [ -r /tmp/wave7-native-start.txt ]; then
+			echo "--- native radio startup progress ---"
+			tail -n 20 /tmp/wave7-native-start.txt
+		fi
 		echo "--- /proc/modules ---"
 		cat /proc/modules 2>/dev/null
 		echo "--- network sysfs ---"
@@ -160,6 +166,12 @@ wave7_firstboot_accept_link() {
 		*" wave7.autoprobe=1 "*)
 			[ -e /tmp/wave7-autoprobe-success ] || return 1 ;;
 	esac
+	local marker
+	marker=$(wave7_native_radio_marker) || return 1
+	if wave7_native_radio_selected "$marker"; then
+		[ -e /tmp/wave7-autoprobe-success ] || return 1
+		wave7_native_radio_guard "$marker" /sys /etc running || return 1
+	fi
 	wave7_firstboot_nand_root_ready || return 1
 	wave7_firstboot_link_ready || return 1
 	# An accepted boot must also commit success to the bootloader.
@@ -174,6 +186,26 @@ wave7_firstboot_accept_link() {
 	return 0
 }
 
+
+# The native probe worker is the sole boot acceptance owner. In native
+# mode neither the independent hard deadline nor diagnostics may block
+# waiting on nl80211 or compete to write the bootloader success receipt.
+wave7_firstboot_stock_accept_link() {
+	local marker
+	marker=$(wave7_native_radio_marker) || return 1
+	wave7_native_radio_selected "$marker" && return 1
+	wave7_firstboot_accept_link
+}
+
+wave7_firstboot_native_accept_loop() {
+	local attempt=0
+	while [ "$attempt" -lt 45 ]; do
+		wave7_firstboot_accept_link && return 0
+		attempt=$((attempt + 1))
+		sleep 1
+	done
+	return 1
+}
 
 # Diagnostic experiment only: let phylink take a full down/up transition if
 # its carrier is falsely up while the hardware never receives Ethernet frames.
@@ -223,6 +255,13 @@ wave7_firstboot_defer_wifi_autoload() {
 		*" wave7.defer_wifi=1 "*) ;;
 		*) return 0 ;;
 	esac
+	local marker
+	marker=$(wave7_native_radio_marker) || return 1
+	if wave7_native_radio_selected "$marker"; then
+		# Production native package has no autoload list to rewrite.
+		wave7_native_radio_guard "$marker" /sys /etc offline
+		return $?
+	fi
 	local modules=/etc/modules.d/ath12k
 	local saved=/tmp/wave7-deferred-ath12k.modules
 	[ -e "$saved" ] && return 0
@@ -319,6 +358,35 @@ wave7_firstboot_arm_autoprobe() {
     (
         sleep 35
         wave7_firstboot_network_snapshot before
+
+        marker=$(wave7_native_radio_marker) || exit 1
+        if wave7_native_radio_selected "$marker"; then
+            # Explicit image-selected driver, distinct from the original C
+            # autoload/trace policy. No changes to the immutable or UBIFS
+            # modules.d list and no legacy log-string success heuristic.
+            if wave7_native_radio_start "$marker" /sys /etc \
+                /tmp/wave7-autoprobe-output.txt /tmp/wave7-autoprobe-attempted \
+                > /tmp/wave7-native-start.txt 2>&1; then
+                touch /tmp/wave7-autoprobe-success
+                echo '<6>wave7-autoprobe: RADIO_STARTUP_SUCCESS' > /dev/kmsg
+                ret=0
+                # Only this worker may accept a native boot. The hard
+                # watchdog remains independent if readiness or LAN hangs.
+                if ! wave7_firstboot_native_accept_loop; then
+                    echo '<3>wave7-autoprobe: native boot acceptance timed out' > /dev/kmsg
+                    ret=1
+                fi
+            else
+                echo '<3>wave7-autoprobe: native radio startup not qualified' > /dev/kmsg
+                ret=1
+            fi
+            cat /tmp/wave7-native-start.txt | wave7_firstboot_kmsg
+            if [ -r /tmp/wave7-autoprobe-output.txt ]; then
+                head -n 35 /tmp/wave7-autoprobe-output.txt | wave7_firstboot_kmsg
+            fi
+            touch /tmp/wave7-autoprobe-finished
+            exit "$ret"
+        fi
 
         if [ ! -r /tmp/wave7-deferred-ath12k.modules ] ||
            ! grep -qx 'ath12k_wifi7' /tmp/wave7-deferred-ath12k.modules ||
@@ -433,7 +501,7 @@ wave7_firstboot_arm_watchdog() {
 	(
 		sleep 120
 		[ -e /tmp/wave7-keep-boot ] && exit 0
-		wave7_firstboot_accept_link && exit 0
+		wave7_firstboot_stock_accept_link && exit 0
 		echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
 		echo c > /proc/sysrq-trigger
 	) &
@@ -444,10 +512,14 @@ wave7_firstboot_arm_watchdog() {
 	(
 		sleep 90
 		[ -e /tmp/wave7-keep-boot ] && exit 0
-		wave7_firstboot_accept_link && exit 0
+		wave7_firstboot_stock_accept_link && exit 0
 		wave7_firstboot_dump_state
 		wave7_firstboot_network_snapshot deadline
-		wave7_firstboot_try_phylink_recycle
+		local marker
+		marker=$(wave7_native_radio_marker) || exit 1
+		if ! wave7_native_radio_selected "$marker"; then
+			wave7_firstboot_try_phylink_recycle
+		fi
 		echo "<4>wave7-firstboot: diagnostic snapshot complete; hard panic remains armed" > /dev/kmsg 2>/dev/null || true
 	) &
 	echo $! > /tmp/wave7-firstboot-diagnostics.pid

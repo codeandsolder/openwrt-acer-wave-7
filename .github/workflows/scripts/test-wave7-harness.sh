@@ -25,4 +25,5 @@ uv run --offline --no-project python -B bridge-load-witness.py selftest
 bash ../secondary-ap/test-stage.sh
 bash "$root/.github/workflows/scripts/test-wave7-apk-dependencies.sh"
 bash "$root/.github/workflows/scripts/test-wave7-rust-cache.sh"
+sh "$root/.github/workflows/scripts/test-wave7-native-radio-boot.sh"
 echo 'Wave 7 hardware-independent harness fixtures passed'
