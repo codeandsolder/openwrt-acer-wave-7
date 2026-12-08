@@ -137,8 +137,12 @@ nonregular entries, and hashes the live /lib/firmware/ath12k tree
 immediately before modprobe. This prevents a stale NAND overlay from
 substituting calibration or executable firmware. The artifact gate
 checks the manifests against the APK and image, the resolved band and
-the actual emitted DTB pair. Do not automatically reuse the old stock
-MLO configuration for the initial separate-wiphy driver.
+the actual emitted DTB pair. For the initial separate-wiphy driver, use the independently published
+[offline configuration converter](separate-wiphy-config.md) on the
+actual stock grouped configuration. The existing stock secondary-AP
+role and persistent overlay policy require explicit adaptation in the
+physical qualification workflow; they cannot qualify two independent APs
+by expecting ap-mld0.
 
 ### RF integration receipt — 2026-12-08
 
