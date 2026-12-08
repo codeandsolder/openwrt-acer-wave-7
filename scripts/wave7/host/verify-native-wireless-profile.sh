@@ -80,6 +80,11 @@ grep -Fxq 'CONFIG_BUILD_BINDGEN=y' "$work/production.config"
 grep -Fxq 'CONFIG_RUST_TOOLCHAIN_PREBUILT=y' "$work/production.config"
 grep -Fxq 'CONFIG_PACKAGE_kmod-wireless-redox-ath12k=y' "$work/production.config"
 grep -Fxq 'CONFIG_PACKAGE_kmod-crypto-cmac=y' "$work/production.config"
+grep -Fxq 'CONFIG_PACKAGE_wireless-dfs-store=y' "$work/production.config"
+grep -Fxq 'CONFIG_PACKAGE_wireless-dfs-store=y' "$work/production-6g.config"
+for profile in stock native conflict; do
+    require_no_match -Eq '^CONFIG_PACKAGE_wireless-dfs-store=[ym]' "$work/$profile.config"
+done
 require_no_match -Eq '^CONFIG_TARGET_(MULTI_PROFILE|qualcommbe_ipq53xx_DEVICE_acer_wave7)=y' "$work/production.config"
 require_no_match -Eq '^CONFIG_PACKAGE_kmod-(ath12k|ath|mac80211|cfg80211|qcom-qmi-helpers|wireless-redox-qualification)=[ym]' "$work/production.config"
 for feature in 11AC 11AX 11BE; do
@@ -121,7 +126,9 @@ done
 for profile in production production-6g stock native; do
     scripts/package-metadata.pl kconfig tmp/.packageinfo "$work/$profile.config" 6.18 > "$work/$profile.kernel"
     case "$profile" in
-        production|production-6g) grep -Fxq 'CONFIG_WIRELESS_REDOX_REGDB_VERIFY=y' "$work/$profile.kernel" ;;
+        production|production-6g)
+            grep -Fxq 'CONFIG_WIRELESS_REDOX_REGDB_VERIFY=y' "$work/$profile.kernel"
+            grep -Fxq 'CONFIG_FILE_LOCKING=y' "$work/$profile.kernel" ;;
         *) require_no_match -Eq '^CONFIG_WIRELESS_REDOX_REGDB_VERIFY=[ym]$' "$work/$profile.kernel" ;;
     esac
 done

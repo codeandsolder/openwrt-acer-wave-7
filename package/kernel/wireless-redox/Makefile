@@ -3,20 +3,22 @@
 include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
+include $(TOPDIR)/package/kernel/wireless-redox/source.mk
+
 PKG_NAME:=wireless-redox
-PKG_VERSION:=20261207~a6df971
+PKG_VERSION:=$(WIRELESS_REDOX_VERSION)
 PKG_RELEASE:=1
-PKG_SOURCE_VERSION:=a6df971965e3eafb14bf5844dedac7af622bfcf7
-PKG_SOURCE_URL:=https://codeload.github.com/codeandsolder/wireless-redox/tar.gz/$(PKG_SOURCE_VERSION)?
-PKG_SOURCE:=$(PKG_NAME)-$(PKG_SOURCE_VERSION).tar.gz
-PKG_HASH:=8ab89451221de846c20ea1503f9bc39d58375108c5a50afaaff29ae455398942
+PKG_SOURCE_VERSION:=$(WIRELESS_REDOX_SOURCE_VERSION)
+PKG_SOURCE_URL:=$(WIRELESS_REDOX_SOURCE_URL)
+PKG_SOURCE:=$(WIRELESS_REDOX_SOURCE_FILE)
+PKG_HASH:=$(WIRELESS_REDOX_SOURCE_HASH)
 PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(PKG_NAME)-$(PKG_SOURCE_VERSION)
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=LICENSE
 PKG_BUILD_PARALLEL:=1
 NATIVE_GENL_PATCH:=$(TOPDIR)/target/linux/qualcommbe/patches-6.18/0508-netlink-native-family-dispatch-and-socket-cookie.patch
 WAVE7_FIRMWARE_PINS:=$(TOPDIR)/scripts/wave7
-PKG_FILE_DEPENDS:=$(NATIVE_GENL_PATCH) $(WAVE7_FIRMWARE_PINS)/firmware.sha256 \
+PKG_FILE_DEPENDS:=$(TOPDIR)/package/kernel/wireless-redox/source.mk $(NATIVE_GENL_PATCH) $(WAVE7_FIRMWARE_PINS)/firmware.sha256 \
   $(WAVE7_FIRMWARE_PINS)/firmware-6ghz.sha256 $(WAVE7_FIRMWARE_PINS)/diagnostic-firmware.sha256 \
   $(WAVE7_FIRMWARE_PINS)/stage-firmware.sh \
   $(WAVE7_FIRMWARE_PINS)/host/check-native-regdb-kernel.sh
@@ -57,8 +59,8 @@ endef
 define KernelPackage/wireless-redox-ath12k
   $(call KernelPackage/wireless-redox/Default)
   TITLE:=Native Rust Wave7 wireless driver
-  DEPENDS+=@TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native @!TARGET_MULTI_PROFILE +kmod-qrtr-smd +kmod-qrtr-mhi +kmod-crypto-cmac +wireless-regdb
-  KCONFIG:=CONFIG_WIRELESS_REDOX_REGDB_VERIFY=y
+  DEPENDS+=@TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native @!TARGET_MULTI_PROFILE +kmod-qrtr-smd +kmod-qrtr-mhi +kmod-crypto-cmac +wireless-regdb +wireless-dfs-store
+  KCONFIG:=CONFIG_WIRELESS_REDOX_REGDB_VERIFY=y CONFIG_FILE_LOCKING=y
   CONFLICTS+=kmod-wireless-redox-qualification
   FILES:=$(PKG_BUILD_DIR)/kernel/production/ath12k/wireless_ath12k_native.ko
 endef

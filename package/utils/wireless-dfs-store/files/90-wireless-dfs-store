@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[ "$DEVNAME" = wireless-redox-dfs ] || return 0
+case "$ACTION" in
+	add)
+		/etc/init.d/wireless-dfs-store enabled && /etc/init.d/wireless-dfs-store start
+		;;
+	remove)
+		# A replacement registration can race a delayed remove event.
+		[ -c /dev/wireless-redox-dfs ] || /etc/init.d/wireless-dfs-store stop
+		;;
+esac
