@@ -88,48 +88,18 @@ a real module build, firmware boot, or RF qualification. Do not deploy
 until the physical recovery/DMA-fence and module owners have qualified
 the required prerequisites.
 
-## Real artifact regression
+## Common artifact verification
 
-The image extractor can be checked without building a substitute driver:
+The independently published [image attestation tools](image-attestation.md)
+are now on OpenWrt main, with the canonical stock upgrade identity.
+Use the same tools for the native profile. The production gate additionally
+checks native module identity, exclusive ownership and the calibrated RF
+path. Do not treat historical RAM symbol fixtures as release witnesses.
 
-```sh
-scripts/wave7/host/tests/test-wave7-sysupgrade-extraction.sh \
-    "$KNOWN_STOCK_SYSUPGRADE" "$HOST_TOOLS" "$SCRATCH"
-```
-
-The test repacks unchanged real stock FIT/SquashFS payloads with canonical
-board metadata and checks the extractor, native exclusion and six rejection
-paths. It is not a production image result. The production gate independently
-compares the emitted FIT against the normal-build kernel and DTB.
-
-The actual package-metadata/Kconfig merge retains the required built-in
-crypto providers and modular CMAC. The minimal native profile's merged
-kernel input fingerprint is 5fc5d8fb707555df0b924c00e511e011, distinct
-from the previously built diagnostic kernel's acea0c779303a41aeb9f3d5638d8f074:
-do not reuse that diagnostic kernel ABI for production.
-
-
-The paired RAM/NAND regression uses retained real OpenWrt 6.18.60 images:
-
-```sh
-scripts/wave7/host/tests/test-wave7-ram-fit.sh \
-    "$KNOWN_STOCK_SYSUPGRADE" "$KNOWN_STOCK_RAM_FIT" "$HOST_TOOLS" \
-    0xeceb64 12464784 "$SCRATCH"
-```
-
-These offsets are the observed embedded archive range for the exact
-2026-11-19 prod-integrated 0fbc2cc77b RAM FIT (SHA-256
-baea1a6ad2d8fe23639e30c768c3f9ad127f905038a3728462bacd1203110b6e).
-The historical debug ELF was removed; the regression constructs only a
-symbol fixture from the real binary and this independently observed
-range. Production must use the actual independently linked ELF.
-A separate real ARM64 6.18.64 diagnostic ELF test matched GNU OpenWrt
-objcopy output and extracted exactly the 512-byte kernel initramfs
-witness. The paired real images matched 1,046 common entries and ten
-declared RAM-only entries. Thirteen RAM rejection cases exercise image
-alignment/padding, ELF identity and symbol bounds, compressed archive
-and newc corruption, duplicate/unsafe paths, file bytes, permissions,
-symlink destinations and missing/extra entries.
+The actual package-metadata/Kconfig merge retains built-in CCM/GCM and
+related crypto providers, with modular CMAC. The native kernel ABI must
+be derived from the final configuration; the previous diagnostic ABI
+cannot substitute for it.
 
 ## Physical RF selection
 
@@ -195,103 +165,18 @@ build or physical RF operation is claimed.
 
 ## Signed regulatory database
 
-The native regulatory adapter verifies the upstream detached PKCS#7
-signature using the target kernel's regulatory trust anchors before
-registering nl80211. Ship the original released database and signature,
-rather than regenerating regulatory.db from db.txt. The ordinary
-wireless-regdb APK now carries both original files for all image profiles.
-The production-only Kconfig selector enables the required built-in
-verification primitives without enabling C cfg80211/mac80211. The package
-compile checks the resolved kernel config and actual GPL symbol export.
+The original upstream signed regulatory database, detached signature,
+native-only kernel verification selector and real package/rebuild
+regressions are published independently on OpenWrt main. See
+[signed-regulatory-database.md](signed-regulatory-database.md).
+The native package explicitly selects the verification provider, depends
+on wireless-regdb and tracks its kernel-preflight helper as a build
+input. Both the actual kernel exports and the module imports must
+resolve. The production acceptance checks the exact released pair
+against the target anchors and installed image files.
 
-The release gate verifies each actual signed APK with the build public key
-installed in the emitted image, checks the database APK against the pinned
-upstream archive and installed package version, and verifies its detached
-signature against the target kernel's exact regulatory certificates.
-The paired RAM/NAND file identity check covers both database files.
-
-### Signed data receipt — 2026-12-08
-
-The original 2026.09.03 archive matches the recipe's SHA-256
-b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf58d.
-The released database and signature hashes are respectively
-7e236caecd939c8ec98be4870bf30422f28ffef2565a38aaaa2d9ddabd0c2641 and
-50332f0db09b8bcc719235ec4985c27377f2cc2f42abb7b5dcf951866c5a888a.
-They exactly match the native adapter's real release fixture. The target
-kernel's wens certificate verifies the detached signature, without any
-additional trust authority. The actual OpenWrt package compile produced
-wireless-regdb-2026.09.03-r2.apk. Two clean rebuilds, including explicit
-removal of the first output and a second apk mkpkg invocation, produced
-byte-identical signed APKs using the same build key. Both verified.
-The real isolated APK installation and five negative cases passed:
-
-    scripts/wave7/host/tests/test-wave7-regdb-apk.sh \
-        "$OPENWRT" "$KERNEL" "$REGDB_APK" "$LIBC_APK" "$LIBGCC_APK" "$SCRATCH"
-
-The cases reject a modified database, absent signature, symlink signature,
-mismatched image APK trust key and wrong kernel regulatory certificate.
-The actual resolved native kernel Kconfig enables all twelve required
-built-in primitives. Stock and diagnostic package metadata do not select
-the native-only verification feature. The earlier merged ABI fingerprint
-above predates this signed-data feature and must not be used for it.
-
-The obsolete downstream db.txt patch that removed NO-IR from the
-world domain on channels 36–48 is intentionally removed. The signed
-upstream release is authoritative in both image profiles; configure
-the actual regulatory country for AP operation. The old unsigned
-database policy is no longer built or retained.
-
-For external toolchain kernel builds, use the actual OpenWrt
-KERNEL_MAKE command and its resolved TARGET_PATH. The raw external
-toolchain bin directory precedes the staged SDK wrappers. Do not pass
-the staged userspace GCC wrapper as KERNEL_CC: it prepends libc/UAPI
-headers and breaks kernel header resolution despite -nostdinc.
-The managed cache invocation with the real compiler remains required.
-The actual Wave7 external-toolchain rules resolve KERNEL_CC to the
-managed client and raw AArch64 GCC. A focused real ARM64 compile of a
-Linux offsetof assertion failed with the SDK wrapper and passed
-with the underlying compiler, and the isolated corrected target build
-passed the former devicetable-offsets preparation failure.
-
-The real APK regression also independently signs a copy of the actual
-package with a different temporary ECDSA key, verifies it using that
-foreign public key, and removes all signatures from a second copy.
-The production signature gate rejects both derived packages, including
-a multi-APK request where a valid package follows the invalid one.
-Eight negative cases now pass in total.
-
-The exact APK and regdb checks also reject symlinked image trust
-and firmware parent directories (even when the redirected bytes are
-otherwise correct). APK architecture must be the actual v3 noarch value.
-The real signed package regression passes ten negative cases.
-
-### Target kernel and rebuild receipt — 2026-12-08
-
-The actual Qualcomm OpenWrt 6.18.64 target Makefile, with its native
-package metadata-derived kernel configuration and the existing managed
-compiler cache, completed `Image modules` in an isolated reflink of the
-prepared target tree. The staged SDK compiler wrapper injects userspace
-includes and is not appropriate for Kbuild; the real target Makefile
-selects the underlying cross-GCC. No local cache or substitute compiler
-was used. The selector patch applied without fuzz. The full kernel exports
-`verify_pkcs7_signature`, `keyring_alloc`, `key_create_or_update` and
-`key_put`; the real wireless-redox signed-regdb test composite from
-`4233289823f4366c8ce55e9d867fbe3e60baf955` links and imports all four.
-Vermagic: `6.18.64 SMP mod_unload aarch64`.
-
-- Kernel config SHA-256: `fb1e740057f8b0e2bba66b4f37312c7f387d3866c9c14d67459fae177a57942c`
-- Module.symvers SHA-256: `6909ebab39f1b1164cc11d5678fa1a17640285d237115b1c2d9068e23b2884f5`
-- Image SHA-256: `e9d78a04c550a9e1d933cb46767d0de3ea264d434807c5548d3a5394f1f32329`
-- Test module SHA-256: `d3f366bf61e47758a30388663f6f54c27c12404ff99f2048b45c78a4ecee11d6`
-
-This is a full target kernel and diagnostic regulatory module link,
-not an actual native production APK or physical radio test.
-
-The new rebuild helper was exercised with the real signed
-wireless-regdb-2026.09.03-r2 APK. Both clean rounds ran `apk mkpkg`;
-the three files had SHA-256
-`39d2454c5d2665c9d0abd899ff0e579e9bb4e6204a44e1c9052d85b2ca6bbe59`
-using the same temporary build key, and all three signatures verified.
-Missing compile log, changed source digest, hardlinked rebuild outputs
-and changed APK bytes were each rejected. Temporary build artifacts and
-keys were removed after qualification.
+The actual ARM64 native-configured kernel and the signed-regdb test
+composite linked successfully on 2026-12-08; stock-profile package
+installation and all fourteen signed-data/rebuild negatives also pass.
+See wireless-redox #272 for detailed hashes and receipts. These are
+independent prerequisites, not evidence of physical production startup.
