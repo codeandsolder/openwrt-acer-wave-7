@@ -26,7 +26,10 @@ metadata conflicts with cfg80211/mac80211 and the qualification APK;
 simultaneous diagnostic/physical package builds are rejected. Multi-profile
 production builds are not supported because the radio stacks cannot coexist
 in the same kernel configuration. The production profile is not enabled by
-default for multi-profile builds.
+default for multi-profile builds. The image profile is distinct from the
+physical board ABI: both profiles use sysupgrade-acer_wave7 and exactly
+one supported device acer,wave7. The actual Wave7 upgrader and vendor
+OTA packer require that archive identity.
 
 Use the version-matched OpenWrt Rust toolchain, the real target kernel and
 its complete Module.symvers, and the managed compiler configuration. Follow
@@ -44,9 +47,16 @@ Before the production profile can be published, repin the source commit
 and SHA-256 archive hash to a validated concrete module from wireless-redox
 #355, not a work-in-progress branch. Build the production APK twice from
 clean package output, retain the two managed build receipts, and validate
-the exact APK, kernel ABI, target image root, firmware manifest, full
+the exact APK, kernel ABI, emitted NAND sysupgrade image, firmware manifest, full
 module closure and actual userspace APKs using the wireless-redox #272
 `scripts/target-kbuild-qualification.sh wave7-production-package` gate.
+That gate extracts the actual NAND tar, verifies its board metadata,
+FIT CRC32/SHA1, exact normal-build kernel binary and DTB, pinned NAND
+boot arguments and SquashFS root revision. A staged root cannot substitute
+for the emitted image. The real extracted root is used for the APK,
+module-closure, firmware and userspace checks. RAM FIT assembly uses the
+same guarded root; separate physical RAM boot qualification is still needed.
+
 
 The profile/Kconfig and structural image-policy tests are not evidence of
 a real module build, firmware boot, or RF qualification. Do not deploy

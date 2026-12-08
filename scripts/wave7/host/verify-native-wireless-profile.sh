@@ -59,6 +59,11 @@ cat "$base" scripts/wave7/native-wireless-production.config > "$work/production.
 "$conf" --defconfig "$work/production.input" -w "$work/production.config" Config.in
 grep -Fxq 'CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native=y' "$work/production.config"
 grep -Fxq 'CONFIG_TARGET_PROFILE="DEVICE_acer_wave7_native"' "$work/production.config"
+for feature in TARGET_ROOTFS_SQUASHFS TARGET_ROOTFS_INITRAMFS TARGET_INITRAMFS_COMPRESSION_LZMA; do
+    rg -Fxq "CONFIG_$feature=y" "$work/production.config"
+done
+rg -Fxq 'CONFIG_EXTERNAL_CPIO=""' "$work/production.config"
+require_no_match -Eq '^CONFIG_TARGET_PER_DEVICE_ROOTFS=y' "$work/production.config"
 grep -Fxq 'CONFIG_KERNEL_RUST=y' "$work/production.config"
 grep -Fxq 'CONFIG_BUILD_BINDGEN=y' "$work/production.config"
 grep -Fxq 'CONFIG_RUST_TOOLCHAIN_PREBUILT=y' "$work/production.config"

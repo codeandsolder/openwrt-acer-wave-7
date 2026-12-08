@@ -39,7 +39,9 @@ define Device/acer_wave7-common
 	DEVICE_DTS := ipq5332-acer-wave7 ipq5332-acer-wave7-initramfs
 	DEVICE_DTS_CONFIG := config@mi04.1-c2
 	SOC := ipq5332
-	SUPPORTED_DEVICES += acer,wave7
+	# Image profile is not the physical board/upgrade ABI.
+	BOARD_NAME := acer_wave7
+	SUPPORTED_DEVICES := acer,wave7
 	DEVICE_PACKAGES := kmod-dsa-rtl8365mb ethtool phytool
 	KERNEL := verify-wave7-firmware | kernel-bin | lzma | \
 		verify-wave7-bootargs nand | fit lzma $$(KDIR)/image-ipq5332-acer-wave7.dtb
