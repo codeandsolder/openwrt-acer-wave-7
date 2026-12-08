@@ -193,6 +193,74 @@ payload
 mkdir -p "$etc/wave7"
 cp "$marker" "$etc/wave7/native-radio-policy"
 wave7_native_radio_payload_guard "$etc/wave7/native-radio-policy" "$etc" "$release" "$module"
+# Exercise the exact post-mount preinit gate against the same physical
+# identity and payload fixtures. Readiness is published only on success.
+watch="$base/lib/preinit/05_wave7_firstboot_watchdog"
+eval "$(sed -n '/^wave7_firstboot_nand_root_ready() {/,/^}/p' "$watch")"
+# Feed mount evidence through the real NAND predicate without root access.
+mkdir -p "$sys/class/block/ubiblock0_2"
+printf '254:2\n' > "$sys/class/block/ubiblock0_2/dev"
+printf 'root=/dev/ram0 root=/dev/ubiblock0_2\n' > "$work/cmdline"
+cat > "$work/mountinfo" <<'MOUNTS'
+27 24 254:2 / /rom ro,relatime - squashfs /dev/root ro
+28 24 0:19 / /overlay rw,relatime - ubifs ubi1:openwrt_data rw
+MOUNTS
+wave7_native_boot_selected=1
+wave7_firstboot_nand_root_ready "$work/cmdline" "$sys" "$work/mountinfo"
+printf 'root=/dev/ubiblock0_2 root=/dev/ram0\n' > "$work/ram-cmdline"
+wave7_firstboot_nand_root_ready "$work/ram-cmdline" "$sys" "$work/no-mountinfo"
+printf 'root=/unexpected\n' > "$work/invalid-cmdline"
+reject wave7_firstboot_nand_root_ready "$work/invalid-cmdline" "$sys" "$work/mountinfo"
+sed 's/254:2/254:3/' "$work/mountinfo" > "$work/wrong-root"
+reject wave7_firstboot_nand_root_ready "$work/cmdline" "$sys" "$work/wrong-root"
+sed 's/ubi1:openwrt_data/ubi1:rootfs_data/' "$work/mountinfo" > "$work/wrong-root"
+reject wave7_firstboot_nand_root_ready "$work/cmdline" "$sys" "$work/wrong-root"
+# Retain the actual predicate while binding the test's read-only paths.
+eval "$(sed -n '/^wave7_firstboot_nand_root_ready() {/,/^}/p' "$watch" | sed '1s/wave7_firstboot_nand_root_ready/fixture_nand_root_ready/')"
+wave7_firstboot_nand_root_ready() { fixture_nand_root_ready "$work/cmdline" "$sys" "$work/mountinfo"; }
+boot_hook_add() { :; }
+. "$base/lib/preinit/81_wave7_native_payload"
+preinit_receipt="$work/native-preflight-ready"
+preinit_gate() { wave7_firstboot_native_payload_gate "$marker" "$etc" "$release" "$preinit_receipt"; }
+# A not-yet-registered physical provider cannot block early services.
+mv "$sys/class/remoteproc" "$work/saved-remoteproc"
+preinit_gate
+[ -f "$preinit_receipt" ]
+reject wave7_native_radio_preflight "$marker" "$sys" "$etc" "$release"
+[ ! -e "$work/modprobe" ]
+mv "$work/saved-remoteproc" "$sys/class/remoteproc"
+rm "$preinit_receipt"
+printf '%s\n' "$module" > "$etc/modules.d/90-stale"
+reject preinit_gate
+[ ! -e "$preinit_receipt" ]
+rm "$etc/modules.d/90-stale"
+printf changed >> "$work/lib/modules/$release/qrtr.ko"
+reject preinit_gate
+[ ! -e "$preinit_receipt" ]
+cp "$work/rom/lib/modules/$release/qrtr.ko" "$work/lib/modules/$release/"
+mv "$work/mountinfo" "$work/saved-mountinfo"
+reject preinit_gate
+[ ! -e "$preinit_receipt" ]
+mv "$work/saved-mountinfo" "$work/mountinfo"
+mv "$marker" "$work/saved-marker"
+reject preinit_gate
+[ ! -e "$preinit_receipt" ]
+# Stock path never invokes the native gate or creates a native receipt.
+wave7_native_boot_selected=0
+preinit_gate
+[ ! -e "$preinit_receipt" ]
+wave7_native_boot_selected=1
+mv "$work/saved-marker" "$marker"
+preinit_gate
+[ -f "$preinit_receipt" ]
+eval "$(sed -n '/^wave7_firstboot_wait_native_preflight() {/,/^}/p' "$watch")"
+wave7_firstboot_wait_native_preflight "$preinit_receipt"
+rm "$preinit_receipt"
+reject wave7_firstboot_wait_native_preflight "$preinit_receipt"
+ln -s "$marker" "$preinit_receipt"
+reject wave7_firstboot_wait_native_preflight "$preinit_receipt"
+rm "$preinit_receipt"
+wave7_native_boot_selected=0
 # Reject stale live calibration before the sole explicit module load.
 printf '\000\000\000\221' > "$dt/qcn/qcom,board_id"
 reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
@@ -312,6 +380,10 @@ wave7_firstboot_accept_link() { touch "$work/accepted"; return 0; }
 reject wave7_firstboot_stock_accept_link
 [ ! -e "$work/accepted" ]
 mv "$fixture_marker" "$work/saved-policy"
+wave7_native_boot_selected=1
+reject wave7_firstboot_stock_accept_link
+[ ! -e "$work/accepted" ]
+wave7_native_boot_selected=0
 wave7_firstboot_stock_accept_link
 [ -e "$work/accepted" ]
 mv "$work/saved-policy" "$fixture_marker"
@@ -335,12 +407,20 @@ wave7_firstboot_accept_link() {
 reject wave7_firstboot_native_accept_loop
 [ "$attempts" -eq 45 ]
 sh -n "$base/lib/preinit/05_wave7_firstboot_watchdog"
+sh -n "$base/lib/preinit/81_wave7_native_payload"
 sh -n "$base/etc/init.d/wave7-firstboot-failsafe"
 # Image-assembly guard: structural fixtures, not a radio or ELF test.
 image="$work/image"
 guard_image="$repo/scripts/wave7/verify-native-radio-image.sh"
 mkdir -p "$image/etc/wave7" "$image/etc/modules.d" "$image/etc/modules-boot.d" "$image/lib/modules/6.18.64"
 printf '%s\n' 'wireless_ath12k_native separate' > "$image/etc/wave7/native-radio-policy"
+# Use the actual target boot owners in the otherwise structural image.
+for path in lib/functions/wave7-native-radio.sh \
+    lib/preinit/05_wave7_firstboot_watchdog \
+    lib/preinit/81_wave7_native_payload etc/init.d/wave7-firstboot-failsafe; do
+    mkdir -p "$image/$(dirname "$path")"
+    cp "$base/$path" "$image/$path"
+done
 moddir="$image/lib/modules/6.18.64"
 reject "$guard_image" "$image"
 printf 'fixture' > "$moddir/wireless_ath12k_native.ko"
@@ -354,6 +434,19 @@ cp "$work/rom/lib/firmware/regulatory.db"* "$image/lib/firmware/"
 "$guard_image" "$image"
 # The image builder must reject precisely the payload shapes which the
 # actual boot guard cannot use, even before producing either FIT.
+for path in lib/functions/wave7-native-radio.sh \
+    lib/preinit/05_wave7_firstboot_watchdog \
+    lib/preinit/81_wave7_native_payload etc/init.d/wave7-firstboot-failsafe; do
+    mv "$image/$path" "$work/saved-owner"
+    reject "$guard_image" "$image"
+    ln -s "$work/saved-owner" "$image/$path"
+    reject "$guard_image" "$image"
+    rm "$image/$path"
+    cp "$work/saved-owner" "$image/$path"
+    printf changed >> "$image/$path"
+    reject "$guard_image" "$image"
+    mv "$work/saved-owner" "$image/$path"
+done
 mv "$image/lib/firmware/regulatory.db.p7s" "$work/signature"
 reject "$guard_image" "$image"
 mv "$work/signature" "$image/lib/firmware/regulatory.db.p7s"

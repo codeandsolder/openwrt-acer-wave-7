@@ -190,6 +190,9 @@ jobs:
             tools/rust/files
             target/linux/qualcommbe/ipq53xx/base-files/lib/functions/wave7-native-radio.sh
             target/linux/qualcommbe/ipq53xx/base-files/lib/preinit/05_wave7_firstboot_watchdog
+            target/linux/qualcommbe/ipq53xx/base-files/lib/preinit/81_wave7_native_payload
+            package/base-files/files/lib/functions/preinit.sh
+            package/base-files/files/lib/preinit
             target/linux/qualcommbe/ipq53xx/base-files/etc/init.d/wave7-firstboot-failsafe
             config/check-hostcxx.sh
             tools/xxhash/Makefile

@@ -6,10 +6,23 @@ set -eu
 [ "$#" -eq 1 ] || { echo "usage: $0 IMAGE_ROOT" >&2; exit 2; }
 root=$1
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+base="$here/../../target/linux/qualcommbe/ipq53xx/base-files"
 # shellcheck source=/dev/null
-. "$here/../../target/linux/qualcommbe/ipq53xx/base-files/lib/functions/wave7-native-radio.sh"
+. "$base/lib/functions/wave7-native-radio.sh"
 
 fail() { echo "Wave7 native image: $*" >&2; exit 1; }
+
+# The early preflight and independent watchdog must be the exact
+# implementation shipped by the selected target, not a stale overlay
+# or an older role's patched script.
+for path in lib/functions/wave7-native-radio.sh \
+	lib/preinit/05_wave7_firstboot_watchdog \
+	lib/preinit/81_wave7_native_payload etc/init.d/wave7-firstboot-failsafe; do
+	if ! { [ -f "$root/$path" ] && [ ! -L "$root/$path" ] &&
+		cmp -s "$base/$path" "$root/$path"; }; then
+		fail "image boot owner differs from source: $path"
+	fi
+done
 
 policy=$(wave7_native_radio_policy "$root/etc/wave7/native-radio-policy") ||
 	fail "missing or invalid immutable radio policy"

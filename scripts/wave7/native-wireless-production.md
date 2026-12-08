@@ -217,3 +217,34 @@ module and builtin metadata, extra/missing/symlinked module entries,
 changed regulatory data/signature and each higher-priority lookup
 location before any modprobe attempt. Image guard negatives cover
 missing signature, nonregular module and regulatory override.
+
+## Pre-service payload gate
+
+NAND preinit must validate the live payload before the ordinary
+procd/kmodloader autoload, not just at the delayed native insertion.
+The immutable native selection is latched at the original 05 watchdog
+hook before pivoting. The 81 native payload hook runs after the complete
+80 mount_root and config-restore operation, before 82 board config
+generation; initramfs has its own registered path. It checks the
+selected root, module closure, regulatory pair and no competing
+autoload. It deliberately does not require remoteproc registration
+or powered hardware at this stage. The delayed native worker waits for
+a volatile preflight receipt, repeats payload checks and verifies the
+actual offline physical owners and RF firmware before insertion.
+A failed mount or missing /rom marker cannot fall back to stock LAN
+acceptance. The original independent 120-second watchdog remains armed
+if the early hook stalls or fails; it is not blocked by payload checks.
+Root validation and bootfail commit now use the effective last root=
+argument, consistently with the policy marker selection.
+
+The exact four boot-owner scripts (helper, 05 watchdog, 81 payload
+hook, late failsafe) are compared to their source by the common native
+image guard; the package verifier calls this same guard.
+Both actual preinit hook order paths and the focused boot/image tests
+pass, including missing/wrong root, stale autoload/module, missing
+lower marker, no premature preflight receipt, not-yet-registered
+remoteproc, and missing/changed/symlinked boot scripts. On the real
+restored stock Wave7, 2026-12-08 09:51 Warsaw, the effective root is
+/dev/ubiblock0_2, /rom is SquashFS 254:0 and /overlay is the dedicated
+ubi1:openwrt_data UBIFS; the updated NAND predicate passed using
+target BusyBox. No hardware writes. This is not a native boot result.

@@ -2,14 +2,18 @@
 # Wave7 native radio boot qualification. Only the explicit production
 # package may install the immutable image policy marker. Readiness is
 # read-only; startup performs exactly one explicit module insertion.
-wave7_native_radio_marker_for_cmdline() {
+wave7_native_radio_root_for_cmdline() {
 	# Linux uses the last root= argument, including a board DT override
 	# of an earlier bootloader value.
-	local root
-	root=$(printf '%s\n' "$1" | awk '{
+	printf '%s\n' "$1" | awk '{
 		for (i = 1; i <= NF; i++)
 			if ($i ~ /^root=/) root = substr($i, 6)
-	} END { print root }') || return 1
+	} END { print root }'
+}
+
+wave7_native_radio_marker_for_cmdline() {
+	local root
+	root=$(wave7_native_radio_root_for_cmdline "$1") || return 1
 	# The persistent overlay must not select a different module than the
 	# immutable image. The initramfs has no separate /rom.
 	case "$root" in
@@ -357,6 +361,28 @@ wave7_native_radio_payload_guard() (
 	wave7_native_radio_regdb_match "$lower/lib/firmware" "$live/lib/firmware" "$release"
 )
 
+# Shared payload preflight: before procd sees merged autoload lists
+# and again just before the only native module insertion. This early
+# check must not require physical providers that initialize later.
+wave7_native_radio_preflight_payload() {
+	local marker="$1" etc="$2" release="$3" policy module
+	policy=$(wave7_native_radio_policy "$marker") || { echo "invalid native module policy"; return 1; }
+	module=${policy% *}
+	wave7_native_radio_no_autoload "$etc" || { echo "unexpected wireless autoload"; return 1; }
+	wave7_native_radio_payload_guard "$marker" "$etc" "$release" "$module"
+}
+
+wave7_native_radio_preflight() {
+	local marker="$1" sys="$2" etc="$3" release="$4" policy module layout
+	policy=$(wave7_native_radio_policy "$marker") || return 1
+	module=${policy% *}
+	layout=${policy##* }
+	wave7_native_radio_preflight_payload "$marker" "$etc" "$release" || return 1
+	wave7_native_radio_check "$sys" "$module" offline "$layout" ||
+		{ echo "native offline policy failed"; return 1; }
+	wave7_native_radio_firmware_guard "$marker" "$sys" "${etc%/etc}/lib/firmware" "$release"
+}
+
 # The hard watchdog is independent of this worker. No retry of a failed
 # module insertion, no device unbind or remoteproc state writes.
 wave7_native_radio_start() {
@@ -364,12 +390,9 @@ wave7_native_radio_start() {
 	policy=$(wave7_native_radio_policy "$marker") || { echo "invalid native module policy"; return 1; }
 	module=${policy% *}
 	layout=${policy##* }
-	wave7_native_radio_no_autoload "$etc" || { echo "unexpected wireless autoload"; return 1; }
-	wave7_native_radio_check "$sys" "$module" offline "$layout" || return 1
 	local release
 	release=$(uname -r) || return 1
-	wave7_native_radio_payload_guard "$marker" "$etc" "$release" "$module" || return 1
-	wave7_native_radio_firmware_guard "$marker" "$sys" "${etc%/etc}/lib/firmware" "$release" || return 1
+	wave7_native_radio_preflight "$marker" "$sys" "$etc" "$release" || return 1
 	touch "$receipt" || return 1
 	printf 'ABOUT_TO_MODPROBE %s\n' "$module"
 	modprobe "$module" > "$output" 2>&1 || { echo "native modprobe failed"; return 1; }
