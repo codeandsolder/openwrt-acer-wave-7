@@ -269,7 +269,8 @@ wave7_native_radio_verify_firmware() (
 	[ -z "$nonregular" ] || { echo "nonregular live firmware entry"; return 1; }
 	expected=$(printf '%s\n' "$pins" | awk '{print $2}' | LC_ALL=C sort) || return 1
 	cd "$firmware/ath12k" || return 1
-	actual=$(find . -type f -print | sed 's@^./@@' | LC_ALL=C sort) || return 1
+	actual=$(find . -type f -print) || return 1
+	actual=$(printf '%s\n' "$actual" | sed 's@^./@@' | LC_ALL=C sort) || return 1
 	[ "$actual" = "$expected" ] || { echo "live firmware file set mismatch"; return 1; }
 	printf '%s\n' "$pins" | sha256sum -c - >/dev/null ||
 		{ echo "live firmware checksum mismatch"; return 1; }
@@ -285,6 +286,77 @@ wave7_native_radio_firmware_guard() {
 	printf 'Verified live %s firmware and calibration\n' "$band"
 }
 
+# The module loader resolves names in the live /lib/modules/<release>
+# tree. Compare the whole current-release closure to the immutable NAND
+# image: same release string alone does not establish ABI or file identity.
+# Initramfs has no independent lower root; the emitted artifact was
+# attested at build time and its local tree must still have valid shape.
+wave7_native_radio_module_inventory() (
+	local tree="$1" files
+	[ -d "$tree" ] && [ ! -L "$tree" ] || return 1
+	cd "$tree" || return 1
+	files=$(find . ! -type d ! -type f -print) || return 1
+	[ -z "$files" ] || return 1
+	files=$(find . -type f -print) || return 1
+	[ -n "$files" ] || return 1
+	printf '%s\n' "$files" | LC_ALL=C sort
+)
+
+wave7_native_radio_modules_match() (
+	local lower="$1" live="$2" expected actual path
+	expected=$(wave7_native_radio_module_inventory "$lower") ||
+		{ echo "invalid image kernel module tree"; return 1; }
+	[ "$lower" != "$live" ] || return 0
+	actual=$(wave7_native_radio_module_inventory "$live") ||
+		{ echo "invalid live kernel module tree"; return 1; }
+	[ "$actual" = "$expected" ] ||
+		{ echo "live kernel module inventory differs"; return 1; }
+	# Module paths cannot contain newlines in a real OpenWrt package.
+	while IFS= read -r path; do
+		if ! { [ -f "$live/$path" ] && [ ! -L "$live/$path" ] &&
+			cmp -s "$lower/$path" "$live/$path"; }; then
+			echo "live kernel module differs: $path"
+			return 1
+		fi
+	done <<EOF
+$expected
+EOF
+)
+
+# A valid old signature is not the selected image's regulatory database.
+# Reject raw higher-priority regulatory files as well as a mismatched
+# pair. The native kernel independently authenticates the selected pair.
+wave7_native_radio_regdb_match() (
+	local lower="$1" live="$2" release="$3" name dir
+	for name in regulatory.db regulatory.db.p7s; do
+		for dir in "updates/$release" updates "$release"; do
+			[ ! -e "$live/$dir/$name" ] && [ ! -L "$live/$dir/$name" ] ||
+				{ echo "higher-priority regulatory file: $dir/$name"; return 1; }
+		done
+		if ! { [ -s "$lower/$name" ] && [ ! -L "$lower/$name" ] &&
+			[ -s "$live/$name" ] && [ ! -L "$live/$name" ] &&
+			cmp -s "$lower/$name" "$live/$name"; }; then
+			echo "live regulatory file differs: $name"
+			return 1
+		fi
+	done
+)
+
+wave7_native_radio_payload_guard() (
+	local marker="$1" etc="$2" release="$3" module="$4" lower live dir
+	lower=${marker%/etc/wave7/native-radio-policy}
+	live=${etc%/etc}
+	[ "$lower" != "$marker" ] && [ "$live" != "$etc" ] || return 1
+	for dir in lib lib/modules lib/firmware; do
+		[ -d "$lower/$dir" ] && [ ! -L "$lower/$dir" ] &&
+			[ -d "$live/$dir" ] && [ ! -L "$live/$dir" ] || return 1
+	done
+	[ -s "$lower/lib/modules/$release/$module.ko" ] &&
+		[ ! -L "$lower/lib/modules/$release/$module.ko" ] || return 1
+	wave7_native_radio_modules_match "$lower/lib/modules/$release" "$live/lib/modules/$release" || return 1
+	wave7_native_radio_regdb_match "$lower/lib/firmware" "$live/lib/firmware" "$release"
+)
+
 # The hard watchdog is independent of this worker. No retry of a failed
 # module insertion, no device unbind or remoteproc state writes.
 wave7_native_radio_start() {
@@ -294,7 +366,10 @@ wave7_native_radio_start() {
 	layout=${policy##* }
 	wave7_native_radio_no_autoload "$etc" || { echo "unexpected wireless autoload"; return 1; }
 	wave7_native_radio_check "$sys" "$module" offline "$layout" || return 1
-	wave7_native_radio_firmware_guard "$marker" "$sys" "${etc%/etc}/lib/firmware" "$(uname -r)" || return 1
+	local release
+	release=$(uname -r) || return 1
+	wave7_native_radio_payload_guard "$marker" "$etc" "$release" "$module" || return 1
+	wave7_native_radio_firmware_guard "$marker" "$sys" "${etc%/etc}/lib/firmware" "$release" || return 1
 	touch "$receipt" || return 1
 	printf 'ABOUT_TO_MODPROBE %s\n' "$module"
 	modprobe "$module" > "$output" 2>&1 || { echo "native modprobe failed"; return 1; }

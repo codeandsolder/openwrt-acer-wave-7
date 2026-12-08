@@ -11,7 +11,8 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 sys="$work/sys"
 etc="$work/etc"
-marker="$work/native-radio-policy"
+marker="$work/rom/etc/wave7/native-radio-policy"
+mkdir -p "$(dirname "$marker")"
 module=wireless_ath12k_fixture_native
 fixture_module=$module
 mkdir -p "$sys/bus/platform/devices" "$sys/class/remoteproc" "$sys/module" "$sys/devices" "$sys/firmware/devicetree/base/soc@0" "$etc/modules.d" "$etc/modules-boot.d"
@@ -38,10 +39,19 @@ mkdir -p "$sys/module/firmware_class/parameters" "$work/lib/firmware/ath12k/QCN6
 firmware="$work/lib/firmware"
 bdf=QCN6432/hw1.0/board.bin
 printf '5 GHz fixture' > "$firmware/ath12k/$bdf"
-(cd "$firmware/ath12k" && sha256sum "$bdf") > "$work/native-radio-firmware-5g.sha256"
+(cd "$firmware/ath12k" && sha256sum "$bdf") > "${marker%/*}/native-radio-firmware-5g.sha256"
 printf '6 GHz fixture' > "$firmware/ath12k/$bdf"
-(cd "$firmware/ath12k" && sha256sum "$bdf") > "$work/native-radio-firmware-6g.sha256"
+(cd "$firmware/ath12k" && sha256sum "$bdf") > "${marker%/*}/native-radio-firmware-6g.sha256"
 printf '5 GHz fixture' > "$firmware/ath12k/$bdf"
+release=$(uname -r)
+mkdir -p "$work/rom/lib/modules/$release" "$work/lib/modules/$release" "$work/rom/lib/firmware"
+printf 'native module fixture' > "$work/rom/lib/modules/$release/$module.ko"
+printf 'transport fixture' > "$work/rom/lib/modules/$release/qrtr.ko"
+printf 'builtin fixture' > "$work/rom/lib/modules/$release/modules.builtin"
+cp "$work/rom/lib/modules/$release/"* "$work/lib/modules/$release/"
+printf 'regulatory fixture' > "$work/rom/lib/firmware/regulatory.db"
+printf 'signature fixture' > "$work/rom/lib/firmware/regulatory.db.p7s"
+cp "$work/rom/lib/firmware/regulatory.db"* "$firmware/"
 cp "$pd1/phandle" "$dt/ipq/qcom,rproc"
 cp "$pd2/phandle" "$dt/qcn/qcom,rproc"
 # Deliberately nonconsecutive, reordered numbers, and unrelated processor.
@@ -146,6 +156,43 @@ printf 'wireless_production_test separate\n' > "$marker"
 reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
 [ ! -e "$work/attempted" ] && [ ! -e "$work/modprobe" ]
 printf '%s separate\n' "$module" > "$marker"
+# A matching release and policy do not authorize a shadowed module,
+# dependency, or regulatory pair. Every rejection precedes modprobe.
+payload() { wave7_native_radio_payload_guard "$marker" "$etc" "$release" "$module"; }
+payload
+for file in "$module.ko" qrtr.ko modules.builtin; do
+    printf changed >> "$work/lib/modules/$release/$file"
+    reject payload
+    reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+    cp "$work/rom/lib/modules/$release/$file" "$work/lib/modules/$release/$file"
+done
+printf extra > "$work/lib/modules/$release/extra.ko"
+reject payload
+rm "$work/lib/modules/$release/extra.ko"
+rm "$work/lib/modules/$release/qrtr.ko"
+reject payload
+ln -s "$work/rom/lib/modules/$release/qrtr.ko" "$work/lib/modules/$release/qrtr.ko"
+reject payload
+rm "$work/lib/modules/$release/qrtr.ko"
+cp "$work/rom/lib/modules/$release/qrtr.ko" "$work/lib/modules/$release/"
+for name in regulatory.db regulatory.db.p7s; do
+    printf changed >> "$firmware/$name"
+    reject payload
+    reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+    cp "$work/rom/lib/firmware/$name" "$firmware/$name"
+    for dir in "updates/$release" updates "$release"; do
+        mkdir -p "$firmware/$dir"
+        cp "$firmware/$name" "$firmware/$dir/$name"
+        reject payload
+        rm "$firmware/$dir/$name"
+    done
+done
+payload
+[ ! -e "$work/attempted" ] && [ ! -e "$work/modprobe" ]
+# The RAM image compares against its own root, not /rom.
+mkdir -p "$etc/wave7"
+cp "$marker" "$etc/wave7/native-radio-policy"
+wave7_native_radio_payload_guard "$etc/wave7/native-radio-policy" "$etc" "$release" "$module"
 # Reject stale live calibration before the sole explicit module load.
 printf '\000\000\000\221' > "$dt/qcn/qcom,board_id"
 reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
@@ -301,7 +348,22 @@ reject "$guard_image" "$image"
 for band in 5g 6g; do
     "$repo/scripts/wave7/stage-firmware.sh" manifest "$band" > "$image/etc/wave7/native-radio-firmware-$band.sha256"
 done
+reject "$guard_image" "$image"
+mkdir -p "$image/lib/firmware"
+cp "$work/rom/lib/firmware/regulatory.db"* "$image/lib/firmware/"
 "$guard_image" "$image"
+# The image builder must reject precisely the payload shapes which the
+# actual boot guard cannot use, even before producing either FIT.
+mv "$image/lib/firmware/regulatory.db.p7s" "$work/signature"
+reject "$guard_image" "$image"
+mv "$work/signature" "$image/lib/firmware/regulatory.db.p7s"
+ln -s wireless_ath12k_native.ko "$moddir/qrtr.ko"
+reject "$guard_image" "$image"
+rm "$moddir/qrtr.ko"
+mkdir "$image/lib/firmware/updates"
+cp "$image/lib/firmware/regulatory.db" "$image/lib/firmware/updates/"
+reject "$guard_image" "$image"
+rm "$image/lib/firmware/updates/regulatory.db"
 printf 'changed\n' >> "$image/etc/wave7/native-radio-firmware-6g.sha256"
 reject "$guard_image" "$image"
 "$repo/scripts/wave7/stage-firmware.sh" manifest 6g > "$image/etc/wave7/native-radio-firmware-6g.sha256"

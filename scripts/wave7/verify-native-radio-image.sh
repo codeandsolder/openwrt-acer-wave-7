@@ -30,6 +30,10 @@ done
 set -- "$root/lib/modules/"*/wireless_ath12k_native.ko
 [ "$#" -eq 1 ] && [ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] ||
 	fail "expected exactly one physical native module"
+release_dir=${1%/*}
+release=${release_dir##*/}
+wave7_native_radio_payload_guard "$root/etc/wave7/native-radio-policy" "$root/etc" "$release" wireless_ath12k_native ||
+	fail "unusable native module closure or regulatory pair"
 find "$root/lib/modules" -name '*.ko*' -exec sh -c '
 	expected=$1
 	shift

@@ -184,3 +184,36 @@ composite linked successfully on 2026-12-08; stock-profile package
 installation and all fourteen signed-data/rebuild negatives also pass.
 See wireless-redox #272 for detailed hashes and receipts. These are
 independent prerequisites, not evidence of physical production startup.
+
+## Live payload identity before insertion
+
+On NAND the native policy marker lives in /rom, but the normal
+modprobe and firmware loaders use the live merged filesystem. The
+one-shot worker now compares the entire current kernel-release module
+file inventory and contents against the actual immutable image,
+including the selected module, its transport/crypto dependencies and
+modules.builtin metadata. It refuses missing, extra, changed or
+nonregular module entries. Both regulatory files must also match the
+immutable image exactly, with no higher-priority raw firmware lookup
+override. This is in addition to the selected RF firmware manifest and
+the driver's cryptographic regulatory verification. The RAM image
+has no separate lower root; the build attestation verifies its bytes
+and the startup check verifies local payload shape. Neither check
+modifies the overlay or performs a second module insertion.
+
+The same payload guard is invoked during image assembly, preventing
+either FIT from containing a module tree or regulatory pair that the
+boot worker would reject. The guard checks only the actual selected
+kernel release, not user wireless or network configuration.
+
+Read-only hardware qualification on the restored stock Wave7
+2026-12-08 08:53 Warsaw: revision r0+39019-fd9d5b09c1-ap-dhcp-guard8,
+boot a0a58c7e-3367-47f1-b2ce-6817babc4ff1. All 78 live current-release
+module files exactly matched /rom in 0.52 seconds on target BusyBox.
+The old stock image correctly fails the regulatory pair predicate
+because its detached signature is missing. No router write, lease
+released. Structural regression rejects changed native/transport
+module and builtin metadata, extra/missing/symlinked module entries,
+changed regulatory data/signature and each higher-priority lookup
+location before any modprobe attempt. Image guard negatives cover
+missing signature, nonregular module and regulatory override.
