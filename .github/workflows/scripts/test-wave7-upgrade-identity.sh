@@ -44,7 +44,9 @@ $(WORK)/$(PROFILE).bin: $(WORK)/kernel $(WORK)/root
 	$(call Build/sysupgrade-tar)
 MAKE
 # shellcheck source=/dev/null
+# shellcheck disable=SC2034
 RAMFS_COPY_BIN=
+# shellcheck source=/dev/null
 source target/linux/qualcommbe/base-files/lib/upgrade/platform.sh
 for profile in acer_wave7 acer_wave7_native; do
     make --no-print-directory -f "$work/profile.mk" WORK="$work" PROFILE="$profile" all

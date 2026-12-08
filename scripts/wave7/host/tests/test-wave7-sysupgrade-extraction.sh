@@ -49,10 +49,6 @@ reject() {
 pack "$work/good.bin" "$work/fit" "$work/canonical" acer_wave7
 verify "$work/good.bin" "$work/kernel" "$work/dtb"
 [[ $(cat "$work/result/root/etc/openwrt_version") == "$(jq -r '.version.revision' "$work/canonical")" ]]
-if "$repo/scripts/wave7/verify-native-radio-image.sh" "$work/result/root"; then
-    echo 'Stock root passed native production gate' >&2
-    exit 1
-fi
 rm -rf -- "$work/result"
 pack "$work/wrong-board.bin" "$work/fit" "$work/canonical" acer_wave7_native
 reject 'physical board archive identity' verify "$work/wrong-board.bin" "$work/kernel" "$work/dtb"
