@@ -12,7 +12,7 @@ trap 'rm -rf -- "$work"' EXIT
 sys="$work/sys"
 etc="$work/etc"
 marker="$work/native-radio-policy"
-module=wireless_ath12k_fixture
+module=wireless_ath12k_fixture_native
 fixture_module=$module
 mkdir -p "$sys/bus/platform/devices" "$sys/class/remoteproc" "$sys/module" "$sys/devices" "$sys/firmware/devicetree/base/soc@0" "$etc/modules.d" "$etc/modules-boot.d"
 dt="$sys/firmware/devicetree/base/soc@0"
@@ -60,7 +60,7 @@ reject() {
 guard() { wave7_native_radio_guard "$marker" "$sys" "$etc" "$1"; }
 guard offline
 reject guard running
-for bad in ath12k_wifi7 wireless_production_test wireless_genl_probe wireless_native_netdev_test 'wireless_bad name' 'wireless_/path' wireless_; do
+for bad in ath12k_wifi7 wireless_production_test wireless_genl_probe wireless_native_netdev_test wireless_redox_probe wireless_mt7925_probe wireless_unknown 'wireless_bad name' 'wireless_/path' wireless_; do
     printf '%s separate\n' "$bad" > "$marker"
     reject guard offline
 done
@@ -79,12 +79,19 @@ printf 'qrtr\n# %s\n' "$module" > "$etc/modules.d/10-transport"
 guard offline
 printf '%s debug=1\n' "$module" > "$etc/modules-boot.d/20-radio"
 reject guard offline
-printf 'ath12k-wifi7\n' > "$etc/modules-boot.d/20-radio"
-reject guard offline
+for competing in ath12k-wifi7 wireless-redox-probe wireless-mt7925-probe wireless-future-native; do
+    printf '%s\n' "$competing" > "$etc/modules-boot.d/20-radio"
+    reject guard offline
+done
 rm "$etc/modules-boot.d/20-radio"
 mkdir "$sys/module/cfg80211"
 reject guard offline
 rmdir "$sys/module/cfg80211"
+for competing in wireless_redox_probe wireless_mt7925_probe wireless_future_native; do
+    mkdir "$sys/module/$competing"
+    reject guard offline
+    rmdir "$sys/module/$competing"
+done
 mkdir "$sys/module/$module"
 reject guard offline
 rmdir "$sys/module/$module"
@@ -154,6 +161,21 @@ reject guard running
 printf 'Wiphy phy-ipq\nWiphy phy-qcn\nWiphy phy-other\n' > "$work/iw-report"
 reject guard running
 printf 'Wiphy phy-ipq\nWiphy phy-qcn\n' > "$work/iw-report"
+guard running
+# Every projected PHY must belong to exactly one physical radio, and
+# neither radio may publish an extra PHY during this separate layout.
+extra="$sys/devices/ipq/ieee80211/phy-duplicate"
+mkdir "$extra"
+ln -s "$sys/devices/ipq" "$extra/device"
+printf 'phy-duplicate\n' > "$extra/name"
+ln -s "$extra" "$sys/class/ieee80211/phy-duplicate"
+printf 'Wiphy phy-ipq\nWiphy phy-qcn\nWiphy phy-duplicate\n' > "$work/iw-report"
+reject guard running
+rm "$sys/class/ieee80211/phy-duplicate"
+printf 'Wiphy phy-ipq\nWiphy phy-qcn\n' > "$work/iw-report"
+mkdir "$sys/module/wireless_future_native"
+reject guard running
+rmdir "$sys/module/wireless_future_native"
 guard running
 printf 'crashed\n' > "$sys/class/remoteproc/remoteproc3/state"
 reject guard running
@@ -246,14 +268,23 @@ moddir="$image/lib/modules/6.18.64"
 reject "$guard_image" "$image"
 printf 'fixture' > "$moddir/wireless_ath12k_native.ko"
 "$guard_image" "$image"
-for bad in ath12k cfg80211 mac80211 wireless_production_test wireless_genl_probe wireless_redox_probe wireless_mt7925_probe; do
+for bad in ath12k cfg80211 mac80211 wireless_production_test wireless_genl_probe wireless_redox_probe wireless_mt7925_probe wireless_future_native; do
     printf fixture > "$moddir/$bad.ko"
     reject "$guard_image" "$image"
     rm "$moddir/$bad.ko"
 done
+mkdir "$moddir/nested"
+for bad in wireless-future-native ath12k-wifi7 wireless_ath12k_native; do
+    printf fixture > "$moddir/nested/$bad.ko"
+    reject "$guard_image" "$image"
+    rm "$moddir/nested/$bad.ko"
+done
 printf 'fixture' > "$moddir/wireless_ath12k_native.ko.zst"
 reject "$guard_image" "$image"
 rm "$moddir/wireless_ath12k_native.ko.zst"
+mv "$moddir/wireless_ath12k_native.ko" "$moddir/wireless_ath12k_native.ko.zst"
+reject "$guard_image" "$image"
+mv "$moddir/wireless_ath12k_native.ko.zst" "$moddir/wireless_ath12k_native.ko"
 for dir in modules.d modules-boot.d; do
     printf 'wireless-ath12k-native\n' > "$image/etc/$dir/90-bad"
     reject "$guard_image" "$image"

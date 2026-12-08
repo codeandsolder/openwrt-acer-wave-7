@@ -38,7 +38,7 @@ wave7_native_radio_policy() {
 	} < "$marker"
 	case "$module" in
 		''|*[!a-zA-Z0-9_]*|ath|ath12k|ath12k_wifi7|cfg80211|mac80211|*_test|*_probe) return 1 ;;
-		wireless_?*) ;;
+		wireless_?*_native) ;;
 		*) return 1 ;;
 	esac
 	case "$layout" in separate|group) ;; *) return 1 ;; esac
@@ -46,14 +46,14 @@ wave7_native_radio_policy() {
 }
 
 wave7_native_radio_no_autoload() {
-	local etc="$1" module="$2" dir file
+	local etc="$1" dir file
 	for dir in "$etc/modules.d" "$etc/modules-boot.d"; do
 		for file in "$dir/"*; do
 			[ -e "$file" ] || [ -L "$file" ] || continue
 			[ -f "$file" ] && [ -r "$file" ] || return 1
-			awk -v module="$module" '
+			awk '
 				{ name = $1; gsub(/-/, "_", name) }
-				name == module || name ~ /^(ath|ath12k|ath12k_wifi7|cfg80211|mac80211|wireless_production_test|wireless_native_netdev_test|wireless_genl_probe)$/ { bad = 1 }
+				name ~ /^(ath|ath12k|ath12k_wifi7|cfg80211|mac80211)$/ || name ~ /^wireless_/ { bad = 1 }
 				END { exit bad ? 1 : 0 }
 			' "$file" || return 1
 		done
@@ -110,10 +110,16 @@ wave7_native_radio_child() {
 	printf '%s\n' "$found"
 }
 
-wave7_native_radio_no_legacy() {
-	local sys="$1" name
-	for name in ath ath12k ath12k_wifi7 cfg80211 mac80211 wireless_production_test wireless_native_netdev_test wireless_genl_probe; do
+# The native module namespace is exclusive, including future diagnostic
+# or physical modules. Do not maintain a list of today's probe names.
+wave7_native_radio_exclusive() {
+	local sys="$1" module="$2" name path
+	for name in ath ath12k ath12k_wifi7 cfg80211 mac80211; do
 		[ ! -e "$sys/module/$name" ] || return 1
+	done
+	for path in "$sys/module/"wireless_*; do
+		[ -e "$path" ] || continue
+		[ "${path##*/}" = "$module" ] || return 1
 	done
 }
 
@@ -163,7 +169,7 @@ wave7_native_radio_check() {
 	local ipq_phy=0 qcn_phy=0 count=0
 	case "$state" in offline|running) ;; *) return 1 ;; esac
 	case "$layout" in separate|group) ;; *) return 1 ;; esac
-	wave7_native_radio_no_legacy "$sys" || { echo "legacy or diagnostic wireless module loaded"; return 1; }
+	wave7_native_radio_exclusive "$sys" "$module" || { echo "competing wireless module loaded"; return 1; }
 	ipq=$(wave7_native_radio_platform "$sys" qcom,ipq5332-wifi) || { echo "IPQ5332 platform identity not unique"; return 1; }
 	qcn=$(wave7_native_radio_platform "$sys" qcom,qcn6432-wifi) || { echo "QCN6432 platform identity not unique"; return 1; }
 	[ "$ipq" != "$qcn" ] || return 1
@@ -206,8 +212,8 @@ wave7_native_radio_check() {
 	[ "$(printf '%s\n' "$report" | grep -c '^Wiphy ' || :)" -eq "$count" ] || return 1
 	case "$layout" in
 		separate)
-			{ [ "$ipq_phy" -ge 1 ] && [ "$qcn_phy" -ge 1 ]; } ||
-				{ echo "missing wiphy for an original physical radio"; return 1; } ;;
+			{ [ "$ipq_phy" -eq 1 ] && [ "$qcn_phy" -eq 1 ]; } ||
+				{ echo "expected exactly one wiphy for each original physical radio"; return 1; } ;;
 		group)
 			if [ "$count" -ne 1 ] ||
 			   ! printf '%s\n' "$report" | wave7_native_radio_group_report; then
@@ -228,7 +234,7 @@ wave7_native_radio_guard() {
 	policy=$(wave7_native_radio_policy "$marker") || return 1
 	module=${policy% *}
 	layout=${policy##* }
-	wave7_native_radio_no_autoload "$etc" "$module" || return 1
+	wave7_native_radio_no_autoload "$etc" || return 1
 	wave7_native_radio_check "$sys" "$module" "$state" "$layout"
 }
 
@@ -239,7 +245,7 @@ wave7_native_radio_start() {
 	policy=$(wave7_native_radio_policy "$marker") || { echo "invalid native module policy"; return 1; }
 	module=${policy% *}
 	layout=${policy##* }
-	wave7_native_radio_no_autoload "$etc" "$module" || { echo "unexpected wireless autoload"; return 1; }
+	wave7_native_radio_no_autoload "$etc" || { echo "unexpected wireless autoload"; return 1; }
 	wave7_native_radio_check "$sys" "$module" offline "$layout" || return 1
 	touch "$receipt" || return 1
 	printf 'ABOUT_TO_MODPROBE %s\n' "$module"

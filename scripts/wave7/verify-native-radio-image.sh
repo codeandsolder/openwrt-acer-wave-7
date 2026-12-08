@@ -14,27 +14,30 @@ fail() { echo "Wave7 native image: $*" >&2; exit 1; }
 policy=$(wave7_native_radio_policy "$root/etc/wave7/native-radio-policy") ||
 	fail "missing or invalid immutable radio policy"
 [ "$policy" = "wireless_ath12k_native separate" ] || fail "unexpected radio policy: $policy"
-wave7_native_radio_no_autoload "$root/etc" wireless_ath12k_native ||
+wave7_native_radio_no_autoload "$root/etc" ||
 	fail "conflicting wireless autoload"
 
-count=0
-for moddir in "$root/lib/modules/"*; do
-	[ -d "$moddir" ] || continue
-	for module in "$moddir/"*.ko "$moddir/"*.ko.*; do
-		[ -e "$module" ] || [ -L "$module" ] || continue
+# OpenWrt installs the one uncompressed module into the release directory.
+# Inspect the whole module tree, including nested or compressed competitors,
+# and normalize the names the way kmodloader does.
+set -- "$root/lib/modules/"*/wireless_ath12k_native.ko
+[ "$#" -eq 1 ] && [ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] ||
+	fail "expected exactly one physical native module"
+find "$root/lib/modules" -name '*.ko*' -exec sh -c '
+	expected=$1
+	shift
+	for module do
 		name=${module##*/}
 		name=${name%%.ko*}
+		name=$(printf "%s" "$name" | tr "-" "_")
 		case "$name" in
-			wireless_ath12k_native)
-				[ -f "$module" ] && [ ! -L "$module" ] && [ -s "$module" ] ||
-					fail "invalid native module"
-				count=$((count + 1))
-				;;
-			ath|ath12k|ath12k_wifi7|cfg80211|mac80211|wireless_production_test|wireless_native_netdev_test|wireless_genl_probe|wireless_redox_probe|wireless_mt7925_probe)
-				fail "competing module $module"
+			ath|ath12k|ath12k_wifi7|cfg80211|mac80211|wireless_*)
+				[ "$module" = "$expected" ] || {
+					echo "Wave7 native image: competing module $module" >&2
+					exit 1
+				}
 				;;
 		esac
 	done
-done
-[ "$count" -eq 1 ] || fail "expected exactly one physical native module, found $count"
+' sh "$1" {} + || fail "nonexclusive module inventory"
 printf '%s\n' "Wave7 native radio image policy verified"
