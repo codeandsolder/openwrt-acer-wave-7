@@ -50,63 +50,17 @@ revision=$(jq -er '
     .version.revision | select(type=="string" and length>0)
 ' "$out/metadata.json") || fail 'board metadata'
 
-fit="$out/kernel.itb"
-fit_string() { fdtget -t s "$fit" "$1" "$2"; }
-fit_bytes() {
-    # fdtget prints one or two hex digits per byte. Normalize to two;
-    # -t r is not portable across dtc releases and appends a newline.
-    fdtget -t bx "$fit" "$1" "$2" |
-        awk '{for(i=1;i<=NF;i++) printf "%s%s",(length($i)==1 ? "0":""),$i}'
-}
-[[ $(fdtget -l "$fit" /images) == $'kernel-1\nfdt-1' &&
-   $(fdtget -l "$fit" /configurations) == config@mi04.1-c2 &&
-   $(fit_string /configurations default) == config@mi04.1-c2 ]] ||
-    fail 'expected NAND FIT kernel and DTB only'
-configuration=/configurations/config@mi04.1-c2
-[[ $(fit_string "$configuration" kernel) == kernel-1 &&
-   $(fit_string "$configuration" fdt) == fdt-1 ]] || fail 'FIT boot references'
-# No other payload reference, including an external ramdisk or loadables.
-for key in ramdisk loadables; do
-    if fdtget -p "$fit" "$configuration" | rg -Fxq "$key"; then
-        fail "unexpected NAND FIT $key"
-    fi
-done
-knode=/images/kernel-1
-dnode=/images/fdt-1
-[[ $(fit_string "$knode" type) == kernel &&
-   $(fit_string "$knode" os) == linux &&
-   $(fit_string "$knode" arch) == arm64 &&
-   $(fit_string "$knode" compression) == lzma &&
-   $(fdtget -t x "$fit" "$knode" load) == 41000000 &&
-   $(fdtget -t x "$fit" "$knode" entry) == 41000000 &&
-   $(fit_string "$dnode" type) == flat_dt &&
-   $(fit_string "$dnode" arch) == arm64 &&
-   $(fit_string "$dnode" compression) == none ]] ||
-    fail 'FIT boot format'
-fit_bytes "$knode" data | xxd -r -p > "$out/kernel.lzma"
-fit_bytes "$dnode" data | xxd -r -p > "$out/board.dtb"
-check_hashes() {
-    local node=$1 payload=$2 crc sha expected_crc expected_sha
-    [[ $(fit_string "$node/hash-1" algo) == crc32 &&
-       $(fit_string "$node/hash-2" algo) == sha1 ]] || fail 'FIT hash algorithms'
-    crc=$(cksum -a crc32b --untagged "$payload")
-    crc=${crc%% *}
-    expected_crc=$(fit_bytes "$node/hash-1" value)
-    [[ $(printf '%08x' "$crc") == "$expected_crc" ]] || fail "FIT CRC32: $node"
-    sha=$(sha1sum "$payload")
-    expected_sha=$(fit_bytes "$node/hash-2" value)
-    [[ ${sha%% *} == "$expected_sha" ]] || fail "FIT SHA1: $node"
-}
-check_hashes "$knode" "$out/kernel.lzma"
-check_hashes "$dnode" "$out/board.dtb"
-xz --format=lzma --decompress --stdout "$out/kernel.lzma" |
-    cmp - "$kernel" || fail 'FIT kernel differs from normal OpenWrt build'
-cmp "$out/board.dtb" "$dtb" || fail 'FIT DTB differs from normal OpenWrt build'
-"$repo/scripts/wave7/verify-boot-mode-dtb.sh" nand "$out/board.dtb" "$(command -v dtc)"
+# shellcheck source=scripts/wave7/host/wave7-fit.sh
+source "$repo/scripts/wave7/host/wave7-fit.sh"
+wave7_verify_fit nand "$out/kernel.itb" "$kernel" "$dtb" "$out" "$repo"
 "$tools/unsquashfs4" -ll "$out/root.squashfs" > "$out/root.list"
+# The extracted files have builder ownership, so compare real archive
+# ownership before extracting. Wave7's image recipe uses all-root.
+awk '/^[-dlcbps]/ && $2 != "root/root" {exit 1}' "$out/root.list" ||
+    fail 'unexpected NAND inode ownership'
 # A regular user can extract the actual root without mknod. Only the
 # known /dev/console special node may be omitted.
-awk '/^[cbps]/ {if ($0 !~ /^crw.* squashfs-root\/dev\/console$/) exit 1; count++}
+awk '/^[cbps]/ {if ($0 !~ /^crw-------[[:space:]]+root\/root[[:space:]]+5,[[:space:]]*1[[:space:]].* squashfs-root\/dev\/console$/) exit 1; count++}
      END {if (count!=1) exit 1}' "$out/root.list" || fail 'unexpected special node inventory'
 printf 'dev/console\n' > "$out/excluded"
 (umask 000; "$tools/unsquashfs4" -no-progress -d "$out/root" -exclude-file "$out/excluded" "$out/root.squashfs") > "$out/extract.log"

@@ -63,7 +63,7 @@ for feature in TARGET_ROOTFS_SQUASHFS TARGET_ROOTFS_INITRAMFS TARGET_INITRAMFS_C
     rg -Fxq "CONFIG_$feature=y" "$work/production.config"
 done
 rg -Fxq 'CONFIG_EXTERNAL_CPIO=""' "$work/production.config"
-require_no_match -Eq '^CONFIG_TARGET_PER_DEVICE_ROOTFS=y' "$work/production.config"
+require_no_match -Eq '^CONFIG_TARGET_(PER_DEVICE_ROOTFS|ROOTFS_INITRAMFS_SEPARATE)=y' "$work/production.config"
 grep -Fxq 'CONFIG_KERNEL_RUST=y' "$work/production.config"
 grep -Fxq 'CONFIG_BUILD_BINDGEN=y' "$work/production.config"
 grep -Fxq 'CONFIG_RUST_TOOLCHAIN_PREBUILT=y' "$work/production.config"
