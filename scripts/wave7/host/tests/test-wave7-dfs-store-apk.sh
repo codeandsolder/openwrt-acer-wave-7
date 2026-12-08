@@ -19,8 +19,8 @@ cp "$tree/public-key.pem" "$root/etc/apk/keys/"
 arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$tree/.config")
 test -n "$arch"
 "$tree/scripts/wave7/host/verify-wave7-apk-signatures.sh" "$tree" "$root" "$work" "$package"
-options=(--root "$root" --arch "$arch" --network=no --logfile=no --repositories-file /dev/null --allow-untrusted --usermode)
-"$apk" "${options[@]}" add --initdb --no-scripts "$libc" "$libgcc" "$package"
+options=(--root "$root" --arch "$arch" --network=no --logfile=no --repositories-file /dev/null --allow-untrusted)
+"$apk" "${options[@]}" add --usermode --initdb --no-scripts "$libc" "$libgcc" "$package"
 # Package installation must never initialize or own the installation journal.
 journal="$root/etc/wireless-redox-dfs"
 [[ ! -e "$journal" && ! -L "$journal" ]]
@@ -50,7 +50,7 @@ sha256sum "$journal/$first" "$journal/$second" > "$work/journals.sha256"
 "$apk" "${options[@]}" del --no-scripts wireless-dfs-store
 [[ ! -e "$binary" ]]
 sha256sum -c "$work/journals.sha256"
-"$apk" "${options[@]}" add --no-scripts "$package"
+"$apk" "${options[@]}" add --usermode --no-scripts "$package"
 sha256sum -c "$work/journals.sha256"
 # Explicit relocation must change only the selected journal.
 run_target install "$first" "$journal"
