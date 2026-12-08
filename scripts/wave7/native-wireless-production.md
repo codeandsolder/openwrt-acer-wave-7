@@ -62,3 +62,23 @@ The profile/Kconfig and structural image-policy tests are not evidence of
 a real module build, firmware boot, or RF qualification. Do not deploy
 until the physical recovery/DMA-fence and module owners have qualified
 the required prerequisites.
+
+## Real artifact regression
+
+The image extractor can be checked without building a substitute driver:
+
+```sh
+scripts/wave7/host/tests/test-wave7-sysupgrade-extraction.sh \
+    "$KNOWN_STOCK_SYSUPGRADE" "$HOST_TOOLS" "$SCRATCH"
+```
+
+The test repacks unchanged real stock FIT/SquashFS payloads with canonical
+board metadata and checks the extractor, native exclusion and six rejection
+paths. It is not a production image result. The production gate independently
+compares the emitted FIT against the normal-build kernel and DTB.
+
+The actual package-metadata/Kconfig merge retains the required built-in
+crypto providers and modular CMAC. The minimal native profile's merged
+kernel input fingerprint is 5fc5d8fb707555df0b924c00e511e011, distinct
+from the previously built diagnostic kernel's acea0c779303a41aeb9f3d5638d8f074:
+do not reuse that diagnostic kernel ABI for production.
