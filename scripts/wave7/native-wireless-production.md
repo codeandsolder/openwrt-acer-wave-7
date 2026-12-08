@@ -243,3 +243,14 @@ verified signature and successful installation. The generic linker
 fix is published in OpenWrt #50 (1607040ac0); the real libstd build
 and daemon compile both passed through the managed cache.
 Physical daemon/broker and radar qualification belongs to #377.
+
+The complete target lifecycle regression passed on 2026-12-08 against
+the published source and build checkpoint 5fcb3ccbd7187c7d912967708d508828c7127c34.
+Both installation journals survived actual APK removal and reinstall
+byte-for-byte, and explicit reset changed only the selected journal.
+The private directory and files had modes 0700 and 0600 respectively.
+Two additional clean package Makefile builds using the same temporary
+signing key produced identical signed APKs, SHA-256
+96c72a72a61abbcfe9802cf360d0dbf57ba324e6ed48422289b922fdebec44a1.
+The standard package rebuild receipt and complete host regression
+harness passed. Build trees, test journals and temporary key were removed.
