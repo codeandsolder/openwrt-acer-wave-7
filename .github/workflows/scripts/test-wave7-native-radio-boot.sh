@@ -11,8 +11,9 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 sys="$work/sys"
 etc="$work/etc"
-marker="$work/native-radio-policy"
-module=wireless_ath12k_fixture
+marker="$work/rom/etc/wave7/native-radio-policy"
+mkdir -p "$(dirname "$marker")"
+module=wireless_ath12k_fixture_native
 fixture_module=$module
 mkdir -p "$sys/bus/platform/devices" "$sys/class/remoteproc" "$sys/module" "$sys/devices" "$sys/firmware/devicetree/base/soc@0" "$etc/modules.d" "$etc/modules-boot.d"
 dt="$sys/firmware/devicetree/base/soc@0"
@@ -32,6 +33,25 @@ for name in ipq qcn; do
 done
 printf 'qcom,ipq5332-wifi\000' > "$dt/ipq/compatible"
 printf 'qcom,qcn6432-wifi\000' > "$dt/qcn/compatible"
+printf '\000\000\000\123' > "$dt/qcn/qcom,board_id"
+mkdir -p "$sys/module/firmware_class/parameters" "$work/lib/firmware/ath12k/QCN6432/hw1.0"
+: > "$sys/module/firmware_class/parameters/path"
+firmware="$work/lib/firmware"
+bdf=QCN6432/hw1.0/board.bin
+printf '5 GHz fixture' > "$firmware/ath12k/$bdf"
+(cd "$firmware/ath12k" && sha256sum "$bdf") > "${marker%/*}/native-radio-firmware-5g.sha256"
+printf '6 GHz fixture' > "$firmware/ath12k/$bdf"
+(cd "$firmware/ath12k" && sha256sum "$bdf") > "${marker%/*}/native-radio-firmware-6g.sha256"
+printf '5 GHz fixture' > "$firmware/ath12k/$bdf"
+release=$(uname -r)
+mkdir -p "$work/rom/lib/modules/$release" "$work/lib/modules/$release" "$work/rom/lib/firmware"
+printf 'native module fixture' > "$work/rom/lib/modules/$release/$module.ko"
+printf 'transport fixture' > "$work/rom/lib/modules/$release/qrtr.ko"
+printf 'builtin fixture' > "$work/rom/lib/modules/$release/modules.builtin"
+cp "$work/rom/lib/modules/$release/"* "$work/lib/modules/$release/"
+printf 'regulatory fixture' > "$work/rom/lib/firmware/regulatory.db"
+printf 'signature fixture' > "$work/rom/lib/firmware/regulatory.db.p7s"
+cp "$work/rom/lib/firmware/regulatory.db"* "$firmware/"
 cp "$pd1/phandle" "$dt/ipq/qcom,rproc"
 cp "$pd2/phandle" "$dt/qcn/qcom,rproc"
 # Deliberately nonconsecutive, reordered numbers, and unrelated processor.
@@ -60,7 +80,7 @@ reject() {
 guard() { wave7_native_radio_guard "$marker" "$sys" "$etc" "$1"; }
 guard offline
 reject guard running
-for bad in ath12k_wifi7 wireless_production_test wireless_genl_probe wireless_native_netdev_test 'wireless_bad name' 'wireless_/path' wireless_; do
+for bad in ath12k_wifi7 wireless_production_test wireless_genl_probe wireless_native_netdev_test wireless_redox_probe wireless_mt7925_probe wireless_unknown 'wireless_bad name' 'wireless_/path' wireless_; do
     printf '%s separate\n' "$bad" > "$marker"
     reject guard offline
 done
@@ -79,12 +99,19 @@ printf 'qrtr\n# %s\n' "$module" > "$etc/modules.d/10-transport"
 guard offline
 printf '%s debug=1\n' "$module" > "$etc/modules-boot.d/20-radio"
 reject guard offline
-printf 'ath12k-wifi7\n' > "$etc/modules-boot.d/20-radio"
-reject guard offline
+for competing in ath12k-wifi7 wireless-redox-probe wireless-mt7925-probe wireless-future-native; do
+    printf '%s\n' "$competing" > "$etc/modules-boot.d/20-radio"
+    reject guard offline
+done
 rm "$etc/modules-boot.d/20-radio"
 mkdir "$sys/module/cfg80211"
 reject guard offline
 rmdir "$sys/module/cfg80211"
+for competing in wireless_redox_probe wireless_mt7925_probe wireless_future_native; do
+    mkdir "$sys/module/$competing"
+    reject guard offline
+    rmdir "$sys/module/$competing"
+done
 mkdir "$sys/module/$module"
 reject guard offline
 rmdir "$sys/module/$module"
@@ -129,6 +156,131 @@ printf 'wireless_production_test separate\n' > "$marker"
 reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
 [ ! -e "$work/attempted" ] && [ ! -e "$work/modprobe" ]
 printf '%s separate\n' "$module" > "$marker"
+# A matching release and policy do not authorize a shadowed module,
+# dependency, or regulatory pair. Every rejection precedes modprobe.
+payload() { wave7_native_radio_payload_guard "$marker" "$etc" "$release" "$module"; }
+payload
+for file in "$module.ko" qrtr.ko modules.builtin; do
+    printf changed >> "$work/lib/modules/$release/$file"
+    reject payload
+    reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+    cp "$work/rom/lib/modules/$release/$file" "$work/lib/modules/$release/$file"
+done
+printf extra > "$work/lib/modules/$release/extra.ko"
+reject payload
+rm "$work/lib/modules/$release/extra.ko"
+rm "$work/lib/modules/$release/qrtr.ko"
+reject payload
+ln -s "$work/rom/lib/modules/$release/qrtr.ko" "$work/lib/modules/$release/qrtr.ko"
+reject payload
+rm "$work/lib/modules/$release/qrtr.ko"
+cp "$work/rom/lib/modules/$release/qrtr.ko" "$work/lib/modules/$release/"
+for name in regulatory.db regulatory.db.p7s; do
+    printf changed >> "$firmware/$name"
+    reject payload
+    reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+    cp "$work/rom/lib/firmware/$name" "$firmware/$name"
+    for dir in "updates/$release" updates "$release"; do
+        mkdir -p "$firmware/$dir"
+        cp "$firmware/$name" "$firmware/$dir/$name"
+        reject payload
+        rm "$firmware/$dir/$name"
+    done
+done
+payload
+[ ! -e "$work/attempted" ] && [ ! -e "$work/modprobe" ]
+# The RAM image compares against its own root, not /rom.
+mkdir -p "$etc/wave7"
+cp "$marker" "$etc/wave7/native-radio-policy"
+wave7_native_radio_payload_guard "$etc/wave7/native-radio-policy" "$etc" "$release" "$module"
+# Exercise the exact post-mount preinit gate against the same physical
+# identity and payload fixtures. Readiness is published only on success.
+watch="$base/lib/preinit/05_wave7_firstboot_watchdog"
+eval "$(sed -n '/^wave7_firstboot_nand_root_ready() {/,/^}/p' "$watch")"
+# Feed mount evidence through the real NAND predicate without root access.
+mkdir -p "$sys/class/block/ubiblock0_2"
+printf '254:2\n' > "$sys/class/block/ubiblock0_2/dev"
+printf 'root=/dev/ram0 root=/dev/ubiblock0_2\n' > "$work/cmdline"
+cat > "$work/mountinfo" <<'MOUNTS'
+27 24 254:2 / /rom ro,relatime - squashfs /dev/root ro
+28 24 0:19 / /overlay rw,relatime - ubifs ubi1:openwrt_data rw
+MOUNTS
+wave7_native_boot_selected=1
+wave7_firstboot_nand_root_ready "$work/cmdline" "$sys" "$work/mountinfo"
+printf 'root=/dev/ubiblock0_2 root=/dev/ram0\n' > "$work/ram-cmdline"
+wave7_firstboot_nand_root_ready "$work/ram-cmdline" "$sys" "$work/no-mountinfo"
+printf 'root=/unexpected\n' > "$work/invalid-cmdline"
+reject wave7_firstboot_nand_root_ready "$work/invalid-cmdline" "$sys" "$work/mountinfo"
+sed 's/254:2/254:3/' "$work/mountinfo" > "$work/wrong-root"
+reject wave7_firstboot_nand_root_ready "$work/cmdline" "$sys" "$work/wrong-root"
+sed 's/ubi1:openwrt_data/ubi1:rootfs_data/' "$work/mountinfo" > "$work/wrong-root"
+reject wave7_firstboot_nand_root_ready "$work/cmdline" "$sys" "$work/wrong-root"
+# Retain the actual predicate while binding the test's read-only paths.
+eval "$(sed -n '/^wave7_firstboot_nand_root_ready() {/,/^}/p' "$watch" | sed '1s/wave7_firstboot_nand_root_ready/fixture_nand_root_ready/')"
+wave7_firstboot_nand_root_ready() { fixture_nand_root_ready "$work/cmdline" "$sys" "$work/mountinfo"; }
+boot_hook_add() { :; }
+. "$base/lib/preinit/81_wave7_native_payload"
+preinit_receipt="$work/native-preflight-ready"
+preinit_gate() { wave7_firstboot_native_payload_gate "$marker" "$etc" "$release" "$preinit_receipt"; }
+# A not-yet-registered physical provider cannot block early services.
+mv "$sys/class/remoteproc" "$work/saved-remoteproc"
+preinit_gate
+[ -f "$preinit_receipt" ]
+reject wave7_native_radio_preflight "$marker" "$sys" "$etc" "$release"
+[ ! -e "$work/modprobe" ]
+mv "$work/saved-remoteproc" "$sys/class/remoteproc"
+rm "$preinit_receipt"
+printf '%s\n' "$module" > "$etc/modules.d/90-stale"
+reject preinit_gate
+[ ! -e "$preinit_receipt" ]
+rm "$etc/modules.d/90-stale"
+printf changed >> "$work/lib/modules/$release/qrtr.ko"
+reject preinit_gate
+[ ! -e "$preinit_receipt" ]
+cp "$work/rom/lib/modules/$release/qrtr.ko" "$work/lib/modules/$release/"
+mv "$work/mountinfo" "$work/saved-mountinfo"
+reject preinit_gate
+[ ! -e "$preinit_receipt" ]
+mv "$work/saved-mountinfo" "$work/mountinfo"
+mv "$marker" "$work/saved-marker"
+reject preinit_gate
+[ ! -e "$preinit_receipt" ]
+# Stock path never invokes the native gate or creates a native receipt.
+wave7_native_boot_selected=0
+preinit_gate
+[ ! -e "$preinit_receipt" ]
+wave7_native_boot_selected=1
+mv "$work/saved-marker" "$marker"
+preinit_gate
+[ -f "$preinit_receipt" ]
+eval "$(sed -n '/^wave7_firstboot_wait_native_preflight() {/,/^}/p' "$watch")"
+wave7_firstboot_wait_native_preflight "$preinit_receipt"
+rm "$preinit_receipt"
+reject wave7_firstboot_wait_native_preflight "$preinit_receipt"
+ln -s "$marker" "$preinit_receipt"
+reject wave7_firstboot_wait_native_preflight "$preinit_receipt"
+rm "$preinit_receipt"
+wave7_native_boot_selected=0
+# Reject stale live calibration before the sole explicit module load.
+printf '\000\000\000\221' > "$dt/qcn/qcom,board_id"
+reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+[ ! -e "$work/attempted" ] && [ ! -e "$work/modprobe" ]
+printf '6 GHz fixture' > "$firmware/ath12k/$bdf"
+wave7_native_radio_firmware_guard "$marker" "$sys" "$firmware" "$(uname -r)"
+printf '\000\000\000\123' > "$dt/qcn/qcom,board_id"
+printf '5 GHz fixture' > "$firmware/ath12k/$bdf"
+for override in "updates/$(uname -r)" updates "$(uname -r)"; do
+    mkdir -p "$firmware/$override/ath12k"
+    reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+    rmdir "$firmware/$override/ath12k"
+done
+printf '/other\n' > "$sys/module/firmware_class/parameters/path"
+reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+: > "$sys/module/firmware_class/parameters/path"
+ln -s "$bdf" "$firmware/ath12k/extra"
+reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+rm "$firmware/ath12k/extra"
+[ ! -e "$work/attempted" ] && [ ! -e "$work/modprobe" ]
 reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
 [ -e "$work/attempted" ]
 [ "$(wc -l < "$work/modprobe")" -eq 1 ]
@@ -154,6 +306,21 @@ reject guard running
 printf 'Wiphy phy-ipq\nWiphy phy-qcn\nWiphy phy-other\n' > "$work/iw-report"
 reject guard running
 printf 'Wiphy phy-ipq\nWiphy phy-qcn\n' > "$work/iw-report"
+guard running
+# Every projected PHY must belong to exactly one physical radio, and
+# neither radio may publish an extra PHY during this separate layout.
+extra="$sys/devices/ipq/ieee80211/phy-duplicate"
+mkdir "$extra"
+ln -s "$sys/devices/ipq" "$extra/device"
+printf 'phy-duplicate\n' > "$extra/name"
+ln -s "$extra" "$sys/class/ieee80211/phy-duplicate"
+printf 'Wiphy phy-ipq\nWiphy phy-qcn\nWiphy phy-duplicate\n' > "$work/iw-report"
+reject guard running
+rm "$sys/class/ieee80211/phy-duplicate"
+printf 'Wiphy phy-ipq\nWiphy phy-qcn\n' > "$work/iw-report"
+mkdir "$sys/module/wireless_future_native"
+reject guard running
+rmdir "$sys/module/wireless_future_native"
 guard running
 printf 'crashed\n' > "$sys/class/remoteproc/remoteproc3/state"
 reject guard running
@@ -213,6 +380,10 @@ wave7_firstboot_accept_link() { touch "$work/accepted"; return 0; }
 reject wave7_firstboot_stock_accept_link
 [ ! -e "$work/accepted" ]
 mv "$fixture_marker" "$work/saved-policy"
+wave7_native_boot_selected=1
+reject wave7_firstboot_stock_accept_link
+[ ! -e "$work/accepted" ]
+wave7_native_boot_selected=0
 wave7_firstboot_stock_accept_link
 [ -e "$work/accepted" ]
 mv "$work/saved-policy" "$fixture_marker"
@@ -236,5 +407,83 @@ wave7_firstboot_accept_link() {
 reject wave7_firstboot_native_accept_loop
 [ "$attempts" -eq 45 ]
 sh -n "$base/lib/preinit/05_wave7_firstboot_watchdog"
+sh -n "$base/lib/preinit/81_wave7_native_payload"
 sh -n "$base/etc/init.d/wave7-firstboot-failsafe"
+# Image-assembly guard: structural fixtures, not a radio or ELF test.
+image="$work/image"
+guard_image="$repo/scripts/wave7/verify-native-radio-image.sh"
+mkdir -p "$image/etc/wave7" "$image/etc/modules.d" "$image/etc/modules-boot.d" "$image/lib/modules/6.18.64"
+printf '%s\n' 'wireless_ath12k_native separate' > "$image/etc/wave7/native-radio-policy"
+# Use the actual target boot owners in the otherwise structural image.
+for path in lib/functions/wave7-native-radio.sh \
+    lib/preinit/05_wave7_firstboot_watchdog \
+    lib/preinit/81_wave7_native_payload etc/init.d/wave7-firstboot-failsafe; do
+    mkdir -p "$image/$(dirname "$path")"
+    cp "$base/$path" "$image/$path"
+done
+moddir="$image/lib/modules/6.18.64"
+reject "$guard_image" "$image"
+printf 'fixture' > "$moddir/wireless_ath12k_native.ko"
+reject "$guard_image" "$image"
+for band in 5g 6g; do
+    "$repo/scripts/wave7/stage-firmware.sh" manifest "$band" > "$image/etc/wave7/native-radio-firmware-$band.sha256"
+done
+reject "$guard_image" "$image"
+mkdir -p "$image/lib/firmware"
+cp "$work/rom/lib/firmware/regulatory.db"* "$image/lib/firmware/"
+"$guard_image" "$image"
+# The image builder must reject precisely the payload shapes which the
+# actual boot guard cannot use, even before producing either FIT.
+for path in lib/functions/wave7-native-radio.sh \
+    lib/preinit/05_wave7_firstboot_watchdog \
+    lib/preinit/81_wave7_native_payload etc/init.d/wave7-firstboot-failsafe; do
+    mv "$image/$path" "$work/saved-owner"
+    reject "$guard_image" "$image"
+    ln -s "$work/saved-owner" "$image/$path"
+    reject "$guard_image" "$image"
+    rm "$image/$path"
+    cp "$work/saved-owner" "$image/$path"
+    printf changed >> "$image/$path"
+    reject "$guard_image" "$image"
+    mv "$work/saved-owner" "$image/$path"
+done
+mv "$image/lib/firmware/regulatory.db.p7s" "$work/signature"
+reject "$guard_image" "$image"
+mv "$work/signature" "$image/lib/firmware/regulatory.db.p7s"
+ln -s wireless_ath12k_native.ko "$moddir/qrtr.ko"
+reject "$guard_image" "$image"
+rm "$moddir/qrtr.ko"
+mkdir "$image/lib/firmware/updates"
+cp "$image/lib/firmware/regulatory.db" "$image/lib/firmware/updates/"
+reject "$guard_image" "$image"
+rm "$image/lib/firmware/updates/regulatory.db"
+printf 'changed\n' >> "$image/etc/wave7/native-radio-firmware-6g.sha256"
+reject "$guard_image" "$image"
+"$repo/scripts/wave7/stage-firmware.sh" manifest 6g > "$image/etc/wave7/native-radio-firmware-6g.sha256"
+for bad in ath12k cfg80211 mac80211 wireless_production_test wireless_genl_probe wireless_redox_probe wireless_mt7925_probe wireless_future_native; do
+    printf fixture > "$moddir/$bad.ko"
+    reject "$guard_image" "$image"
+    rm "$moddir/$bad.ko"
+done
+mkdir "$moddir/nested"
+for bad in wireless-future-native ath12k-wifi7 wireless_ath12k_native; do
+    printf fixture > "$moddir/nested/$bad.ko"
+    reject "$guard_image" "$image"
+    rm "$moddir/nested/$bad.ko"
+done
+printf 'fixture' > "$moddir/wireless_ath12k_native.ko.zst"
+reject "$guard_image" "$image"
+rm "$moddir/wireless_ath12k_native.ko.zst"
+mv "$moddir/wireless_ath12k_native.ko" "$moddir/wireless_ath12k_native.ko.zst"
+reject "$guard_image" "$image"
+mv "$moddir/wireless_ath12k_native.ko.zst" "$moddir/wireless_ath12k_native.ko"
+for dir in modules.d modules-boot.d; do
+    printf 'wireless-ath12k-native\n' > "$image/etc/$dir/90-bad"
+    reject "$guard_image" "$image"
+    rm "$image/etc/$dir/90-bad"
+done
+printf '%s\n' 'wireless_ath12k_native group' > "$image/etc/wave7/native-radio-policy"
+reject "$guard_image" "$image"
+printf '%s\n' 'wireless_ath12k_native separate' > "$image/etc/wave7/native-radio-policy"
+"$guard_image" "$image"
 echo 'WAVE7_NATIVE_RADIO_BOOT_POLICY_PASS'

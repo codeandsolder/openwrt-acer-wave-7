@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Run after 80_mount_root, including its config restore, and before
+# 82_config_generate and procd's ordinary module autoload.
+wave7_firstboot_native_payload_gate() {
+	[ "${wave7_native_boot_selected:-0}" = 1 ] || return 0
+	local marker="$1" etc="$2" release="$3" receipt="$4"
+	# NAND must actually expose the original lower root. Do not compare
+	# an accidentally mounted RAM overlay against itself.
+	wave7_firstboot_nand_root_ready || return 1
+	wave7_native_radio_preflight_payload "$marker" "$etc" "$release" || return 1
+	touch "$receipt"
+}
+
+wave7_firstboot_native_payload_before_services() {
+	[ "${wave7_native_boot_selected:-0}" = 1 ] || return 0
+	local marker release
+	if marker=$(wave7_native_radio_marker) && release=$(uname -r) &&
+		wave7_firstboot_native_payload_gate "$marker" /etc "$release" /tmp/wave7-native-preflight-ready; then
+		return 0
+	fi
+	echo '<3>wave7-firstboot: native payload preflight failed; services not started' > /dev/kmsg
+	# The independent hard watchdog was armed by 05. Do not allow the
+	# hook runner (which ignores status) to start procd on stale modules.
+	while :; do sleep 3600; done
+}
+
+boot_hook_add preinit_main wave7_firstboot_native_payload_before_services
+# 70_initramfs_test runs this hook list instead of the rest of main.
+boot_hook_add initramfs wave7_firstboot_native_payload_before_services
