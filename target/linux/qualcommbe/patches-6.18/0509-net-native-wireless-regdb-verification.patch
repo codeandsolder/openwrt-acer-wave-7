@@ -1,0 +1,19 @@
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -26,6 +26,16 @@
+ 
+ if NET
+ 
++config WIRELESS_REDOX_REGDB_VERIFY
++	bool "Native wireless regulatory database signature verification"
++	select SYSTEM_DATA_VERIFICATION
++	select CRYPTO_SHA256
++	help
++	  Enable the kernel PKCS#7 and X.509 verification primitives needed
++	  by a native wireless driver that validates the signed regulatory
++	  database using its own dedicated regulatory trust anchors.
++	  This does not enable cfg80211 or its regulatory owner.
++
+ config ETHERNET_PACKET_MANGLE
+ 	bool
+ 	help
