@@ -185,66 +185,12 @@ installation and all fourteen signed-data/rebuild negatives also pass.
 See wireless-redox #272 for detailed hashes and receipts. These are
 independent prerequisites, not evidence of physical production startup.
 
-## Live payload identity before insertion
+## Boot payload
 
-On NAND the native policy marker lives in /rom, but the normal
-modprobe and firmware loaders use the live merged filesystem. The
-one-shot worker now compares the entire current kernel-release module
-file inventory and contents against the actual immutable image,
-including the selected module, its transport/crypto dependencies and
-modules.builtin metadata. It refuses missing, extra, changed or
-nonregular module entries. Both regulatory files must also match the
-immutable image exactly, with no higher-priority raw firmware lookup
-override. This is in addition to the selected RF firmware manifest and
-the driver's cryptographic regulatory verification. The RAM image
-has no separate lower root; the build attestation verifies its bytes
-and the startup check verifies local payload shape. Neither check
-modifies the overlay or performs a second module insertion.
-
-The same payload guard is invoked during image assembly, preventing
-either FIT from containing a module tree or regulatory pair that the
-boot worker would reject. The guard checks only the actual selected
-kernel release, not user wireless or network configuration.
-
-Read-only hardware qualification on the restored stock Wave7
-2026-12-08 08:53 Warsaw: revision r0+39019-fd9d5b09c1-ap-dhcp-guard8,
-boot a0a58c7e-3367-47f1-b2ce-6817babc4ff1. All 78 live current-release
-module files exactly matched /rom in 0.52 seconds on target BusyBox.
-The old stock image correctly fails the regulatory pair predicate
-because its detached signature is missing. No router write, lease
-released. Structural regression rejects changed native/transport
-module and builtin metadata, extra/missing/symlinked module entries,
-changed regulatory data/signature and each higher-priority lookup
-location before any modprobe attempt. Image guard negatives cover
-missing signature, nonregular module and regulatory override.
-
-## Pre-service payload gate
-
-NAND preinit must validate the live payload before the ordinary
-procd/kmodloader autoload, not just at the delayed native insertion.
-The immutable native selection is latched at the original 05 watchdog
-hook before pivoting. The 81 native payload hook runs after the complete
-80 mount_root and config-restore operation, before 82 board config
-generation; initramfs has its own registered path. It checks the
-selected root, module closure, regulatory pair and no competing
-autoload. It deliberately does not require remoteproc registration
-or powered hardware at this stage. The delayed native worker waits for
-a volatile preflight receipt, repeats payload checks and verifies the
-actual offline physical owners and RF firmware before insertion.
-A failed mount or missing /rom marker cannot fall back to stock LAN
-acceptance. The original independent 120-second watchdog remains armed
-if the early hook stalls or fails; it is not blocked by payload checks.
-Root validation and bootfail commit now use the effective last root=
-argument, consistently with the policy marker selection.
-
-The exact four boot-owner scripts (helper, 05 watchdog, 81 payload
-hook, late failsafe) are compared to their source by the common native
-image guard; the package verifier calls this same guard.
-Both actual preinit hook order paths and the focused boot/image tests
-pass, including missing/wrong root, stale autoload/module, missing
-lower marker, no premature preflight receipt, not-yet-registered
-remoteproc, and missing/changed/symlinked boot scripts. On the real
-restored stock Wave7, 2026-12-08 09:51 Warsaw, the effective root is
-/dev/ubiblock0_2, /rom is SquashFS 254:0 and /overlay is the dedicated
-ubi1:openwrt_data UBIFS; the updated NAND predicate passed using
-target BusyBox. No hardware writes. This is not a native boot result.
+The [common RF staging and native boot payload contract](native-boot-payload.md)
+is published on OpenWrt main. It validates the current module and
+regulatory payload before normal service autoload, then verifies
+physical offline ownership and RF firmware before one-shot insertion.
+The production profile uses the common image guard; the wireless
+qualification gate also calls it rather than maintaining a second
+boot-owner list. No automatic overlay/config migration occurs.
