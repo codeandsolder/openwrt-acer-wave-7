@@ -236,4 +236,10 @@ This installs the actual APK without executing service scripts on
 the host, runs the target daemon through its real musl loader under
 QEMU, creates two explicit test installation journals, removes and
 reinstalls the APK, checks both unchanged, then resets only one.
+Actual target build with the published #376 pin and OpenWrt 1.99.1
+Rust toolchain produced signed ARM64 package 20261208~78c2679-r1:
+installed size 54340 bytes, libc and libgcc1 runtime dependencies,
+verified signature and successful installation. The generic linker
+fix is published in OpenWrt #50 (1607040ac0); the real libstd build
+and daemon compile both passed through the managed cache.
 Physical daemon/broker and radar qualification belongs to #377.
