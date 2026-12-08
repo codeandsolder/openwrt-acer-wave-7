@@ -33,6 +33,8 @@ HOSTCC_NOCACHE:=cc
 HOSTCXX_NOCACHE:=c++
 TARGET_CC_NOCACHE:=target-gcc
 TARGET_CXX_NOCACHE:=target-g++
+TARGET_LINKER:=bfd
+TARGET_LDFLAGS:=-L/sdk/lib -L/staging/usr/lib -znow
 CONFIG_USE_RUST_TOOLCHAIN:=y
 CONFIG_KERNEL_RUST:=y
 DUMP:=1
@@ -41,7 +43,7 @@ EXTERNAL_SCCACHE_COMMAND:=managed
 EXTERNAL_SCCACHE_HOST_CC:=/usr/bin/cc
 include include/kernel.mk
 all:
-	@printf '%s\n' '$(RUST_SCCACHE_VARS)' '$(RUST_TARGET_WRAPPER_VARS)' '$(KERNEL_MAKE_FLAGS)' '$(RUST_HOST_CC)' '$(RUST_TARGET_CC)'
+	@printf '%s\n' '$(RUST_SCCACHE_VARS)' '$(RUST_TARGET_WRAPPER_VARS)' '$(KERNEL_MAKE_FLAGS)' '$(RUST_HOST_CC)' '$(RUST_TARGET_CC)' '$(RUSTC_TARGET_LINK_ARGS)'
 MAKE
 make --no-print-directory -f "$tmp/flags.mk" CONFIG_EXTERNAL_SCCACHE=y all > "$tmp/external"
 grep -Fx 'RUSTC_WRAPPER=managed' "$tmp/external"
@@ -50,6 +52,11 @@ grep -F 'RUSTC="/staging/bin/kernel-rustc"' "$tmp/external"
 grep -F 'HOSTRUSTC_LINKER="/usr/bin/cc"' "$tmp/external"
 grep -Fx 'managed cc' "$tmp/external"
 grep -Fx 'managed target-gcc' "$tmp/external"
+# Rust invokes GCC itself; all actual target library search directories
+# must survive that boundary, including the externally provided SDK.
+for flag in -Clink-arg=-L/sdk/lib -Clink-arg=-L/staging/usr/lib -Clink-arg=-znow; do
+    grep -F -- "$flag" "$tmp/external"
+done
 require_no_match -q 'SCCACHE_SERVER_UDS=' "$tmp/external"
 make --no-print-directory -f "$tmp/flags.mk" all > "$tmp/normal"
 require_no_match -q 'HOSTRUSTC_LINKER=' "$tmp/normal"
