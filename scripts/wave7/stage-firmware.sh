@@ -43,11 +43,14 @@ vendor_pins() {
 verify_tree() (
     dir=$1
     pins=$2
-    [ -d "$dir" ] || fail "missing firmware directory $dir"
-    [ -z "$(find "$dir" ! -type d ! -type f -print -quit)" ] ||
-        fail "nonregular firmware entry in $dir"
+    [ -d "$dir" ] && [ ! -L "$dir" ] || fail "missing or nonregular firmware directory $dir"
+    nonregular=$(find "$dir" ! -type d ! -type f -print -quit) ||
+        fail "cannot inspect firmware directory $dir"
+    [ -z "$nonregular" ] || fail "nonregular firmware entry in $dir"
     expected=$(printf '%s\n' "$pins" | awk '{print $2}' | LC_ALL=C sort)
-    actual=$(cd "$dir" && find . -type f -printf '%P\n' | LC_ALL=C sort)
+    actual=$(cd "$dir" && find . -type f -printf '%P\n') ||
+        fail "cannot enumerate firmware files in $dir"
+    actual=$(printf '%s\n' "$actual" | LC_ALL=C sort)
     [ "$actual" = "$expected" ] || fail "firmware file set mismatch in $dir"
     (cd "$dir" && printf '%s\n' "$pins" | sha256sum --check --status -) ||
         fail "firmware checksum mismatch in $dir"
