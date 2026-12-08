@@ -362,11 +362,12 @@ CARGO_PKG_CONFIG_VARS= \
 
 CARGO_PKG_PROFILE:=release
 
-# rustc drives the linker itself, without TARGET_LDFLAGS: pass the linker, and
-# the -z options hardening.mk and package.mk set for the package.
+# rustc drives the linker itself, without TARGET_LDFLAGS: pass the linker,
+# target library search directories (including an external SDK), and the
+# -z options hardening.mk and package.mk set for the package.
 RUSTC_TARGET_LINK_ARGS = \
 	-Clink-arg=-fuse-ld=$(TARGET_LINKER) \
-	$(addprefix -Clink-arg=,$(filter -z%,$(TARGET_LDFLAGS)))
+	$(addprefix -Clink-arg=,$(filter -L% -z%,$(TARGET_LDFLAGS)))
 
 CARGO_RUSTFLAGS+=$(RUSTC_TARGET_LINK_ARGS)
 
