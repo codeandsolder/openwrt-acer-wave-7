@@ -194,3 +194,46 @@ physical offline ownership and RF firmware before one-shot insertion.
 The production profile uses the common image guard; the wireless
 qualification gate also calls it rather than maintaining a second
 boot-owner list. No automatic overlay/config migration occurs.
+
+## Persistent DFS journal package
+
+The physical native package selects wireless-dfs-store, using the
+same source revision in package/kernel/wireless-redox/source.mk.
+The current pin is published #376 (78c26792); the concrete physical
+module is still pending. When repinning, update the source archive
+hash and generate the matching vendored archive through the existing
+OpenWrt gen-cargo-vendor-tarball.sh archive wireless-dfs-store command
+using the exact source archive. Cargo builds locked and offline via
+the common Rust package infrastructure. The single executable links
+Rust std statically and uses the ordinary target musl ABI.
+
+The procd service is enabled with the native image and starts only
+when /dev/wireless-redox-dfs is present, including its later misc
+add event. STOP=95 follows network shutdown (90) and wpad (21).
+For explicit module removal, drain the RF owner and complete its
+journal checkpoints, stop the daemon to release the module file
+reference, then unload. The production driver must handle a delayed
+or disconnected daemon without preventing unrelated non-DFS operation.
+The kernel owner, not the service, qualifies CAC and radar evidence.
+
+No journal or installation directory is owned by the APK; the daemon
+creates the private live directory, and explicit installation reset
+is never invoked by package scripts or service startup. The same-slot
+Wave7 upgrader writes only UBI0 kernel and rootfs, leaving the actual
+UBI1 openwrt_data overlay unchanged even with sysupgrade -n. Do not
+restore an older archived journal over newer live state. Vendor
+factory update or deliberate erasure of the persistent partition
+requires a separate qualified retention/restore mechanism.
+
+Use the actual signed package lifecycle regression:
+
+```sh
+scripts/wave7/host/tests/test-wave7-dfs-store-apk.sh \
+    "$PWD" "$DFS_APK" "$LIBC_APK" "$LIBGCC_APK" "$SCRATCH"
+```
+
+This installs the actual APK without executing service scripts on
+the host, runs the target daemon through its real musl loader under
+QEMU, creates two explicit test installation journals, removes and
+reinstalls the APK, checks both unchanged, then resets only one.
+Physical daemon/broker and radar qualification belongs to #377.
