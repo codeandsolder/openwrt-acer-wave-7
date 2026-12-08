@@ -219,3 +219,21 @@ The actual resolved native kernel Kconfig enables all twelve required
 built-in primitives. Stock and diagnostic package metadata do not select
 the native-only verification feature. The earlier merged ABI fingerprint
 above predates this signed-data feature and must not be used for it.
+
+The obsolete downstream db.txt patch that removed NO-IR from the
+world domain on channels 36–48 is intentionally removed. The signed
+upstream release is authoritative in both image profiles; configure
+the actual regulatory country for AP operation. The old unsigned
+database policy is no longer built or retained.
+
+For external toolchain kernel builds, use the actual OpenWrt
+KERNEL_MAKE command and its resolved TARGET_PATH. The raw external
+toolchain bin directory precedes the staged SDK wrappers. Do not pass
+the staged userspace GCC wrapper as KERNEL_CC: it prepends libc/UAPI
+headers and breaks kernel header resolution despite -nostdinc.
+The managed cache invocation with the real compiler remains required.
+The actual Wave7 external-toolchain rules resolve KERNEL_CC to the
+managed client and raw AArch64 GCC. A focused real ARM64 compile of a
+Linux offsetof assertion failed with the SDK wrapper and passed
+with the underlying compiler, and the isolated corrected target build
+passed the former devicetable-offsets preparation failure.

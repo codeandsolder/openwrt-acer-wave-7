@@ -24,6 +24,7 @@ endef
 
 # Use the release's original signed v20 database, not an independently
 # regenerated unsigned database. The source archive is already hash-pinned.
+# Do not patch db.txt: those edits cannot be authenticated by the release signer.
 define Build/Compile
 endef
 
