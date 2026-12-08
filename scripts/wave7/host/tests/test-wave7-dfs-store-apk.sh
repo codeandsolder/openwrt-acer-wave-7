@@ -27,7 +27,8 @@ journal="$root/etc/wireless-redox-dfs"
 binary="$root/usr/sbin/wireless-dfs-store"
 loader="$root/lib/ld-musl-aarch64.so.1"
 test -x "$binary" && test -x "$loader"
-llvm-readelf -h "$binary" | rg -q 'Machine:.*AArch64'
+llvm-readelf -h "$binary" > "$work/elf"
+rg -q 'Machine:.*AArch64' "$work/elf"
 llvm-readelf -d "$binary" > "$work/needed"
 rg -q 'Shared library: \[libc.so\]' "$work/needed"
 if rg -q 'libstd-' "$work/needed"; then
