@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=wireless-regdb
 PKG_VERSION:=2026.09.03
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=ISC
 PKG_LICENSE_FILES:=LICENSE
 
@@ -22,13 +22,14 @@ define Package/wireless-regdb
   TITLE:=Wireless Regulatory Database
 endef
 
+# Use the release's original signed v20 database, not an independently
+# regenerated unsigned database. The source archive is already hash-pinned.
 define Build/Compile
-	$(STAGING_DIR_HOST)/bin/$(PYTHON) $(PKG_BUILD_DIR)/db2fw.py $(PKG_BUILD_DIR)/regulatory.db $(PKG_BUILD_DIR)/db.txt
 endef
 
 define Package/wireless-regdb/install
 	$(INSTALL_DIR) $(1)/lib/firmware
-	$(CP) $(PKG_BUILD_DIR)/regulatory.db $(1)/lib/firmware/
+	$(CP) $(PKG_BUILD_DIR)/regulatory.db $(PKG_BUILD_DIR)/regulatory.db.p7s $(1)/lib/firmware/
 endef
 
 $(eval $(call BuildPackage,wireless-regdb))

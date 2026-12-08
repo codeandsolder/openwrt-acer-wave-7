@@ -116,4 +116,13 @@ for selection in m y; do
     grep -Fxq 'CONFIG_PACKAGE_kmod-wireless-redox-ath12k=y' "$work/dual.config"
     require_no_match -Eq '^CONFIG_PACKAGE_kmod-wireless-redox-qualification=[ym]' "$work/dual.config"
 done
+# Verify actual OpenWrt package metadata selects the native-only kernel
+# feature. The real kernel's olddefconfig must resolve its providers.
+for profile in production production-6g stock native; do
+    scripts/package-metadata.pl kconfig tmp/.packageinfo "$work/$profile.config" 6.18 > "$work/$profile.kernel"
+    case "$profile" in
+        production|production-6g) grep -Fxq 'CONFIG_WIRELESS_REDOX_REGDB_VERIFY=y' "$work/$profile.kernel" ;;
+        *) require_no_match -Eq '^CONFIG_WIRELESS_REDOX_REGDB_VERIFY=[ym]$' "$work/$profile.kernel" ;;
+    esac
+done
 echo 'WAVE7_NATIVE_WIRELESS_PROFILE_PASS'

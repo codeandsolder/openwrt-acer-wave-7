@@ -177,3 +177,45 @@ rejections preserved the valid overlay. The existing 25-case RF
 transition matrix, supervisor contrast regression, upgrade identity,
 boot policy and ten real Kconfig scenarios passed. No native driver
 build or physical RF operation is claimed.
+
+## Signed regulatory database
+
+The native regulatory adapter verifies the upstream detached PKCS#7
+signature using the target kernel's regulatory trust anchors before
+registering nl80211. Ship the original released database and signature,
+rather than regenerating regulatory.db from db.txt. The ordinary
+wireless-regdb APK now carries both original files for all image profiles.
+The production-only Kconfig selector enables the required built-in
+verification primitives without enabling C cfg80211/mac80211. The package
+compile checks the resolved kernel config and actual GPL symbol export.
+
+The release gate verifies each actual signed APK with the build public key
+installed in the emitted image, checks the database APK against the pinned
+upstream archive and installed package version, and verifies its detached
+signature against the target kernel's exact regulatory certificates.
+The paired RAM/NAND file identity check covers both database files.
+
+### Signed data receipt — 2026-12-08
+
+The original 2026.09.03 archive matches the recipe's SHA-256
+b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf58d.
+The released database and signature hashes are respectively
+7e236caecd939c8ec98be4870bf30422f28ffef2565a38aaaa2d9ddabd0c2641 and
+50332f0db09b8bcc719235ec4985c27377f2cc2f42abb7b5dcf951866c5a888a.
+They exactly match the native adapter's real release fixture. The target
+kernel's wens certificate verifies the detached signature, without any
+additional trust authority. The actual OpenWrt package compile produced
+wireless-regdb-2026.09.03-r2.apk. Two clean rebuilds, including explicit
+removal of the first output and a second apk mkpkg invocation, produced
+byte-identical signed APKs using the same build key. Both verified.
+The real isolated APK installation and five negative cases passed:
+
+    scripts/wave7/host/tests/test-wave7-regdb-apk.sh \
+        "$OPENWRT" "$KERNEL" "$REGDB_APK" "$LIBC_APK" "$LIBGCC_APK" "$SCRATCH"
+
+The cases reject a modified database, absent signature, symlink signature,
+mismatched image APK trust key and wrong kernel regulatory certificate.
+The actual resolved native kernel Kconfig enables all twelve required
+built-in primitives. Stock and diagnostic package metadata do not select
+the native-only verification feature. The earlier merged ABI fingerprint
+above predates this signed-data feature and must not be used for it.
