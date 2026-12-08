@@ -146,7 +146,7 @@ It then inserts the explicitly selected module once, and checks its
 actual device-driver ownership, both UserPDs and root running, and real
 sysfs and nl80211 wiphy publication.
 
-- `separate`: each original platform device must own at least one of the
+- `separate`: each original platform device must own exactly one of the
   actual wiphys and every reported wiphy must match its sysfs identity.
 - `group`: exactly one actual wiphy under an original physical device,
   both original platform bindings live, and the concrete frontend must

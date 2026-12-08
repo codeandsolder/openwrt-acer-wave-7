@@ -5,6 +5,7 @@ cd "$(dirname "$(realpath "$0")")"
 lab=$(mktemp -d)
 trap 'rm -rf "$lab"' EXIT
 candidate_manifest=$lab/candidate.json
+manifest_tool=$(realpath ../../stage-firmware.sh)
 rollback_manifest=$lab/parent.json
 base=$lab
 parent=$lab
