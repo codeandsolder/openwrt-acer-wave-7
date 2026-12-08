@@ -39,6 +39,23 @@ reject() {
     fi
 }
 check
+# Both derived APKs retain the actual payload and metadata; only their
+# signature blocks differ. Prove the foreign package is genuinely signed.
+mkdir "$work/foreign-keys"
+(umask 077; openssl ecparam -name prime256v1 -genkey -noout -out "$work/foreign-private.pem")
+openssl ec -in "$work/foreign-private.pem" -pubout > "$work/foreign-keys/public-key.pem"
+cp "$package" "$work/foreign.apk"
+cp "$package" "$work/unsigned.apk"
+"$apk" --allow-untrusted adbsign --reset-signatures --sign-key "$work/foreign-private.pem" "$work/foreign.apk"
+"$apk" --keys-dir "$work/foreign-keys" verify "$work/foreign.apk"
+"$apk" --allow-untrusted adbsign --reset-signatures "$work/unsigned.apk"
+"$apk" --allow-untrusted verify "$work/unsigned.apk"
+rm -- "$work/foreign-private.pem"
+signatures="$tree/scripts/wave7/host/verify-wave7-apk-signatures.sh"
+reject 'UNTRUSTED signature' "$signatures" "$tree" "$root" "$work" "$work/foreign.apk"
+reject 'UNTRUSTED signature' "$signatures" "$tree" "$root" "$work" "$work/unsigned.apk"
+# A multi-APK verification must not hide a failure in an earlier input.
+reject 'UNTRUSTED signature' "$signatures" "$tree" "$root" "$work" "$work/foreign.apk" "$package"
 file="$root/lib/firmware/regulatory.db"
 cp "$file" "$work/original"
 printf x >> "$file"

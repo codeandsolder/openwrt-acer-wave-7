@@ -237,3 +237,10 @@ managed client and raw AArch64 GCC. A focused real ARM64 compile of a
 Linux offsetof assertion failed with the SDK wrapper and passed
 with the underlying compiler, and the isolated corrected target build
 passed the former devicetable-offsets preparation failure.
+
+The real APK regression also independently signs a copy of the actual
+package with a different temporary ECDSA key, verifies it using that
+foreign public key, and removes all signatures from a second copy.
+The production signature gate rejects both derived packages, including
+a multi-APK request where a valid package follows the invalid one.
+Eight negative cases now pass in total.
