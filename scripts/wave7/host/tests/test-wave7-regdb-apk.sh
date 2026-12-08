@@ -68,6 +68,17 @@ ln -s "$work/original" "$file"
 reject 'missing regular regulatory.db.p7s' check
 rm "$file"
 mv "$work/original" "$file"
+# A symlinked parent can otherwise refer outside the emitted image.
+for dir in "$root/etc/apk/keys" "$root/lib/firmware"; do
+    mv "$dir" "$work/moved"
+    ln -s "$work/moved" "$dir"
+    case "$dir" in
+        */keys) reject 'nonregular image APK trust directory' check ;;
+        *) reject 'nonregular image firmware directory' check ;;
+    esac
+    rm "$dir"
+    mv "$work/moved" "$dir"
+done
 file="$root/etc/apk/keys/public-key.pem"
 cp "$file" "$work/original"
 printf x >> "$file"

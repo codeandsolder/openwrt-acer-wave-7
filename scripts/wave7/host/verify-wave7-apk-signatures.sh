@@ -9,6 +9,10 @@ scratch=$(realpath "$3")
 shift 3
 key="$tree/public-key.pem"
 installed="$root/etc/apk/keys/public-key.pem"
+for directory in "$root/etc" "$root/etc/apk" "$root/etc/apk/keys"; do
+    [ -d "$directory" ] && [ ! -L "$directory" ] ||
+        { echo 'nonregular image APK trust directory' >&2; exit 1; }
+done
 [ -f "$key" ] && [ ! -L "$key" ] && [ -f "$installed" ] && [ ! -L "$installed" ] ||
     { echo 'missing exact OpenWrt build public key' >&2; exit 1; }
 cmp -s "$key" "$installed" || { echo 'image build public key mismatch' >&2; exit 1; }

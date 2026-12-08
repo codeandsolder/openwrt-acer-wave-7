@@ -30,7 +30,7 @@ awk -v want="$version-r$release" '
     /^[^[:space:]]/ {info=0}
     info && /^  name: / {name++; if ($2!="wireless-regdb") bad=1}
     info && /^  version: / {ver++; if ($2!=want) bad=1}
-    info && /^  arch: / {arch++; if ($2!="noarch" && $2!="all") bad=1}
+    info && /^  arch: / {arch++; if ($2!="noarch") bad=1}
     END {exit (bad || name!=1 || ver!=1 || arch!=1)}
 ' "$work/metadata" || fail 'APK metadata'
 "$apk" --allow-untrusted extract --destination "$work/files" --no-chown "$package"
@@ -39,6 +39,9 @@ test "$(find "$work/files" -type f -printf '%P\n' | LC_ALL=C sort)" = $'lib/apk/
     fail 'APK file inventory'
 printf '%s\n' /lib/firmware/regulatory.db /lib/firmware/regulatory.db.p7s |
     cmp -s - "$work/files/lib/apk/packages/wireless-regdb.list" || fail 'APK ownership list'
+for dir in "$root/lib" "$root/lib/firmware"; do
+    test -d "$dir" && test ! -L "$dir" || fail 'nonregular image firmware directory'
+done
 for name in regulatory.db regulatory.db.p7s; do
     tar xOf "$archive" "wireless-regdb-$version/$name" > "$work/$name"
     test -s "$work/$name" || fail "empty release $name"

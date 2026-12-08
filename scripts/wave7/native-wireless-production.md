@@ -244,3 +244,8 @@ foreign public key, and removes all signatures from a second copy.
 The production signature gate rejects both derived packages, including
 a multi-APK request where a valid package follows the invalid one.
 Eight negative cases now pass in total.
+
+The exact APK and regdb checks also reject symlinked image trust
+and firmware parent directories (even when the redirected bytes are
+otherwise correct). APK architecture must be the actual v3 noarch value.
+The real signed package regression passes ten negative cases.
