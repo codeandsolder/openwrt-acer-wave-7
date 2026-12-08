@@ -45,9 +45,24 @@ the single explicit module insertion and subsequent hardware readiness.
 
 Before the production profile can be published, repin the source commit
 and SHA-256 archive hash to a validated concrete module from wireless-redox
-#355, not a work-in-progress branch. Build the production APK twice from
-clean package output, retain the two managed build receipts, and validate
-the exact APK, kernel ABI, emitted NAND sysupgrade and RAM FIT images,
+#355, not a work-in-progress branch. After the ordinary image build,
+run the actual package clean/compile targets twice:
+
+```sh
+scripts/wave7/host/rebuild-package.sh build "$PWD" \
+    "$PWD/package/kernel/wireless-redox" "$PRODUCTION_APK" "$REBUILD_RECEIPT" 8
+```
+
+The receipt directory must be new and outside the checkout. The helper
+preserves the image-build APK, requires clean to remove the package output
+each time, and verifies both rebuilt APKs against it. Retain all four
+command logs, the source-input digests and the three APKs. Pass the receipt
+directory, not an arbitrary second APK path, to the wireless-redox gate.
+The gate revalidates the receipt, source revision and digests, and checks
+the actual image-installed APK signature. Receipts document execution;
+their log authorship is not cryptographically attested.
+
+Validate the exact APK, kernel ABI, emitted NAND sysupgrade and RAM FIT images,
 firmware manifest, full
 module closure and actual userspace APKs using the wireless-redox #272
 `scripts/target-kbuild-qualification.sh wave7-production-package` gate.
@@ -249,3 +264,34 @@ The exact APK and regdb checks also reject symlinked image trust
 and firmware parent directories (even when the redirected bytes are
 otherwise correct). APK architecture must be the actual v3 noarch value.
 The real signed package regression passes ten negative cases.
+
+### Target kernel and rebuild receipt — 2026-12-08
+
+The actual Qualcomm OpenWrt 6.18.64 target Makefile, with its native
+package metadata-derived kernel configuration and the existing managed
+compiler cache, completed `Image modules` in an isolated reflink of the
+prepared target tree. The staged SDK compiler wrapper injects userspace
+includes and is not appropriate for Kbuild; the real target Makefile
+selects the underlying cross-GCC. No local cache or substitute compiler
+was used. The selector patch applied without fuzz. The full kernel exports
+`verify_pkcs7_signature`, `keyring_alloc`, `key_create_or_update` and
+`key_put`; the real wireless-redox signed-regdb test composite from
+`4233289823f4366c8ce55e9d867fbe3e60baf955` links and imports all four.
+Vermagic: `6.18.64 SMP mod_unload aarch64`.
+
+- Kernel config SHA-256: `fb1e740057f8b0e2bba66b4f37312c7f387d3866c9c14d67459fae177a57942c`
+- Module.symvers SHA-256: `6909ebab39f1b1164cc11d5678fa1a17640285d237115b1c2d9068e23b2884f5`
+- Image SHA-256: `e9d78a04c550a9e1d933cb46767d0de3ea264d434807c5548d3a5394f1f32329`
+- Test module SHA-256: `d3f366bf61e47758a30388663f6f54c27c12404ff99f2048b45c78a4ecee11d6`
+
+This is a full target kernel and diagnostic regulatory module link,
+not an actual native production APK or physical radio test.
+
+The new rebuild helper was exercised with the real signed
+wireless-regdb-2026.09.03-r2 APK. Both clean rounds ran `apk mkpkg`;
+the three files had SHA-256
+`39d2454c5d2665c9d0abd899ff0e579e9bb4e6204a44e1c9052d85b2ca6bbe59`
+using the same temporary build key, and all three signatures verified.
+Missing compile log, changed source digest, hardlinked rebuild outputs
+and changed APK bytes were each rejected. Temporary build artifacts and
+keys were removed after qualification.
