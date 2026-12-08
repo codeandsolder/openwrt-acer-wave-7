@@ -32,6 +32,16 @@ for name in ipq qcn; do
 done
 printf 'qcom,ipq5332-wifi\000' > "$dt/ipq/compatible"
 printf 'qcom,qcn6432-wifi\000' > "$dt/qcn/compatible"
+printf '\000\000\000\123' > "$dt/qcn/qcom,board_id"
+mkdir -p "$sys/module/firmware_class/parameters" "$work/lib/firmware/ath12k/QCN6432/hw1.0"
+: > "$sys/module/firmware_class/parameters/path"
+firmware="$work/lib/firmware"
+bdf=QCN6432/hw1.0/board.bin
+printf '5 GHz fixture' > "$firmware/ath12k/$bdf"
+(cd "$firmware/ath12k" && sha256sum "$bdf") > "$work/native-radio-firmware-5g.sha256"
+printf '6 GHz fixture' > "$firmware/ath12k/$bdf"
+(cd "$firmware/ath12k" && sha256sum "$bdf") > "$work/native-radio-firmware-6g.sha256"
+printf '5 GHz fixture' > "$firmware/ath12k/$bdf"
 cp "$pd1/phandle" "$dt/ipq/qcom,rproc"
 cp "$pd2/phandle" "$dt/qcn/qcom,rproc"
 # Deliberately nonconsecutive, reordered numbers, and unrelated processor.
@@ -136,6 +146,26 @@ printf 'wireless_production_test separate\n' > "$marker"
 reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
 [ ! -e "$work/attempted" ] && [ ! -e "$work/modprobe" ]
 printf '%s separate\n' "$module" > "$marker"
+# Reject stale live calibration before the sole explicit module load.
+printf '\000\000\000\221' > "$dt/qcn/qcom,board_id"
+reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+[ ! -e "$work/attempted" ] && [ ! -e "$work/modprobe" ]
+printf '6 GHz fixture' > "$firmware/ath12k/$bdf"
+wave7_native_radio_firmware_guard "$marker" "$sys" "$firmware" "$(uname -r)"
+printf '\000\000\000\123' > "$dt/qcn/qcom,board_id"
+printf '5 GHz fixture' > "$firmware/ath12k/$bdf"
+for override in "updates/$(uname -r)" updates "$(uname -r)"; do
+    mkdir -p "$firmware/$override/ath12k"
+    reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+    rmdir "$firmware/$override/ath12k"
+done
+printf '/other\n' > "$sys/module/firmware_class/parameters/path"
+reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+: > "$sys/module/firmware_class/parameters/path"
+ln -s "$bdf" "$firmware/ath12k/extra"
+reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
+rm "$firmware/ath12k/extra"
+[ ! -e "$work/attempted" ] && [ ! -e "$work/modprobe" ]
 reject wave7_native_radio_start "$marker" "$sys" "$etc" "$work/load.log" "$work/attempted"
 [ -e "$work/attempted" ]
 [ "$(wc -l < "$work/modprobe")" -eq 1 ]
@@ -267,7 +297,14 @@ printf '%s\n' 'wireless_ath12k_native separate' > "$image/etc/wave7/native-radio
 moddir="$image/lib/modules/6.18.64"
 reject "$guard_image" "$image"
 printf 'fixture' > "$moddir/wireless_ath12k_native.ko"
+reject "$guard_image" "$image"
+for band in 5g 6g; do
+    "$repo/scripts/wave7/stage-firmware.sh" manifest "$band" > "$image/etc/wave7/native-radio-firmware-$band.sha256"
+done
 "$guard_image" "$image"
+printf 'changed\n' >> "$image/etc/wave7/native-radio-firmware-6g.sha256"
+reject "$guard_image" "$image"
+"$repo/scripts/wave7/stage-firmware.sh" manifest 6g > "$image/etc/wave7/native-radio-firmware-6g.sha256"
 for bad in ath12k cfg80211 mac80211 wireless_production_test wireless_genl_probe wireless_redox_probe wireless_mt7925_probe wireless_future_native; do
     printf fixture > "$moddir/$bad.ko"
     reject "$guard_image" "$image"

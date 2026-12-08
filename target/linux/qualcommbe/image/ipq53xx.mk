@@ -23,12 +23,13 @@ define Build/fit-inline-rootfs
 endef
 
 define Build/verify-wave7-firmware
-	$(TOPDIR)/scripts/wave7/stage-firmware.sh verify-root "$(TARGET_DIR)"
+	test "$$($(TOPDIR)/scripts/wave7/stage-firmware.sh selected-band $(TOPDIR)/.config)" = "$(1)"
+	$(TOPDIR)/scripts/wave7/stage-firmware.sh verify-root "$(TARGET_DIR)" $(1)
 endef
 
 define Build/verify-wave7-bootargs
-	$(TOPDIR)/scripts/wave7/verify-boot-mode-dtb.sh $(1) \
-		$(KDIR)/image-ipq5332-acer-wave7$(if $(filter ram,$(1)),-initramfs).dtb \
+	$(TOPDIR)/scripts/wave7/verify-boot-mode-dtb.sh $(word 1,$(1)) \
+		$(KDIR)/image-$(word 2,$(1))$(if $(filter ram,$(word 1,$(1))),-initramfs).dtb \
 		$(LINUX_DIR)/scripts/dtc/dtc
 endef
 
@@ -43,10 +44,10 @@ define Device/acer_wave7-common
 	BOARD_NAME := acer_wave7
 	SUPPORTED_DEVICES := acer,wave7
 	DEVICE_PACKAGES := kmod-dsa-rtl8365mb ethtool phytool
-	KERNEL := verify-wave7-firmware | kernel-bin | lzma | \
-		verify-wave7-bootargs nand | fit lzma $$(KDIR)/image-ipq5332-acer-wave7.dtb
-	KERNEL_INITRAMFS := verify-wave7-firmware | kernel-bin | lzma | \
-		verify-wave7-bootargs ram | fit lzma $$(KDIR)/image-ipq5332-acer-wave7-initramfs.dtb with-initrd | pad-to 64k
+	KERNEL := verify-wave7-firmware 5g | kernel-bin | lzma | \
+		verify-wave7-bootargs nand ipq5332-acer-wave7 | fit lzma $$(KDIR)/image-ipq5332-acer-wave7.dtb
+	KERNEL_INITRAMFS := verify-wave7-firmware 5g | kernel-bin | lzma | \
+		verify-wave7-bootargs ram ipq5332-acer-wave7 | fit lzma $$(KDIR)/image-ipq5332-acer-wave7-initramfs.dtb with-initrd | pad-to 64k
 	KERNEL_INITRAMFS_SUFFIX := .itb
 endef
 define Device/acer_wave7
@@ -59,15 +60,19 @@ define Build/verify-wave7-native-radio
 	$(TOPDIR)/scripts/wave7/verify-native-radio-image.sh "$(TARGET_DIR)"
 endef
 
+WAVE7_NATIVE_RF := $(if $(filter y,$(CONFIG_WAVE7_NATIVE_RF_6GHZ)),6g,5g)
+WAVE7_NATIVE_DTS := ipq5332-acer-wave7-native-$(WAVE7_NATIVE_RF)
+
 define Device/acer_wave7_native
 	$(call Device/acer_wave7-common)
+	DEVICE_DTS := $(WAVE7_NATIVE_DTS) $(WAVE7_NATIVE_DTS)-initramfs
 	DEVICE_VARIANT := Native Rust wireless
 	DEFAULT := n
 	DEVICE_PACKAGES += kmod-wireless-redox-ath12k iw wifi-scripts wireless-regdb \
 		kmod-qrtr-smd kmod-qrtr-mhi
-	KERNEL := verify-wave7-native-radio | verify-wave7-firmware | kernel-bin | lzma | \
-		verify-wave7-bootargs nand | fit lzma $$(KDIR)/image-ipq5332-acer-wave7.dtb
-	KERNEL_INITRAMFS := verify-wave7-native-radio | verify-wave7-firmware | kernel-bin | lzma | \
-		verify-wave7-bootargs ram | fit lzma $$(KDIR)/image-ipq5332-acer-wave7-initramfs.dtb with-initrd | pad-to 64k
+	KERNEL := verify-wave7-native-radio | verify-wave7-firmware $(WAVE7_NATIVE_RF) | kernel-bin | lzma | \
+		verify-wave7-bootargs nand $(WAVE7_NATIVE_DTS) | fit lzma $$(KDIR)/image-$(WAVE7_NATIVE_DTS).dtb
+	KERNEL_INITRAMFS := verify-wave7-native-radio | verify-wave7-firmware $(WAVE7_NATIVE_RF) | kernel-bin | lzma | \
+		verify-wave7-bootargs ram $(WAVE7_NATIVE_DTS) | fit lzma $$(KDIR)/image-$(WAVE7_NATIVE_DTS)-initramfs.dtb with-initrd | pad-to 64k
 endef
 TARGET_DEVICES += acer_wave7_native

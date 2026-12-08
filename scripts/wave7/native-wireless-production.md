@@ -115,3 +115,65 @@ declared RAM-only entries. Thirteen RAM rejection cases exercise image
 alignment/padding, ELF identity and symbol bounds, compressed archive
 and newc corruption, duplicate/unsafe paths, file bytes, permissions,
 symlink destinations and missing/extra entries.
+
+## Physical RF selection
+
+The QCN6432 front end has two distinct hardware selections, not two
+simultaneously usable RF bands. Native Kconfig explicitly selects
+WAVE7_NATIVE_RF_5GHZ (default, board ID 0x53) or
+WAVE7_NATIVE_RF_6GHZ (board ID 0x91). Both native NAND and RAM DTBs
+drive GPIO49/50 to the corresponding verified RF switch state. The
+original stock image retains its original 5 GHz DTB and pins.
+Channel width is still userspace policy.
+
+For the currently deployed 6 GHz lab RF path, replace the 5 GHz
+selection in the production fragment before resolving Kconfig.
+After make defconfig, stage the verified base vendor tree:
+
+    scripts/wave7/stage-firmware.sh selected-band .config
+    # 5 GHz:
+    scripts/wave7/stage-firmware.sh stage "$VENDOR_ATH12K"
+    # 6 GHz, after resolving that choice:
+    scripts/wave7/stage-firmware.sh stage "$VENDOR_ATH12K" "$SIX_GHZ_DONOR"
+
+The donor root must contain exactly QCN6432/hw1.0/board.bin and
+QCN6432/hw1.0/caldata_1.bin. Use the already verified board-specific
+pair from the retained 20261128-band-6g160 image; extract only those
+paths in private scratch and use the extracted ath12k directory.
+The base source is the original 45-file WBE1.4-01734 vendor tree.
+Both selections stage exactly 46 files, including QDSS. The existing
+RF trial tools use the same base and 6 GHz override pins. Both image
+recipes verify the resolved choice and complete firmware closure.
+
+The production APK contains both complete pinned manifests, independently
+of band. The startup owner selects the immutable manifest according to
+the live DT board ID, rejects higher-priority firmware loader paths and
+nonregular entries, and hashes the live /lib/firmware/ath12k tree
+immediately before modprobe. This prevents a stale NAND overlay from
+substituting calibration or executable firmware. The artifact gate
+checks the manifests against the APK and image, the resolved band and
+the actual emitted DTB pair. Do not automatically reuse the old stock
+MLO configuration for the initial separate-wiphy driver.
+
+### RF integration receipt — 2026-12-08
+
+The restored stock image (boot a0a58c7e-3367-47f1-b2ce-6817babc4ff1)
+is Linux 6.18.64 r0+39019-fd9d5b09c1-ap-dhcp-guard8. It runs board ID
+0x91, channel 5 / 160 MHz (center 6025 MHz), and the 2.4 GHz link.
+Both immutable and live firmware trees match all 46 hashes under the
+6 GHz manifest. The new firmware guard passed on the actual device's
+BusyBox/sysfs, with no custom or higher-priority firmware path.
+Read-only leases were released, with no configuration changes.
+
+All six DTBs (original NAND/RAM and native 5/6 GHz pairs) compiled
+with the actual prepared OpenWrt ARM64 CPP and Linux 6.18.64 DT
+compiler. Native DT property inventory matched the existing exact RF
+transition contract, including bootargs and reserved memory. Both
+resolved native band selections staged actual private firmware and
+passed the actual image recipe, rejected cross-band selection, and
+generated exact immutable manifests through the real package install
+recipe (not a built APK). Wrong donor, corrupt donor and symlink
+rejections preserved the valid overlay. The existing 25-case RF
+transition matrix, supervisor contrast regression, upgrade identity,
+boot policy and ten real Kconfig scenarios passed. No native driver
+build or physical RF operation is claimed.

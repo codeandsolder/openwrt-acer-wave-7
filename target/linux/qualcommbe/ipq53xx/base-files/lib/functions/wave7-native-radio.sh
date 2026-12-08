@@ -238,6 +238,53 @@ wave7_native_radio_guard() {
 	wave7_native_radio_check "$sys" "$module" "$state" "$layout"
 }
 
+# The immutable package owns both RF manifests. The live DT determines
+# which applies; never read the corresponding pins through UBIFS.
+wave7_native_radio_rf_band() {
+	local sys="$1" qcn id
+	qcn=$(wave7_native_radio_platform "$sys" qcom,qcn6432-wifi) || return 1
+	id=$(hexdump -v -e '1/1 "%02x"' "$qcn/of_node/qcom,board_id") || return 1
+	case "$id" in
+		00000053) printf '%s\n' 5g ;;
+		00000091) printf '%s\n' 6g ;;
+		*) return 1 ;;
+	esac
+}
+
+# Check the actual firmware-loader search order, not just /rom. A stale
+# overlay or higher-priority override must not change the qualified RF
+# path or executable firmware while using a valid immutable marker.
+wave7_native_radio_verify_firmware() (
+	local sys="$1" firmware="$2" release="$3" pins="$4"
+	local path custom expected actual nonregular
+	[ -r "$sys/module/firmware_class/parameters/path" ] || return 1
+	custom=$(cat "$sys/module/firmware_class/parameters/path") || return 1
+	[ -z "$custom" ] || { echo "unexpected firmware_class.path"; return 1; }
+	for path in "updates/$release" updates "$release"; do
+		[ ! -e "$firmware/$path/ath12k" ] && [ ! -L "$firmware/$path/ath12k" ] ||
+			{ echo "higher-priority firmware tree: $path"; return 1; }
+	done
+	[ -d "$firmware/ath12k" ] && [ ! -L "$firmware/ath12k" ] || return 1
+	nonregular=$(find "$firmware/ath12k" ! -type d ! -type f -print) || return 1
+	[ -z "$nonregular" ] || { echo "nonregular live firmware entry"; return 1; }
+	expected=$(printf '%s\n' "$pins" | awk '{print $2}' | LC_ALL=C sort) || return 1
+	cd "$firmware/ath12k" || return 1
+	actual=$(find . -type f -print | sed 's@^./@@' | LC_ALL=C sort) || return 1
+	[ "$actual" = "$expected" ] || { echo "live firmware file set mismatch"; return 1; }
+	printf '%s\n' "$pins" | sha256sum -c - >/dev/null ||
+		{ echo "live firmware checksum mismatch"; return 1; }
+)
+
+wave7_native_radio_firmware_guard() {
+	local marker="$1" sys="$2" firmware="$3" release="$4" band manifest pins
+	band=$(wave7_native_radio_rf_band "$sys") || { echo "unknown native RF path"; return 1; }
+	manifest="${marker%/*}/native-radio-firmware-$band.sha256"
+	[ -f "$manifest" ] && [ ! -L "$manifest" ] || { echo "missing immutable RF manifest"; return 1; }
+	pins=$(cat "$manifest") || return 1
+	wave7_native_radio_verify_firmware "$sys" "$firmware" "$release" "$pins" || return 1
+	printf 'Verified live %s firmware and calibration\n' "$band"
+}
+
 # The hard watchdog is independent of this worker. No retry of a failed
 # module insertion, no device unbind or remoteproc state writes.
 wave7_native_radio_start() {
@@ -247,6 +294,7 @@ wave7_native_radio_start() {
 	layout=${policy##* }
 	wave7_native_radio_no_autoload "$etc" || { echo "unexpected wireless autoload"; return 1; }
 	wave7_native_radio_check "$sys" "$module" offline "$layout" || return 1
+	wave7_native_radio_firmware_guard "$marker" "$sys" "${etc%/etc}/lib/firmware" "$(uname -r)" || return 1
 	touch "$receipt" || return 1
 	printf 'ABOUT_TO_MODPROBE %s\n' "$module"
 	modprobe "$module" > "$output" 2>&1 || { echo "native modprobe failed"; return 1; }

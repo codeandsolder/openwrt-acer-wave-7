@@ -1,0 +1,16 @@
+choice
+	prompt "Wave 7 native external radio RF path"
+	depends on TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native
+	default WAVE7_NATIVE_RF_5GHZ
+	help
+	  Select the physical QCN6432 RF switch path, board identity and
+	  matching private calibration data. This is not a channel-width
+	  setting; configure channel width in userspace.
+
+config WAVE7_NATIVE_RF_5GHZ
+	bool "5 GHz (board ID 0x53)"
+
+config WAVE7_NATIVE_RF_6GHZ
+	bool "6 GHz (board ID 0x91)"
+
+endchoice

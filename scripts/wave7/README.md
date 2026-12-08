@@ -93,8 +93,12 @@ The stage command verifies the **45 private vendor files** against
 firmware.sha256 and the separately versioned QDSS trace configuration
 against diagnostic-firmware.sha256. It assembles the complete 46-file
 tree into the Git-ignored OpenWrt files/lib/firmware/ath12k overlay.
-Image recipes verify the installed rootfs against **both** manifests and
-refuse incomplete, altered, or unexpected firmware files.
+The native production profile also supports an explicitly selected
+6 GHz external RF path; see native-wireless-production.md for the two
+additional pinned donor files and resolved Kconfig selection. The stock
+profile remains 5 GHz. Image recipes verify the selected manifest against
+the installed rootfs and refuse incomplete, altered, nonregular, or
+unexpected firmware files.
 
 The QDSS diagnostic configuration is maintained as a tiny, non-vendor
 source artifact in scripts/wave7/diagnostic-firmware/. Never commit the

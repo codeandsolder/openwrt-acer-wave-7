@@ -15,7 +15,10 @@ PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=LICENSE
 PKG_BUILD_PARALLEL:=1
 NATIVE_GENL_PATCH:=$(TOPDIR)/target/linux/qualcommbe/patches-6.18/0508-netlink-native-family-dispatch-and-socket-cookie.patch
-PKG_FILE_DEPENDS:=$(NATIVE_GENL_PATCH)
+WAVE7_FIRMWARE_PINS:=$(TOPDIR)/scripts/wave7
+PKG_FILE_DEPENDS:=$(NATIVE_GENL_PATCH) $(WAVE7_FIRMWARE_PINS)/firmware.sha256 \
+  $(WAVE7_FIRMWARE_PINS)/firmware-6ghz.sha256 $(WAVE7_FIRMWARE_PINS)/diagnostic-firmware.sha256 \
+  $(WAVE7_FIRMWARE_PINS)/stage-firmware.sh
 PKG_CONFIG_DEPENDS:=CONFIG_PACKAGE_kmod-wireless-redox-ath12k CONFIG_PACKAGE_kmod-wireless-redox-qualification
 PKG_EXTMOD_SUBDIRS:=$(if $(filter y m,$(CONFIG_PACKAGE_kmod-wireless-redox-ath12k)),kernel/production/ath12k,kernel/probe)
 
@@ -66,6 +69,8 @@ endef
 define KernelPackage/wireless-redox-ath12k/install
 	$(INSTALL_DIR) $(1)/etc/wave7
 	printf '%s\n' 'wireless_ath12k_native separate' > "$(1)/etc/wave7/native-radio-policy"
+	$(WAVE7_FIRMWARE_PINS)/stage-firmware.sh manifest 5g > "$(1)/etc/wave7/native-radio-firmware-5g.sha256"
+	$(WAVE7_FIRMWARE_PINS)/stage-firmware.sh manifest 6g > "$(1)/etc/wave7/native-radio-firmware-6g.sha256"
 endef
 
 define Build/Prepare

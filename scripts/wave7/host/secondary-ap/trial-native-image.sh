@@ -24,6 +24,7 @@ direct_ip=192.168.76.2
 router=192.168.76.1
 mac=70:5a:6f:5a:bb:14
 attestor=$(dirname "$(realpath "$0")")/attest-management.sh
+manifest_tool=$(dirname "$(realpath "$0")")/../../stage-firmware.sh
 upstream=/home/jan/scripts/wave7/secondary-ap-guard8/lab-upstream.sh
 digest(){ sha256sum "$1" | cut -d' ' -f1; }
 fail(){ echo "RADIO_TRIAL_FAIL $*" >&2; exit 1; }
@@ -71,18 +72,17 @@ verify_artifacts(){
     # differ only in the two stock board-specific external-radio files.
     if jq -e 'has("band_profile")' "$candidate_manifest" >/dev/null ||
        jq -e 'has("band_profile")' "$rollback_manifest" >/dev/null; then
-        local m name expected_board expected_cal
+        local m name band pins expected_board expected_cal
         for m in "$candidate_manifest" "$rollback_manifest"; do
             name=$(jq -er '.band_profile // "5g80"' "$m")
             case "$name" in
-                5g80|5g160)
-                    expected_board=f63bb6540a01b18dd342493f7cac32573ceb5888b048a92da6600a21633f42f7
-                    expected_cal=ee077ea46ebe8d9dae38af54bf4a03881742e2ac80a24a7e852f6398817e1aa5 ;;
-                6g80|6g160)
-                    expected_board=bdfdf48ff3c3859997dd4afceaa72c561d72926923138bdb20f142a28b78f811
-                    expected_cal=5e2cc782f6f0cd002b5243d27f99f432de3c88d72b5baa5b0544033359df0e3b ;;
+                5g80|5g160) band=5g ;;
+                6g80|6g160) band=6g ;;
                 *) fail 'invalid band profile' ;;
             esac
+            pins=$("$manifest_tool" manifest "$band") || fail 'RF pin manifest'
+            expected_board=$(awk '$2=="QCN6432/hw1.0/board.bin" {print $1}' <<< "$pins")
+            expected_cal=$(awk '$2=="QCN6432/hw1.0/caldata_1.bin" {print $1}' <<< "$pins")
             jq -e --arg b "$expected_board" --arg c "$expected_cal" '
               .radio_sha256["QCN6432/hw1.0/board.bin"] == $b and
               .radio_sha256["QCN6432/hw1.0/caldata_1.bin"] == $c' "$m" >/dev/null ||

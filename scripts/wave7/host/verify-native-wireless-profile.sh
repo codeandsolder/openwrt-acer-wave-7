@@ -59,6 +59,17 @@ cat "$base" scripts/wave7/native-wireless-production.config > "$work/production.
 "$conf" --defconfig "$work/production.input" -w "$work/production.config" Config.in
 grep -Fxq 'CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native=y' "$work/production.config"
 grep -Fxq 'CONFIG_TARGET_PROFILE="DEVICE_acer_wave7_native"' "$work/production.config"
+rf=scripts/wave7/stage-firmware.sh
+test "$("$rf" selected-band "$work/production.config")" = 5g
+sed 's/^CONFIG_WAVE7_NATIVE_RF_5GHZ=y$/CONFIG_WAVE7_NATIVE_RF_6GHZ=y/' "$work/production.input" > "$work/production-6g.input"
+"$conf" --defconfig "$work/production-6g.input" -w "$work/production-6g.config" Config.in
+test "$("$rf" selected-band "$work/production-6g.config")" = 6g
+grep -Fxq 'CONFIG_PACKAGE_kmod-wireless-redox-ath12k=y' "$work/production-6g.config"
+cat "$base" > "$work/stock-6g.input"
+printf '%s
+' CONFIG_WAVE7_NATIVE_RF_6GHZ=y >> "$work/stock-6g.input"
+"$conf" --defconfig "$work/stock-6g.input" -w "$work/stock-6g.config" Config.in
+test "$("$rf" selected-band "$work/stock-6g.config")" = 5g
 for feature in TARGET_ROOTFS_SQUASHFS TARGET_ROOTFS_INITRAMFS TARGET_INITRAMFS_COMPRESSION_LZMA; do
     rg -Fxq "CONFIG_$feature=y" "$work/production.config"
 done

@@ -15,14 +15,15 @@ PROFILES = {
     '6g80': (6, 5, 80, 5985),
     '6g160': (6, 5, 160, 6025),
 }
-PINS = {
-    'QCN6432/hw1.0/board.bin': (
-        'f63bb6540a01b18dd342493f7cac32573ceb5888b048a92da6600a21633f42f7',
-        'bdfdf48ff3c3859997dd4afceaa72c561d72926923138bdb20f142a28b78f811'),
-    'QCN6432/hw1.0/caldata_1.bin': (
-        'ee077ea46ebe8d9dae38af54bf4a03881742e2ac80a24a7e852f6398817e1aa5',
-        '5e2cc782f6f0cd002b5243d27f99f432de3c88d72b5baa5b0544033359df0e3b'),
-}
+def read_pins(name):
+    manifest = Path(__file__).resolve().parents[2] / name
+    return {path: digest for digest, path in
+            (line.split('  ', 1) for line in manifest.read_text().splitlines())}
+
+
+base_pins = read_pins('firmware.sha256')
+PINS = {path: (base_pins[path], digest)
+        for path, digest in read_pins('firmware-6ghz.sha256').items()}
 TLMM = '/soc@0/pinctrl@1000000'
 RADIO = '/soc@0/wifi'
 HOGS = ('wave7-rf-select-49', 'wave7-rf-select-50')
@@ -148,6 +149,35 @@ def hog_properties(profile, index):
     return {'gpio-hog': b'', 'gpios': struct.pack('>II', 49 + index, 0),
             'line-name': name.encode() + b'\0',
             'output-high' if high else 'output-low': b''}
+
+
+def verify_rf_dtb(data, profile):
+    """Check the compiled native physical board selection itself."""
+    nodes, props = properties(data)
+    require(profile in PROFILES, 'invalid RF profile')
+    require(props[TLMM, 'compatible'] == b'qcom,ipq5332-tlmm\0',
+            'wrong GPIO controller')
+    require(props[RADIO, 'compatible'] == b'qcom,qcn6432-wifi\0',
+            'wrong external radio')
+    require(props[RADIO, 'qcom,board_id'] == struct.pack('>I', band_id(profile)),
+            'wrong native RF board ID')
+    require(props.get((TLMM, 'status'), b'okay\0') == b'okay\0',
+            'disabled GPIO controller')
+    for index, name in enumerate(HOGS):
+        node = TLMM + '/' + name
+        actual = {key[1]: value for key, value in props.items() if key[0] == node}
+        require(node in nodes and actual == hog_properties(profile, index)
+                and not any(n.startswith(node + '/') for n in nodes),
+                'wrong native RF switch ' + name)
+    # No other TLMM hog may drive either of the physical RF selects.
+    for node in nodes:
+        if node.startswith(TLMM + '/') and (node, 'gpio-hog') in props:
+            cells = props[node, 'gpios']
+            require(len(cells) % 8 == 0, 'unexpected GPIO hog cells')
+            if node not in {TLMM + '/' + name for name in HOGS}:
+                require(not any(pin in (49, 50)
+                                for pin, _ in struct.iter_unpack('>II', cells)),
+                        'competing RF GPIO hog')
 
 
 def expected_dtb(before, profile, source=None):

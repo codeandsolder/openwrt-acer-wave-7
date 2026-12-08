@@ -16,6 +16,13 @@ policy=$(wave7_native_radio_policy "$root/etc/wave7/native-radio-policy") ||
 [ "$policy" = "wireless_ath12k_native separate" ] || fail "unexpected radio policy: $policy"
 wave7_native_radio_no_autoload "$root/etc" ||
 	fail "conflicting wireless autoload"
+# Both manifests are package content, independent of the selected RF path.
+for band in 5g 6g; do
+	manifest="$root/etc/wave7/native-radio-firmware-$band.sha256"
+	[ -f "$manifest" ] && [ ! -L "$manifest" ] || fail "missing immutable $band firmware pins"
+	"$here/stage-firmware.sh" manifest "$band" | cmp -s - "$manifest" ||
+		fail "incorrect immutable $band firmware pins"
+done
 
 # OpenWrt installs the one uncompressed module into the release directory.
 # Inspect the whole module tree, including nested or compressed competitors,

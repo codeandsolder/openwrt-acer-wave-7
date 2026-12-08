@@ -39,6 +39,7 @@ VERSION_NUMBER:=SNAPSHOT
 REVISION:=r-fixture
 all: $(WORK)/$(PROFILE).bin
 	@printf '%s\n' $(call metadata_json) > $(WORK)/$(PROFILE).json
+	@printf '%s\n' '$(DEVICE_DTS)' '$(KERNEL)' '$(KERNEL_INITRAMFS)' > $(WORK)/$(PROFILE).recipe
 $(WORK)/$(PROFILE).bin: $(WORK)/kernel $(WORK)/root
 	$(call Build/sysupgrade-tar)
 MAKE
@@ -52,6 +53,19 @@ for profile in acer_wave7 acer_wave7_native; do
     # The real recipe may pad squashfs to 1024-byte alignment.
     cmp -n "$(stat -c %s "$work/root")" "$work/root" <(tar xOf "$work/$profile.bin" sysupgrade-acer_wave7/root)
     jq -e '.version.board=="acer_wave7" and .version.target=="qualcommbe/ipq53xx" and .supported_devices==["acer,wave7"]' "$work/$profile.json" >/dev/null
+done
+# Both native RF selections must couple the firmware and DTB recipes;
+# stock remains the original unprofiled 5 GHz hardware description.
+rg -Fxq 'ipq5332-acer-wave7 ipq5332-acer-wave7-initramfs' "$work/acer_wave7.recipe"
+for band in 5g 6g; do
+    selection=
+    [[ $band != 6g ]] || selection=y
+    make --no-print-directory -f "$work/profile.mk" WORK="$work" PROFILE=acer_wave7_native CONFIG_WAVE7_NATIVE_RF_6GHZ="$selection" all
+    recipe="$work/acer_wave7_native.recipe"
+    rg -Fxq "ipq5332-acer-wave7-native-$band ipq5332-acer-wave7-native-$band-initramfs" "$recipe"
+    test "$(rg -Fc "verify-wave7-firmware $band |" "$recipe")" = 2
+    rg -Fq "verify-wave7-bootargs nand ipq5332-acer-wave7-native-$band |" "$recipe"
+    rg -Fq "verify-wave7-bootargs ram ipq5332-acer-wave7-native-$band |" "$recipe"
 done
 # A profile name must never be accepted as the physical board name.
 TOPDIR="$repo" sh scripts/sysupgrade-tar.sh --board acer_wave7_native --kernel "$work/kernel" --rootfs "$work/root" "$work/wrong.bin"

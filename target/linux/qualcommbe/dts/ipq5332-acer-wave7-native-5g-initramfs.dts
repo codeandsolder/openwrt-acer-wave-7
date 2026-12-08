@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR BSD-3-Clause)
+#include "ipq5332-acer-wave7-initramfs.dts"
+#define WAVE7_RF_6GHZ 0
+#include "ipq5332-acer-wave7-native-rf.dtsi"
