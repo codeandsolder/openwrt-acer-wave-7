@@ -18,7 +18,8 @@ NATIVE_GENL_PATCH:=$(TOPDIR)/target/linux/qualcommbe/patches-6.18/0508-netlink-n
 WAVE7_FIRMWARE_PINS:=$(TOPDIR)/scripts/wave7
 PKG_FILE_DEPENDS:=$(NATIVE_GENL_PATCH) $(WAVE7_FIRMWARE_PINS)/firmware.sha256 \
   $(WAVE7_FIRMWARE_PINS)/firmware-6ghz.sha256 $(WAVE7_FIRMWARE_PINS)/diagnostic-firmware.sha256 \
-  $(WAVE7_FIRMWARE_PINS)/stage-firmware.sh
+  $(WAVE7_FIRMWARE_PINS)/stage-firmware.sh \
+  $(WAVE7_FIRMWARE_PINS)/host/check-native-regdb-kernel.sh
 PKG_CONFIG_DEPENDS:=CONFIG_PACKAGE_kmod-wireless-redox-ath12k CONFIG_PACKAGE_kmod-wireless-redox-qualification
 PKG_EXTMOD_SUBDIRS:=$(if $(filter y m,$(CONFIG_PACKAGE_kmod-wireless-redox-ath12k)),kernel/production/ath12k,kernel/probe)
 
