@@ -179,6 +179,12 @@ jobs:
             scripts/wave7
             include/cmake.mk
             include/kernel.mk
+            include/image.mk
+            include/image-commands.mk
+            scripts/sysupgrade-tar.sh
+            scripts/functions.sh
+            target/linux/qualcommbe/image/ipq53xx.mk
+            target/linux/qualcommbe/base-files/lib/upgrade/platform.sh
             include/rust-values.mk
             include/package-pack.mk
             tools/rust/files
