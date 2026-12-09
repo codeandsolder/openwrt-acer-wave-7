@@ -1,0 +1,275 @@
+diff --git a/factoryreset.c b/factoryreset.c
+index 0985b3a..e4d5788 100644
+--- a/factoryreset.c
++++ b/factoryreset.c
+@@ -31,6 +31,7 @@
+ 
+ #include "libfstools/libfstools.h"
+ #include "libfstools/volume.h"
++#include "libfstools/common.h"
+ 
+ static int jffs2_mark(struct volume *v);
+ 
+@@ -43,15 +44,25 @@ ask_user(void)
+ 	return 0;
+ }
+ 
+-static int jffs2_reset(struct volume *v, int reset, int keep)
++static int jffs2_reset(struct volume *v, int reset, int keep, bool named)
+ {
+-	char *mp;
++	char *mp, *root;
+ 
+ 	mp = find_mount_point(v->blk, 1);
++	/* A named overlay may contain installation state outside upper/work.
++	 * Reset only the mounted root's actual upper filesystem; never mark
++	 * an unmounted volume for erasure or select the vendor fallback. */
++	root = named ? find_mount("/") : NULL;
++	if (named && (!mp || strcmp(mp, "/overlay") || !root ||
++		      strcmp(root, "overlayfs:/overlay"))) {
++		ULOG_ERR("named overlay is not the active mounted root; refusing raw erase\n");
++		free(mp);
++		return -1;
++	}
+ 	if (mp) {
+ 		ULOG_INFO("%s is mounted as %s, only erasing files\n", v->blk, mp);
+ 		fs_state_set("/overlay", FS_STATE_PENDING);
+-		overlay_delete(mp, keep);
++		overlay_delete(mp, keep, named);
+ 		mount(mp, "/", NULL, MS_REMOUNT, 0);
+ 	} else {
+ 		ULOG_INFO("%s is not mounted\n", v->blk);
+@@ -103,6 +114,9 @@ static int jffs2_mark(struct volume *v)
+ int main(int argc, char **argv)
+ {
+ 	struct volume *v;
++	char dataparam[OVERLAY_NAME_SIZE];
++	char *dataname;
++	bool named;
+ 	int ch, yes = 0, reset = 0, keep = 0;
+ 
+ 	if (!strcmp(basename(argv[0]), "jffs2reset"))
+@@ -136,14 +150,20 @@ int main(int argc, char **argv)
+ 		return -1;
+ 	}
+ 
+-	v = volume_find("rootfs_data");
+-	if (!v) {
+-		ULOG_ERR("MTD partition 'rootfs_data' not found\n");
++	dataname = overlay_volume_name(dataparam, sizeof(dataparam));
++	named = dataname == dataparam;
++	v = volume_find(dataname);
++	if (!v || volume_init(v)) {
++		ULOG_ERR("overlay volume '%s' not found or unusable\n", dataname);
+ 		return -1;
+ 	}
+ 
+-	volume_init(v);
+-	if (!strcmp(*argv, "jffs2mark"))
++	if (!strcmp(basename(argv[0]), "jffs2mark")) {
++		if (named) {
++			ULOG_ERR("named overlay requires file-level factoryreset\n");
++			return -1;
++		}
+ 		return jffs2_mark(v);
+-	return jffs2_reset(v, reset, keep);
++	}
++	return jffs2_reset(v, reset, keep, named);
+ }
+diff --git a/libfstools/common.c b/libfstools/common.c
+index a948321..2b1ef3f 100644
+--- a/libfstools/common.c
++++ b/libfstools/common.c
+@@ -87,6 +87,16 @@ char *get_var_from_file(const char *filename, const char *name, char *out, int l
+ 	return NULL;
+ }
+ 
++/* All consumers must select the same writable overlay, not the vendor
++ * rootfs_data when a board explicitly names its own volume. */
++char *overlay_volume_name(char *buf, int len)
++{
++	char *name = get_var_from_file("/proc/cmdline", "fstools_overlay_name",
++				       buf, len);
++
++	return name ? name : "rootfs_data";
++}
++
+ int block_file_identify(FILE *f, uint64_t offset)
+ {
+ 	uint32_t magic = 0;
+diff --git a/libfstools/common.h b/libfstools/common.h
+index f34be50..c6ebdbf 100644
+--- a/libfstools/common.h
++++ b/libfstools/common.h
+@@ -19,11 +19,13 @@
+ #include "libfstools.h"
+ #include "volume.h"
+ 
++#define OVERLAY_NAME_SIZE 128
+ #define F2FS_MINSIZE		(100ULL * 1024ULL * 1024ULL)
+ 
+ int read_uint_from_file(char *dirname, char *filename, unsigned int *i);
+ char *read_string_from_file(const char *dirname, const char *filename, char *buf, size_t bufsz);
+ char *get_var_from_file(const char *filename, const char *name, char *out, int len);
++char *overlay_volume_name(char *buf, int len);
+ int block_file_identify(FILE *f, uint64_t offset);
+ int block_volume_format(struct volume *v, uint64_t offset, const char *bdev);
+ 
+diff --git a/libfstools/libfstools.h b/libfstools/libfstools.h
+index 340e2dc..b498019 100644
+--- a/libfstools/libfstools.h
++++ b/libfstools/libfstools.h
+@@ -58,7 +58,7 @@ extern int jffs2_switch(struct volume *v);
+ extern int handle_whiteout(const char *dir);
+ extern void foreachdir(const char *dir, int (*cb)(const char*));
+ 
+-extern void overlay_delete(const char *dir, bool keep_sysupgrade);
++extern void overlay_delete(const char *dir, bool keep_sysupgrade, bool keep_installation);
+ 
+ enum fs_state fs_state_get(const char *dir);
+ int fs_state_set(const char *dir, enum fs_state state);
+diff --git a/libfstools/overlay.c b/libfstools/overlay.c
+index ce17a99..447d216 100644
+--- a/libfstools/overlay.c
++++ b/libfstools/overlay.c
+@@ -39,6 +39,8 @@
+ #define OVERLAYDIR "/rom/overlay"
+ 
+ static bool keep_sysupgrade;
++static const char *keep_installation_root;
++#define INSTALLATION_DIR "persistent"
+ 
+ static int
+ handle_rmdir(const char *dir)
+@@ -61,6 +63,12 @@ handle_rmdir(const char *dir)
+ 		if (keep_sysupgrade && !strcmp(dt->d_name, "sysupgrade.tgz"))
+ 			continue;
+ 
++		/* Preserve even an unusable entry at the reserved state path;
++		 * reset is not an implicit new physical installation. */
++		if (keep_installation_root && !strcmp(dir, keep_installation_root) &&
++		    !strcmp(dt->d_name, INSTALLATION_DIR))
++			continue;
++
+ 		unlinkat(fd, dt->d_name, 0);
+ 	}
+ 
+@@ -70,8 +78,8 @@ handle_rmdir(const char *dir)
+ 	return 0;
+ }
+ 
+-void
+-foreachdir(const char *dir, int (*cb)(const char*))
++static void
++foreachdir_except(const char *dir, int (*cb)(const char*), const char *keep)
+ {
+ 	static char *globdir = NULL;
+ 	static size_t globdirlen = 0;
+@@ -109,15 +117,25 @@ foreachdir(const char *dir, int (*cb)(const char*))
+ 			if (len > 1)
+ 				dir[len - 1] = '\0';
+ 			err = lstat(gl.gl_pathv[j], &s);
++			/* Only the top-level reserved entry is excluded, never a
++			 * directory of the same name within ordinary settings. */
++			if (keep && !strcmp(strrchr(dir, '/') + 1, keep))
++				err = -1;
+ 			if (len > 1)
+ 				dir[len - 1] = '/';
+ 
+ 			if (!err && !S_ISLNK(s.st_mode))
+-				foreachdir(gl.gl_pathv[j], cb);
++				foreachdir_except(gl.gl_pathv[j], cb, NULL);
+ 	}
+ 	cb(dir);
+ }
+ 
++void
++foreachdir(const char *dir, int (*cb)(const char*))
++{
++	foreachdir_except(dir, cb, NULL);
++}
++
+ static void foreach_mount(int (*cb)(const char *, const char *))
+ {
+ 	FILE *fp = fopen("/proc/mounts", "r");
+@@ -137,10 +155,13 @@ static void foreach_mount(int (*cb)(const char *, const char *))
+ }
+ 
+ void
+-overlay_delete(const char *dir, bool _keep_sysupgrade)
++overlay_delete(const char *dir, bool _keep_sysupgrade, bool keep_installation)
+ {
+ 	keep_sysupgrade = _keep_sysupgrade;
+-	foreachdir(dir, handle_rmdir);
++	keep_installation_root = keep_installation ? dir : NULL;
++	foreachdir_except(dir, handle_rmdir,
++			  keep_installation ? INSTALLATION_DIR : NULL);
++	keep_installation_root = NULL;
+ }
+ 
+ static int
+@@ -440,6 +461,7 @@ int fs_state_set(const char *dir, enum fs_state state)
+ int mount_overlay(struct volume *v)
+ {
+ 	const char *overlay_mp = "/tmp/overlay";
++	char dataparam[OVERLAY_NAME_SIZE];
+ 	char *mp, *fs_name;
+ 	int err;
+ 
+@@ -474,7 +496,8 @@ int mount_overlay(struct volume *v)
+ 		}
+ 	case FS_STATE_PENDING:
+ 		ULOG_INFO("overlay filesystem has not been fully initialized yet\n");
+-		overlay_delete(overlay_mp, true);
++		overlay_delete(overlay_mp, true,
++			       overlay_volume_name(dataparam, sizeof(dataparam)) == dataparam);
+ 		break;
+ 	case FS_STATE_READY:
+ 		break;
+diff --git a/mount_root.c b/mount_root.c
+index 78a7366..4671c6d 100644
+--- a/mount_root.c
++++ b/mount_root.c
+@@ -24,8 +24,6 @@
+ #include "libfstools/volume.h"
+ #include "libfstools/common.h"
+ 
+-#define BUFLEN 64
+-
+ /*
+  * Called in the early (PREINIT) stage, when we immediately need some writable
+  * filesystem.
+@@ -33,14 +31,13 @@
+ static int
+ start(int argc, char *argv[3])
+ {
+-	char dataparam[BUFLEN];
+-	char *dataname = "rootfs_data";
++	char dataparam[OVERLAY_NAME_SIZE];
++	char *dataname;
+ 	struct volume *root;
+ 	struct volume *data;
+ 	struct stat s;
+ 
+-	if (get_var_from_file("/proc/cmdline", "fstools_overlay_name", dataparam, sizeof(dataparam)))
+-		dataname = dataparam;
++	dataname = overlay_volume_name(dataparam, sizeof(dataparam));
+ 
+ 	data = volume_find(dataname);
+ 
+@@ -115,12 +112,11 @@ stop(int argc, char *argv[1])
+ static int
+ done(int argc, char *argv[1])
+ {
+-	char dataparam[BUFLEN];
+-	char *dataname = "rootfs_data";
++	char dataparam[OVERLAY_NAME_SIZE];
++	char *dataname;
+ 	struct volume *v;
+ 
+-	if (get_var_from_file("/proc/cmdline", "fstools_overlay_name", dataparam, sizeof(dataparam)))
+-		dataname = dataparam;
++	dataname = overlay_volume_name(dataparam, sizeof(dataparam));
+ 
+ 	v = volume_find(dataname);
+ 
