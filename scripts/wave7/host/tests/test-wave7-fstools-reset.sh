@@ -1,29 +1,19 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Run the actual signed ARM64 fstools binary and library against private
+# Run the actual ARM64 fstools binary and library against private
 # regular-file fixtures. Only device/mount operations are intercepted.
+# TARGET_ROOT is either the extracted signed APK (preferred for release
+# acceptance) or the real selected CMake targets with their target runtime.
 set -euo pipefail
-[[ $# == 5 ]] || { echo "usage: $0 OPENWRT FSTOOLS_APK LIBC_APK LIBUBOX_APK SCRATCH" >&2; exit 2; }
+[[ $# == 3 ]] || { echo "usage: $0 OPENWRT TARGET_ROOT SCRATCH" >&2; exit 2; }
 tree=$(realpath -e "$1")
-package=$(realpath -e "$2")
-libc=$(realpath -e "$3")
-libubox=$(realpath -e "$4")
-scratch=$(realpath -e "$5")
+root=$(realpath -e "$2")
+scratch=$(realpath -e "$3")
 here=$(dirname "$(realpath "$0")")
 work=$(mktemp -d "$scratch/fstools-reset.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
-root="$work/root"
-mkdir -p "$root/etc/apk/keys"
-cp "$tree/public-key.pem" "$root/etc/apk/keys/"
-"$tree/scripts/wave7/host/verify-wave7-apk-signatures.sh" "$tree" "$root" "$work" "$package"
-apk="$tree/staging_dir/host/bin/apk"
 arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$tree/.config")
-# Extraction of the exact signed package, not rebuilding test sources
-# in place of its installed binaries.
-for input in "$libc" "$libubox" "$package"; do
-    "$apk" --allow-untrusted extract --destination "$root" --no-chown "$input"
-done
 test -x "$root/sbin/factoryreset"
 test -x "$root/sbin/mount_root"
 test -s "$root/lib/libfstools.so"
