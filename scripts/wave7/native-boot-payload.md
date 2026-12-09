@@ -80,3 +80,6 @@ It exercises both actual 46-file trees, explicit RF selection, corrupted
 or extra donor files, symlinks, missing donor and cross-band rejection,
 and unchanged valid staging on input failure. It never writes to the
 router or publishes any vendor firmware.
+
+For installation state that must survive configuration resets, see
+[persistent installation state](persistent-installation-state.md).
