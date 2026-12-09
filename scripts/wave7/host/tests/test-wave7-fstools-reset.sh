@@ -29,7 +29,9 @@ target=$(sed -n 's/^CONFIG_TARGET_NAME="\(.*\)"$/\1/p' "$tree/.config")
 staging="$tree/staging_dir/target-aarch64-openwrt-linux-musl_musl"
 gcc="$sdk/bin/$target-gcc"
 test -x "$gcc"
-cc=(/usr/local/libexec/sccache-client "$gcc" -I"$src" -I"$staging/usr/include" -L"$sdk/lib" -L"$root/lib" -L"$root/usr/lib" "-Wl,-rpath-link,$root/lib" "-Wl,-rpath-link,$root/usr/lib" -Wall -Wextra -Werror)
+# OpenWrt strips section headers from installed DSOs; the linker needs
+# the unstripped development libraries, while QEMU loads the actual root.
+cc=(/usr/local/libexec/sccache-client "$gcc" -I"$src" -I"$staging/usr/include" -L"$sdk/lib" -L"$src" -L"$staging/usr/lib" "-Wl,-rpath-link,$staging/usr/lib" -Wall -Wextra -Werror)
 "${cc[@]}" -fPIC -shared "$here/fstools/reset-boundary.c" -ldl -o "$work/boundary.so"
 "${cc[@]}" "$here/fstools/recover.c" -lfstools -o "$work/recover"
 loader="$root/lib/ld-musl-aarch64.so.1"
