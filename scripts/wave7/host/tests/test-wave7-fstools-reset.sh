@@ -34,6 +34,7 @@ test -x "$gcc"
 cc=(/usr/local/libexec/sccache-client "$gcc" -I"$src" -I"$staging/usr/include" -L"$sdk/lib" -L"$src" -L"$staging/usr/lib" "-Wl,-rpath-link,$staging/usr/lib" -Wall -Wextra -Werror)
 "${cc[@]}" -fPIC -shared "$here/fstools/reset-boundary.c" -ldl -o "$work/boundary.so"
 "${cc[@]}" "$here/fstools/recover.c" -lfstools -o "$work/recover"
+"${cc[@]}" "$here/fstools/lookup.c" -lfstools -o "$work/lookup"
 loader="$root/lib/ld-musl-aarch64.so.1"
 test -x "$loader"
 target_runner=(qemu-aarch64 -L "$root" -E "LD_PRELOAD=$work/boundary.so" "$loader"
@@ -104,6 +105,27 @@ prepare
 run_target "$root/sbin/factoryreset" -y
 retained
 grep -Fxq delete events
+# Linux mountinfo may contain optional propagation fields and long mount
+# options. These do not change the identity of the actual volume.
+prepare
+sed -i 's@/overlay rw,noatime -@/overlay rw,noatime shared:8 master:2 -@' proc/self/mountinfo
+run_target "$root/sbin/factoryreset" -y
+retained
+# An unrelated earlier whole-volume bind is not the selected overlay.
+prepare
+sed -i '1i 20 24 0:21 / /other-overlay rw - ubifs ubi1:openwrt_data rw,ubi=1,vol=1' proc/self/mountinfo
+run_target "$root/sbin/factoryreset" -y
+retained
+# Long optional fields must not truncate the source name.
+prepare
+long=$(printf 'x%.0s' {1..300})
+sed -i "s@/overlay rw,noatime -@/overlay rw,noatime future:$long -@" proc/self/mountinfo
+run_target "$root/sbin/factoryreset" -y
+retained
+# The generic parser must decode actual mountinfo path escapes.
+prepare
+printf '%s\n' '88 24 0:42 / /data\040dir rw - ext4 /dev/with\040space rw' >> proc/self/mountinfo
+run_target "$work/lookup" '/data dir' '/dev/with space'
 # Boot after an interrupted factory reset must not delete installation
 # state when cleaning the pending configuration upperdir.
 for state in pending unknown; do
@@ -138,7 +160,18 @@ prepare
 sed -i 's@ /overlay rw@ /not-the-overlay rw@' proc/self/mountinfo
 reject_reset
 prepare
-sed -i 's@overlayfs:/overlay@overlayfs:/tmp/root@' proc/mounts
+sed -i 's@overlayfs:/overlay@overlayfs:/tmp/root@' proc/self/mountinfo proc/mounts
+reject_reset
+# A bind mount of only the installation subtree is not the overlay root.
+prepare
+sed -i 's@0:21 / /overlay@0:21 /persistent /overlay@' proc/self/mountinfo
+reject_reset
+# A different mount stacked over the correct one is ambiguous.
+prepare
+printf '%s\n' '99 24 0:42 / /overlay rw - tmpfs tmpfs rw' >> proc/self/mountinfo
+reject_reset
+prepare
+printf '%s\n' '99 24 0:42 / / rw - tmpfs tmpfs rw' >> proc/self/mountinfo
 reject_reset
 # Even the explicit raw-mark alias must not erase a named volume.
 prepare
