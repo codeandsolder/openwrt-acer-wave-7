@@ -9,12 +9,61 @@ STOP=95
 # shellcheck disable=SC2034
 USE_PROCD=1
 
+# RAM FIT is intentionally storage-free. Only the actual writable NAND
+# overlay may host the durable journal, and not a mount layered over it.
+wave7_dfs_storage_mount_ready() {
+	local cmdline root
+	cmdline=$(cat "$1") || return 1
+	root=$(wave7_native_radio_root_for_cmdline "$cmdline") || return 1
+	[ "$root" = /dev/ubiblock0_2 ] || return 1
+	awk '
+		$5 == "/overlay" {
+			count++
+			if ($4 != "/" || $6 !~ /(^|,)rw(,|$)/) bad = 1
+			for (i = 7; i <= NF; i++) {
+				if ($i != "-") continue
+				if ($(i+1) == "ubifs" && $(i+2) == "ubi1:openwrt_data" &&
+				    $(i+3) ~ /(^|,)rw(,|$)/) found++
+				break
+			}
+		}
+		$5 ~ /^\/overlay\/persistent(\/|$)/ { bad = 1 }
+		END { exit (count != 1 || found != 1 || bad) }
+	' "$2"
+}
+
+wave7_dfs_storage_directory_ready() {
+	local overlay="$1" persistent="$1/persistent" journal="$1/persistent/wireless-redox-dfs"
+	[ -d "$overlay" ] && [ ! -L "$overlay" ] || return 1
+	if [ ! -e "$persistent" ] && [ ! -L "$persistent" ]; then
+		mkdir -m 700 "$persistent" || return 1
+		# Persist the parent directory before the Rust store creates
+		# its own directory and synchronizes its parent.
+		sync || return 1
+	fi
+	[ -d "$persistent" ] && [ ! -L "$persistent" ] || return 1
+	[ "$(stat -c '%u:%a' "$persistent")" = 0:700 ] || return 1
+	[ "$(stat -c %d "$persistent")" = "$(stat -c %d "$overlay")" ] || return 1
+	if [ -e "$journal" ] || [ -L "$journal" ]; then
+		[ -d "$journal" ] && [ ! -L "$journal" ] || return 1
+		[ "$(stat -c %d "$journal")" = "$(stat -c %d "$overlay")" ] || return 1
+	fi
+}
+
 start_service() {
 	# Module registration may happen after normal service startup.
 	# Its misc-device add event starts this same service.
 	[ -c /dev/wireless-redox-dfs ] || return 0
+	# shellcheck source=/dev/null
+	. /lib/functions/wave7-native-radio.sh
+	if ! wave7_dfs_storage_mount_ready /proc/cmdline /proc/self/mountinfo ||
+	   ! wave7_dfs_storage_directory_ready /overlay; then
+		logger -t wireless-dfs-store "No qualified persistent NAND storage; DFS journal service unavailable"
+		return 0
+	fi
 	procd_open_instance
-	procd_set_param command /usr/sbin/wireless-dfs-store serve
+	procd_set_param command /usr/sbin/wireless-dfs-store serve \
+		/overlay/persistent/wireless-redox-dfs /dev/wireless-redox-dfs
 	procd_set_param respawn 3600 2 0
 	procd_set_param stderr 1
 	procd_close_instance
