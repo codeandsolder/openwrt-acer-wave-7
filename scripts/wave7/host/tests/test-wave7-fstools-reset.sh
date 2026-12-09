@@ -36,9 +36,24 @@ cc=(/usr/local/libexec/sccache-client "$gcc" -I"$src" -I"$staging/usr/include" -
 "${cc[@]}" "$here/fstools/recover.c" -lfstools -o "$work/recover"
 loader="$root/lib/ld-musl-aarch64.so.1"
 test -x "$loader"
+target_runner=(qemu-aarch64 -L "$root" -E "LD_PRELOAD=$work/boundary.so" "$loader"
+    --library-path "$root/lib:$root/usr/lib")
 run_target() {
-    qemu-aarch64 -L "$root" -E LD_PRELOAD="$work/boundary.so" "$loader" \
-        --library-path "$root/lib:$root/usr/lib" "$@"
+    "${target_runner[@]}" "$@"
+}
+# The actual libfstools binds its internal functions directly. Isolate
+# the real /tmp/overlay path rather than substituting internal cleanup.
+run_recovery() {
+    test ! -e "$root/tmp/overlay"
+    # Positional arguments are for the isolated child shell.
+    # shellcheck disable=SC2016
+    unshare -Ur -m sh -c '
+        mount --make-rprivate / &&
+        mount --bind "$1" /tmp &&
+        test ! -e /sbin/block || exit 91
+        shift
+        exec "$@"
+    ' sh "$fixture" "${target_runner[@]}" "$work/recover"
 }
 fixture="$work/fixture"
 prepare() {
@@ -61,21 +76,20 @@ retained() {
     sha256sum -c original.sha256
     [[ ! -e overlay/upper && ! -e overlay/work ]]
     grep -Fxq openwrt_data events
-    grep -Fxq delete events
     if grep -Fxq rootfs_data events; then echo "unexpected vendor lookup" >&2; exit 1; fi
 }
 reject_reset() {
-    if run_target "$root/sbin/factoryreset" -y; then
-        echo 'unexpected reset success' >&2
-        exit 1
-    fi
+    local status=0
+    run_target "$root/sbin/factoryreset" -y || status=$?
+    [[ "$status" == 255 ]]
     sha256sum -c original.sha256
     test -f overlay/upper/etc/persistent/stale
-    if grep -Fxq delete events; then echo "unexpected deletion" >&2; exit 1; fi
+    if grep -Eq '^(delete|raw-volume)$' events; then echo "unexpected deletion" >&2; exit 1; fi
 }
 prepare
 run_target "$root/sbin/factoryreset" -y
 retained
+grep -Fxq delete events
 # Boot after an interrupted factory reset must not delete installation
 # state when cleaning the pending configuration upperdir.
 for state in pending unknown; do
@@ -84,16 +98,17 @@ for state in pending unknown; do
     [[ "$state" != pending ]] || ln -s 1 overlay/.fs_state
     : > mountpoint
     printf 'backup\n' > overlay/sysupgrade.tgz
-    run_target "$work/recover"
+    run_recovery
     retained
     test "$(cat overlay/sysupgrade.tgz)" = backup
-    grep -Fxq pivot events
+    grep -Fxq recovery-complete events
 done
 # READY recovery keeps both configuration and installation state.
 prepare
 : > mountpoint
-run_target "$work/recover"
+run_recovery
 sha256sum -c original.sha256
+grep -Fxq recovery-complete events
 test -f overlay/upper/etc/persistent/stale
 if grep -Fxq delete events; then echo "unexpected deletion" >&2; exit 1; fi
 # Missing named overlay never falls back to the vendor volume.
@@ -113,9 +128,10 @@ reject_reset
 # Even the explicit raw-mark alias must not erase a named volume.
 prepare
 ln -s "$root/sbin/factoryreset" "$work/jffs2mark"
-if run_target "$work/jffs2mark" -y; then
-    echo 'named raw mark unexpectedly succeeded' >&2; exit 1
-fi
+status=0
+run_target "$work/jffs2mark" -y || status=$?
+[[ "$status" == 255 ]]
+if grep -Fxq raw-volume events; then echo "unexpected raw erase" >&2; exit 1; fi
 sha256sum -c original.sha256
 test -f overlay/upper/etc/persistent/stale
 # A non-named legacy overlay keeps its ordinary reset behavior.

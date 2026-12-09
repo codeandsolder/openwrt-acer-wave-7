@@ -8,6 +8,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <stdarg.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include "libfstools/common.h"
 
 static void die(const char *what)
@@ -37,14 +40,29 @@ static char *read_fixture(const char *path, char *out, size_t len)
 	return out;
 }
 
-char *get_var_from_file(const char *filename, const char *name, char *out, int len)
+/* The actual library is linked with -Bsymbolic-functions. Redirect
+ * the OS input, not its internal command-line parsing function. */
+int open(const char *path, int flags, ...)
 {
-	char *(*real)(const char *, const char *, char *, int) =
-		dlsym(RTLD_NEXT, "get_var_from_file");
+	int (*real)(const char *, int, ...) = dlsym(RTLD_NEXT, "open");
+	mode_t mode = 0;
 
-	if (!real || strcmp(filename, "/proc/cmdline"))
-		die("unexpected variable source");
-	return real("cmdline", name, out, len);
+	if (!real)
+		die("missing real open");
+	if (!strcmp(path, "/proc/cmdline"))
+		path = "cmdline";
+	if (!strcmp(path, "fixture-volume") && (flags & O_ACCMODE) != O_RDONLY) {
+		record("raw-volume");
+		errno = EPERM;
+		return -1;
+	}
+	if (flags & O_CREAT) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = va_arg(ap, int);
+		va_end(ap);
+	}
+	return real(path, flags, mode);
 }
 
 static int init_fixture(struct volume *v)
@@ -111,14 +129,6 @@ static const char *fixture_overlay(const char *path)
 	return NULL;
 }
 
-enum fs_state fs_state_get(const char *dir)
-{
-	enum fs_state (*real)(const char *) = dlsym(RTLD_NEXT, "fs_state_get");
-	if (!real)
-		die("missing real state reader");
-	/* Calls inside real fs_state_set already use the fixture path. */
-	return real(!strcmp(dir, "overlay") ? dir : fixture_overlay(dir));
-}
 
 int fs_state_set(const char *dir, enum fs_state state)
 {
@@ -142,9 +152,27 @@ void overlay_delete(const char *dir, bool keep_sysupgrade, bool keep_installatio
 int mount(const char *source, const char *target, const char *fs,
 	  unsigned long flags, const void *data)
 {
-	(void)source; (void)target; (void)fs; (void)flags; (void)data;
-	record("mount");
-	return 0;
+	static bool recovering;
+
+	(void)flags; (void)data;
+	if (source && fs && !strcmp(source, "fixture-volume") &&
+	    !strcmp(target, "/tmp/overlay") && !strcmp(fs, "ubifs")) {
+		recovering = true;
+		record("mounted-fixture");
+		return 0;
+	}
+	/* mount_overlay has completed recovery by its next mount. The
+	 * private mount namespace already exposes the actual fixture. */
+	if (recovering) {
+		record("recovery-complete");
+		_exit(0);
+	}
+	if (!strcmp(target, "/")) {
+		record("remount");
+		return 0;
+	}
+	die("unexpected mount boundary");
+	return -1;
 }
 
 int mkdir(const char *path, mode_t mode)
@@ -160,25 +188,6 @@ int mkdir(const char *path, mode_t mode)
 	return real(path, mode);
 }
 
-int mount_extroot(const char *prefix)
-{
-	(void)prefix;
-	return -1;
-}
-
-int mount_move(const char *oldroot, const char *newroot, const char *dir)
-{
-	(void)oldroot; (void)newroot; (void)dir;
-	record("mount-move");
-	return 0;
-}
-
-int fopivot(char *rw_root, char *ro_root)
-{
-	(void)rw_root; (void)ro_root;
-	record("pivot");
-	return 0;
-}
 
 int reboot(int command)
 {
