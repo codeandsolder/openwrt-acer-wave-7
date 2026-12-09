@@ -209,21 +209,40 @@ Rust std statically and uses the ordinary target musl ABI.
 
 The procd service is enabled with the native image and starts only
 when /dev/wireless-redox-dfs is present, including its later misc
-add event. STOP=95 follows network shutdown (90) and wpad (21).
+add event, and the actual writable NAND overlay is mounted. It
+explicitly uses /overlay/persistent/wireless-redox-dfs rather than
+the generic daemon's default /etc path. The native profile selects
+BusyBox stat with custom format support to check directory ownership
+and filesystem identity. The parent is created privately and synced
+before the Rust store creates and fsyncs its journal directory.
+The RAM FIT deliberately has no durable storage service, so it
+cannot return a successful journal ACK backed by volatile memory.
+STOP=95 follows network shutdown (90) and wpad (21).
 For explicit module removal, drain the RF owner and complete its
 journal checkpoints, stop the daemon to release the module file
 reference, then unload. The production driver must handle a delayed
 or disconnected daemon without preventing unrelated non-DFS operation.
 The kernel owner, not the service, qualifies CAC and radar evidence.
 
-No journal or installation directory is owned by the APK; the daemon
-creates the private live directory, and explicit installation reset
-is never invoked by package scripts or service startup. The same-slot
-Wave7 upgrader writes only UBI0 kernel and rootfs, leaving the actual
-UBI1 openwrt_data overlay unchanged even with sysupgrade -n. Do not
-restore an older archived journal over newer live state. Vendor
-factory update or deliberate erasure of the persistent partition
-requires a separate qualified retention/restore mechanism.
+No journal or installation directory is owned by the APK. The
+installation state lives outside the configuration upper/work; the
+[common named-overlay reset policy](persistent-installation-state.md)
+preserves it during factory reset and interrupted-reset cleanup.
+Normal config backups do not walk this directory. The same-slot
+Wave7 upgrader preserves UBI1 even with sysupgrade -n. No automatic
+migration is required because the earlier /etc location was never
+deployed. Explicit installation reset is never called by the service
+or package scripts. After a drained physical relocation or qualified
+first installation, use:
+
+```sh
+wireless-dfs-store install RADIO_KEY /overlay/persistent/wireless-redox-dfs
+```
+
+The daemon must be stopped before this operation. Do not restore an
+older archived journal over live state. Vendor firmware update that
+formats the entire partition or deliberate raw erasure needs separate
+qualified state transfer.
 
 Use the actual signed package lifecycle regression:
 
