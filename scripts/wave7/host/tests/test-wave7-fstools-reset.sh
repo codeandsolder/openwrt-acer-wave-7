@@ -61,10 +61,26 @@ prepare() {
     mkdir -p "$fixture/overlay/upper/etc/persistent" "$fixture/overlay/work" \
         "$fixture/overlay/persistent/wireless-redox-dfs"
     cd "$fixture"
-    printf 'root=/dev/ubiblock0_2 fstools_overlay_name=openwrt_data\n' > cmdline
-    printf 'openwrt_data\n' > volume
-    printf '/overlay\n' > mountpoint
-    printf 'overlayfs:/overlay\n' > root-mount
+    mkdir -p proc/self dev sys/class/ubi/ubi1/ubi1_0 sys/class/ubi/ubi1/ubi1_1
+    ln -s ubi1/ubi1_0 sys/class/ubi/ubi1_0
+    ln -s ubi1/ubi1_1 sys/class/ubi/ubi1_1
+    printf 'rootfs_data\n' > sys/class/ubi/ubi1/ubi1_0/name
+    printf 'openwrt_data\n' > sys/class/ubi/ubi1/ubi1_1/name
+    printf '7110656\n' > sys/class/ubi/ubi1/ubi1_1/data_bytes
+    printf '4194304\n' > sys/class/ubi/ubi1/ubi1_0/data_bytes
+    printf 'nodev\toverlay\n\tubifs\n' > proc/filesystems
+    : > proc/mtd
+    printf 'root=/dev/ubiblock0_2 fstools_overlay_name=openwrt_data\n' > proc/cmdline
+    cat > proc/self/mountinfo <<'MOUNTS'
+13 24 254:0 / /rom ro,relatime - squashfs /dev/root ro,errors=continue
+21 24 0:21 / /overlay rw,noatime - ubifs ubi1:openwrt_data rw,assert=read-only,ubi=1,vol=1
+24 1 0:22 / / rw,noatime - overlay overlayfs:/overlay rw,lowerdir=/,upperdir=/overlay/upper,workdir=/overlay/work,xino=off
+MOUNTS
+    cat > proc/mounts <<'MOUNTS'
+/dev/root /rom squashfs ro,relatime,errors=continue 0 0
+ubi1:openwrt_data /overlay ubifs rw,noatime,assert=read-only,ubi=1,vol=1 0 0
+overlayfs:/overlay / overlay rw,noatime,lowerdir=/,upperdir=/overlay/upper,workdir=/overlay/work,xino=off 0 0
+MOUNTS
     printf 'old-config\n' > overlay/upper/etc/persistent/stale
     printf 'temporary\n' > overlay/work/temporary
     printf 'actual installation journal\n' > overlay/persistent/wireless-redox-dfs/journal
@@ -75,8 +91,6 @@ prepare() {
 retained() {
     sha256sum -c original.sha256
     [[ ! -e overlay/upper && ! -e overlay/work ]]
-    grep -Fxq openwrt_data events
-    if grep -Fxq rootfs_data events; then echo "unexpected vendor lookup" >&2; exit 1; fi
 }
 reject_reset() {
     local status=0
@@ -84,7 +98,7 @@ reject_reset() {
     [[ "$status" == 255 ]]
     sha256sum -c original.sha256
     test -f overlay/upper/etc/persistent/stale
-    if grep -Eq '^(delete|raw-volume)$' events; then echo "unexpected deletion" >&2; exit 1; fi
+    if test -f events && grep -Eq '^(delete|raw-volume)$' events; then echo "unexpected deletion" >&2; exit 1; fi
 }
 prepare
 run_target "$root/sbin/factoryreset" -y
@@ -96,7 +110,7 @@ for state in pending unknown; do
     prepare
     rm overlay/.fs_state
     [[ "$state" != pending ]] || ln -s 1 overlay/.fs_state
-    : > mountpoint
+    : > proc/self/mountinfo
     printf 'backup\n' > overlay/sysupgrade.tgz
     run_recovery
     retained
@@ -105,7 +119,7 @@ for state in pending unknown; do
 done
 # READY recovery keeps both configuration and installation state.
 prepare
-: > mountpoint
+: > proc/self/mountinfo
 run_recovery
 sha256sum -c original.sha256
 grep -Fxq recovery-complete events
@@ -113,17 +127,18 @@ test -f overlay/upper/etc/persistent/stale
 if grep -Fxq delete events; then echo "unexpected deletion" >&2; exit 1; fi
 # Missing named overlay never falls back to the vendor volume.
 prepare
-printf 'rootfs_data\n' > volume
-reject_reset
-if grep -Fxq rootfs_data events; then echo "unexpected vendor lookup" >&2; exit 1; fi
-prepare
-: > mountpoint
+rm -r sys/class/ubi/ubi1/ubi1_1
+# A fallback to the vendor volume would now erase this active fixture.
+sed -i 's/ubi1:openwrt_data/ubi1:rootfs_data/g; s/vol=1/vol=0/g' proc/self/mountinfo proc/mounts
 reject_reset
 prepare
-printf '/not-the-overlay\n' > mountpoint
+: > proc/self/mountinfo
 reject_reset
 prepare
-printf 'overlayfs:/tmp/root\n' > root-mount
+sed -i 's@ /overlay rw@ /not-the-overlay rw@' proc/self/mountinfo
+reject_reset
+prepare
+sed -i 's@overlayfs:/overlay@overlayfs:/tmp/root@' proc/mounts
 reject_reset
 # Even the explicit raw-mark alias must not erase a named volume.
 prepare
@@ -131,15 +146,15 @@ ln -s "$root/sbin/factoryreset" "$work/jffs2mark"
 status=0
 run_target "$work/jffs2mark" -y || status=$?
 [[ "$status" == 255 ]]
-if grep -Fxq raw-volume events; then echo "unexpected raw erase" >&2; exit 1; fi
+if test -f events && grep -Fxq raw-volume events; then echo "unexpected raw erase" >&2; exit 1; fi
 sha256sum -c original.sha256
 test -f overlay/upper/etc/persistent/stale
 # A non-named legacy overlay keeps its ordinary reset behavior.
 prepare
-printf 'root=/dev/root\n' > cmdline
-printf 'rootfs_data\n' > volume
+printf 'root=/dev/root\n' > proc/cmdline
+sed -i 's/ubi1:openwrt_data/ubi1:rootfs_data/g; s/vol=1/vol=0/g' proc/self/mountinfo proc/mounts
 run_target "$root/sbin/factoryreset" -y
 test ! -e overlay/persistent
 test ! -e overlay/upper
-grep -Fxq rootfs_data events
+grep -Fxq delete events
 echo WAVE7_REAL_FSTOOLS_RESET_PASS
