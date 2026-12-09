@@ -34,6 +34,7 @@ test -x "$gcc"
 cc=(/usr/local/libexec/sccache-client "$gcc" -I"$src" -I"$staging/usr/include" -L"$sdk/lib" -L"$src" -L"$staging/usr/lib" "-Wl,-rpath-link,$staging/usr/lib" -Wall -Wextra -Werror)
 "${cc[@]}" -fPIC -shared "$here/fstools/reset-boundary.c" -ldl -o "$work/boundary.so"
 "${cc[@]}" "$here/fstools/recover.c" -lfstools -o "$work/recover"
+"${cc[@]}" "$here/fstools/restore.c" -lfstools -o "$work/restore"
 "${cc[@]}" "$here/fstools/lookup.c" -lfstools -o "$work/lookup"
 loader="$root/lib/ld-musl-aarch64.so.1"
 test -x "$loader"
@@ -178,6 +179,40 @@ sha256sum -c original.sha256
 grep -Fxq recovery-complete events
 test -f overlay/upper/etc/persistent/stale
 if grep -Fxq delete events; then echo "unexpected deletion" >&2; exit 1; fi
+# Exercise the real stage2 configuration preparation followed by
+# actual fstools recovery and archive handoff to the new overlay.
+# shellcheck disable=SC2034
+RAMFS_COPY_BIN=
+# shellcheck source=/dev/null
+source "$tree/target/linux/qualcommbe/base-files/lib/upgrade/platform.sh"
+for save in keep discard; do
+    prepare
+    mkdir -p backup-input/etc/config
+    printf 'replacement config\n' > backup-input/etc/config/wireless
+    tar czf upgrade.tgz -C backup-input etc
+    archive=
+    [[ "$save" != keep ]] || archive="$fixture/upgrade.tgz"
+    wave7_upgrade_stage_config "$fixture/overlay" "$archive"
+    : > proc/self/mountinfo
+    : > .preinit
+    run_recovery "$root/sbin/mount_root" start
+    retained
+    run_recovery "$work/restore"
+    grep -Fxq backup-ready events
+    test -d overlay/upper
+    test -d overlay/work
+    test ! -e overlay/upper/etc
+    test ! -e overlay/sysupgrade.tgz
+    if [[ "$save" == keep ]]; then
+        cmp upgrade.tgz overlay/upper/sysupgrade.tgz
+        mkdir restored
+        tar xzf overlay/upper/sysupgrade.tgz -C restored
+        cmp backup-input/etc/config/wireless restored/etc/config/wireless
+    else
+        test ! -e overlay/upper/sysupgrade.tgz
+    fi
+    sha256sum -c original.sha256
+done
 # Missing named overlay never falls back to the vendor volume.
 prepare
 rm -r sys/class/ubi/ubi1/ubi1_1

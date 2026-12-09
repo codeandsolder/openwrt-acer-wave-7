@@ -136,6 +136,11 @@ int mount(const char *source, const char *target, const char *fs,
 		record("recovery-complete");
 		_exit(0);
 	}
+	if (source && fs && !strcmp(source, "overlayfs:/tmp/overlay") &&
+	    !strcmp(target, "/mnt") && !strcmp(fs, "overlay")) {
+		record("backup-ready");
+		_exit(0);
+	}
 	if (!strcmp(target, "/")) {
 		record("remount");
 		return 0;
