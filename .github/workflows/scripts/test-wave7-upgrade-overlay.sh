@@ -68,13 +68,13 @@ sync() {
     command sync
 }
 preserved() {
-    [[ $(cat "$volume/persistent/wireless-redox-dfs/journal") == 'stable installation history' ]]
+    [[ "$(cat "$volume/persistent/wireless-redox-dfs/journal")" == 'stable installation history' ]]
 }
 unchanged() {
     preserved
     [[ $(readlink "$volume/.fs_state") == 2 ]]
     [[ -f "$volume/upper/etc/config/wireless" && -f "$volume/work/stale" ]]
-    [[ $(cat "$volume/sysupgrade.tgz") == 'previous backup' ]]
+    [[ "$(cat "$volume/sysupgrade.tgz")" == 'previous backup' ]]
 }
 cleared() {
     preserved
@@ -98,7 +98,7 @@ wave7_upgrade_prepare_overlay "$target" "$backup" "$mountinfo"
 cleared
 cmp "$backup" "$volume/sysupgrade.tgz"
 [[ $(stat -c %a "$volume/sysupgrade.tgz") == 600 ]]
-tar xOf "$volume/sysupgrade.tgz" etc/config/wireless | grep -Fxq 'replacement configuration'
+tar xOzf "$volume/sysupgrade.tgz" etc/config/wireless | grep -Fxq 'replacement configuration'
 # Invalid archives and archived live installation state must not change anything.
 prepare
 printf invalid > "$backup"
