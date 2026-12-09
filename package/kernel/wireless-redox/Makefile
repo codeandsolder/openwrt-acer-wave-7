@@ -96,7 +96,7 @@ endef
 
 define Build/Compile/Native
 	$(foreach feature,CRYPTO_AEAD CRYPTO_HASH CRYPTO_MANAGER CRYPTO_AES CRYPTO_CTR CRYPTO_CCM CRYPTO_GCM CRYPTO_GHASH CRYPTO_LIB_AES CRYPTO_LIB_ARC4 CRYPTO_LIB_GF128MUL CRC32,grep -Fxq "CONFIG_$(feature)=y" "$(LINUX_DIR)/.config" &&) true
-	grep -Eq '^CONFIG_CRYPTO_CMAC=[ym]$' "$(LINUX_DIR)/.config"
+	grep -Eq '^CONFIG_CRYPTO_CMAC=[ym]$$' "$(LINUX_DIR)/.config"
 	$(TOPDIR)/scripts/wave7/host/check-native-regdb-kernel.sh "$(LINUX_DIR)"
 	test -z "$(filter y m,$(CONFIG_PACKAGE_kmod-wireless-redox-qualification))"
 	test -f "$(PKG_BUILD_DIR)/kernel/production/ath12k/Kbuild" && test -f "$(PKG_BUILD_DIR)/kernel/production/ath12k/module.rs"
