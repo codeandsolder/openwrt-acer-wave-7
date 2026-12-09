@@ -54,7 +54,7 @@ run_recovery() {
         test ! -e /sbin/block || exit 91
         shift
         exec "$@"
-    ' sh "$fixture" "${target_runner[@]}" "$work/recover"
+    ' sh "$fixture" "${target_runner[@]}" "$@"
 }
 fixture="$work/fixture"
 prepare() {
@@ -134,15 +134,46 @@ for state in pending unknown; do
     [[ "$state" != pending ]] || ln -s 1 overlay/.fs_state
     : > proc/self/mountinfo
     printf 'backup\n' > overlay/sysupgrade.tgz
-    run_recovery
+    run_recovery "$work/recover"
     retained
     test "$(cat overlay/sysupgrade.tgz)" = backup
     grep -Fxq recovery-complete events
 done
+# A pending named overlay must never run the old upperdir's extroot
+# executable before cleanup. The actual loader sees the real file.
+prepare_extroot() {
+    prepare
+    : > proc/self/mountinfo
+    : > .preinit
+    mkdir -p overlay/upper/sbin
+    cat > overlay/upper/sbin/block <<'BLOCK'
+#!/bin/sh
+printf '%s\n' 'stale extroot ran' > extroot-called
+exit 1
+BLOCK
+    chmod 755 overlay/upper/sbin/block
+}
+prepare_extroot
+rm overlay/.fs_state
+ln -s 1 overlay/.fs_state
+run_recovery "$root/sbin/mount_root" start
+retained
+test ! -e extroot-called
+prepare_extroot
+run_recovery "$root/sbin/mount_root" start
+sha256sum -c original.sha256
+test -f overlay/upper/etc/persistent/stale
+test ! -e extroot-called
+# A normal unnamed overlay still tries its actual extroot program.
+prepare_extroot
+printf 'root=/dev/root\n' > proc/cmdline
+run_recovery "$root/sbin/mount_root" start
+test "$(cat extroot-called)" = 'stale extroot ran'
+test -f overlay/upper/etc/persistent/stale
 # READY recovery keeps both configuration and installation state.
 prepare
 : > proc/self/mountinfo
-run_recovery
+run_recovery "$work/recover"
 sha256sum -c original.sha256
 grep -Fxq recovery-complete events
 test -f overlay/upper/etc/persistent/stale

@@ -123,7 +123,8 @@ int mount(const char *source, const char *target, const char *fs,
 	static bool recovering;
 
 	(void)flags; (void)data;
-	if (source && fs && !strcmp(source, "ubi1:openwrt_data") &&
+	if (source && fs && (!strcmp(source, "ubi1:openwrt_data") ||
+			   !strcmp(source, "ubi1:rootfs_data")) &&
 	    !strcmp(target, "/tmp/overlay") && !strcmp(fs, "ubifs")) {
 		recovering = true;
 		record("mounted-fixture");
