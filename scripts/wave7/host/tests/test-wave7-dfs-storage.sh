@@ -36,6 +36,7 @@ reject wave7_dfs_storage_mount_ready "$work/nand" "$work/bad"
 sed 's@/overlay/persistent@/overlay/persistent/wireless-redox-dfs@' "$work/extra" > "$work/bad-child"
 cat "$work/mountinfo" "$work/bad-child" > "$work/bad"
 reject wave7_dfs_storage_mount_ready "$work/nand" "$work/bad"
+cp "$work/mountinfo" "$work/bad"
 sed -n '/ \/overlay /p' "$work/mountinfo" >> "$work/bad"
 reject wave7_dfs_storage_mount_ready "$work/nand" "$work/bad"
 # Actual directory permission and symlink tests run in a disposable root.

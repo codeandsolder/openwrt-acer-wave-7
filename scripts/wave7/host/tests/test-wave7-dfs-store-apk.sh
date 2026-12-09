@@ -22,8 +22,11 @@ test -n "$arch"
 options=(--root "$root" --arch "$arch" --network=no --logfile=no --repositories-file /dev/null --allow-untrusted)
 "$apk" "${options[@]}" add --usermode --initdb --no-scripts "$libc" "$libgcc" "$package"
 # Package installation must never initialize or own the installation journal.
-journal="$root/etc/wireless-redox-dfs"
-[[ ! -e "$journal" && ! -L "$journal" ]]
+journal="$root/overlay/persistent/wireless-redox-dfs"
+[[ ! -e "$root/overlay/persistent" && ! -L "$root/overlay/persistent" ]]
+[[ ! -e "$root/etc/wireless-redox-dfs" && ! -L "$root/etc/wireless-redox-dfs" ]]
+mkdir -p "$root/overlay"
+mkdir -m 700 "$root/overlay/persistent"
 binary="$root/usr/sbin/wireless-dfs-store"
 loader="$root/lib/ld-musl-aarch64.so.1"
 test -x "$binary" && test -x "$loader"
