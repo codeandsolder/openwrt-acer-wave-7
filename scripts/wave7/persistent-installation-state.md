@@ -89,3 +89,58 @@ propagation fields, long records, escaped paths, earlier aliases,
 subtree refusal and stacked overlay/root refusal. The actual
 physical stock mount and named UBI identity were inspected under a
 read-only scheduler lease; no flash or configuration changes.
+
+### Same-slot sysupgrade semantics
+
+The Wave7 upgrader previously updated only UBI0 and silently retained
+the complete UBI1 configuration upperdir, even with `sysupgrade -n`.
+That is incompatible with ordinary OpenWrt upgrades and can allow an
+old module, APK database, or grouped wireless configuration to shadow
+the new immutable image.
+
+The corrected stage2 implementation checks the actual named UBI1
+volume and requires it to be detached from the old root before mounting
+it once in the upgrade ramfs. It stores the ordinary `UPGRADE_BACKUP`
+archive (or removes a stale archive for `-n`), syncs it, commits the
+fstools pending-state marker, and syncs before deleting upper/work.
+It then synchronizes and unmounts the volume before writing UBI0.
+The existing pending-reset recovery discards other stale overlay state,
+preserves the backup and reserved persistent directory, and fstools
+moves the archive into the new upperdir for normal preinit restoration.
+The named local volume cannot be superseded by extroot; in particular
+old upperdir executables and kernel modules cannot run through extroot
+before pending cleanup. Unnamed overlay extroot behavior is unchanged.
+
+This restores the standard distinction between a normal configuration
+backup, `-f` (explicit config archive), and `-n` (fresh configuration).
+Do not include the live /overlay mount in a configuration archive;
+the upgrade path rejects such members. Insufficient space, invalid
+backup, ambiguous/wrong/read-only mount or failed synchronization
+aborts before UBI0 is written. A power loss after the pending marker
+can cause configuration reset/restore even if the image write has
+not completed; that is the explicit point of no return. Installation
+history remains outside this transaction. Neither the vendor UBI
+volume nor the UBI volume table is erased.
+
+The currently deployed older stock upgrader does not implement this
+contract. Before relying on it for stock-to-native transition, boot
+a corrected stock release first or have the physical qualification
+owner explicitly prepare the old overlay with a qualified procedure.
+A new image alone cannot alter the old running stage2. For the
+initial separate-wiphy lab image, use the converted private wireless
+configuration and either -n or an explicitly converted backup.
+Do not carry grouped MLO configuration into the separate-wiphy image
+by ordinary keep-config. Existing lab approval records are image
+specific, and a fresh image must undergo its own approval.
+
+Qualification: the real platform shell ran all 14 upgrade preparation
+cases against private filesystem fixtures (host bash and actual
+AArch64 BusyBox 1.38.0 ash/applets extracted from a retained stock
+NAND image). The real fstools r5 ARM64 binaries passed the expanded
+reset/recovery suite, including named pending and ready extroot
+exclusion, unchanged unnamed extroot execution, and real backup/no
+backup preparation followed by mount_root recovery and fopivot
+archive handoff. Mount/pivot and injected I/O failure boundaries
+were substituted; no physical flash operation. The actual Wave7
+read-only inspection confirmed the expected UBI1 root and 4164 KiB
+available in the 4472 KiB filesystem. No private config was logged.

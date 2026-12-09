@@ -1,0 +1,54 @@
+diff --git a/libfstools/overlay.c b/libfstools/overlay.c
+index 447d216..ce90b84 100644
+--- a/libfstools/overlay.c
++++ b/libfstools/overlay.c
+@@ -462,6 +462,7 @@ int mount_overlay(struct volume *v)
+ {
+ 	const char *overlay_mp = "/tmp/overlay";
+ 	char dataparam[OVERLAY_NAME_SIZE];
++	bool named = overlay_volume_name(dataparam, sizeof(dataparam)) == dataparam;
+ 	char *mp, *fs_name;
+ 	int err;
+ 
+@@ -478,11 +479,9 @@ int mount_overlay(struct volume *v)
+ 	if (err)
+ 		return err;
+ 
+-	/*
+-	 * Check for extroot config in overlay (rootfs_data) and if present then
+-	 * prefer it over rootfs_data.
+-	 */
+-	if (!mount_extroot(overlay_mp)) {
++	/* Never execute the old upperdir's extroot/kmod loader for a
++	 * named local overlay. It could bypass pending-reset recovery. */
++	if (!named && !mount_extroot(overlay_mp)) {
+ 		ULOG_INFO("switched to extroot\n");
+ 		return 0;
+ 	}
+@@ -496,8 +495,7 @@ int mount_overlay(struct volume *v)
+ 		}
+ 	case FS_STATE_PENDING:
+ 		ULOG_INFO("overlay filesystem has not been fully initialized yet\n");
+-		overlay_delete(overlay_mp, true,
+-			       overlay_volume_name(dataparam, sizeof(dataparam)) == dataparam);
++		overlay_delete(overlay_mp, true, named);
+ 		break;
+ 	case FS_STATE_READY:
+ 		break;
+diff --git a/mount_root.c b/mount_root.c
+index 4671c6d..df8d1ee 100644
+--- a/mount_root.c
++++ b/mount_root.c
+@@ -60,8 +60,10 @@ start(int argc, char *argv[3])
+ 		      argc < 3 ? 0 : argv[2]);
+ 	}
+ 
+-	/* Check for extroot config in rootfs before even trying rootfs_data */
+-	if (!mount_extroot("")) {
++	/* An explicit local overlay owns the boot, including its pending
++	 * reset and installation state. Only the default overlay permits
++	 * extroot to replace it. */
++	if (dataname != dataparam && !mount_extroot("")) {
+ 		ULOG_NOTE("switched to extroot\n");
+ 		return 0;
+ 	}
