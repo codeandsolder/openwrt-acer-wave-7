@@ -30,7 +30,7 @@ define Package/wireless-dfs-store
   CATEGORY:=Utilities
   TITLE:=Native wireless durable DFS journal service
   URL:=https://github.com/codeandsolder/wireless-redox
-  DEPENDS:=@TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native @USE_RUST_TOOLCHAIN $(RUST_PKG_DEPENDS) +libgcc +fstools
+  DEPENDS:=@TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native @USE_RUST_TOOLCHAIN $(RUST_PKG_DEPENDS) +libgcc
 endef
 
 define Package/wireless-dfs-store/description
