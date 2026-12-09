@@ -60,3 +60,32 @@ all named cases, and ordinary configuration including a nested
 same-named directory was removed. The physical router's read-only
 mount inspection confirmed /rom SquashFS and writable
 ubi1:openwrt_data under /overlay with the expected overlayfs root.
+
+### Real UBI lookup and complete mount-table parsing (2026-12-09)
+
+The physical stock mount uses source `ubi1:openwrt_data`, while
+`/dev/ubi1_1` is character device 244:2. The earlier downstream
+100-ubi-mount-by-volume-name patch already resolves the real sysfs
+volume to its canonical mount source. The stronger runtime regression
+now exercises actual fstools volume discovery, initialization, mount
+lookup and cleanup: fixture sysfs and procfs are redirected at OS
+boundaries, not by replacing volume_find or find_mount_point. The
+original ten cases pass against the actual patched code and the real
+Wave7 mount table.
+
+The former mountinfo parser assumed no optional fields and read fixed
+256-byte lines. Real target tests reproduced refusal of a valid
+propagated mount and erroneous acceptance of a mounted subtree or
+hidden stacked mount. The shared parser now reads whole lines, finds
+the separator after optional fields, decodes kernel path escapes, and
+requires an exact, unambiguous full-root mount for destructive reset.
+The named reset searches the actual /overlay mountpoint, not an
+unrelated earlier alias. The root mount itself must also be unique
+and complete. Ordinary non-reset discovery still accepts mounted
+subtrees. No volume layout or boot arguments changed.
+
+All seventeen expanded actual ARM64 runtime cases pass, including
+propagation fields, long records, escaped paths, earlier aliases,
+subtree refusal and stacked overlay/root refusal. The actual
+physical stock mount and named UBI identity were inspected under a
+read-only scheduler lease; no flash or configuration changes.
