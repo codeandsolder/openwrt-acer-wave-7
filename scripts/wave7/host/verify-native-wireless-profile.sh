@@ -82,6 +82,10 @@ grep -Fxq 'CONFIG_PACKAGE_kmod-wireless-redox-ath12k=y' "$work/production.config
 grep -Fxq 'CONFIG_PACKAGE_kmod-crypto-cmac=y' "$work/production.config"
 grep -Fxq 'CONFIG_PACKAGE_wireless-dfs-store=y' "$work/production.config"
 grep -Fxq 'CONFIG_PACKAGE_wireless-dfs-store=y' "$work/production-6g.config"
+for profile in production production-6g; do
+    grep -Fxq 'CONFIG_BUSYBOX_DEFAULT_STAT=y' "$work/$profile.config"
+    grep -Fxq 'CONFIG_BUSYBOX_DEFAULT_FEATURE_STAT_FORMAT=y' "$work/$profile.config"
+done
 for profile in stock native conflict; do
     require_no_match -Eq '^CONFIG_PACKAGE_wireless-dfs-store=[ym]' "$work/$profile.config"
 done
