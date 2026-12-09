@@ -26,22 +26,47 @@ static void record(const char *event)
 		die("cannot record boundary");
 }
 
-static char *read_fixture(const char *path, char *out, size_t len)
+/* Redirect only the kernel/device interface. Keep real volume discovery,
+ * mount table parsing, file-state handling and recursive reset traversal. */
+static const char *fixture_path(const char *path)
 {
-	FILE *f = fopen(path, "r");
-	if (!f)
-		return NULL;
-	if (!fgets(out, len, f)) {
-		fclose(f);
-		return NULL;
-	}
-	fclose(f);
-	out[strcspn(out, "\n")] = '\0';
-	return out;
+	if (!strncmp(path, "/sys/class/ubi", 14) &&
+	    (path[14] == '/' || !path[14]))
+		return path + 1;
+	if (!strcmp(path, "/proc/cmdline") ||
+	    !strcmp(path, "/proc/mounts") ||
+	    !strcmp(path, "/proc/self/mountinfo") ||
+	    !strcmp(path, "/proc/filesystems") ||
+	    !strcmp(path, "/proc/mtd") ||
+	    !strncmp(path, "/dev/", 5))
+		return path + 1;
+	return path;
 }
 
-/* The actual library is linked with -Bsymbolic-functions. Redirect
- * the OS input, not its internal command-line parsing function. */
+FILE *fopen(const char *path, const char *mode)
+{
+	FILE *(*real)(const char *, const char *) = dlsym(RTLD_NEXT, "fopen");
+	if (!real)
+		die("missing real fopen");
+	return real(fixture_path(path), mode);
+}
+
+DIR *opendir(const char *path)
+{
+	DIR *(*real)(const char *) = dlsym(RTLD_NEXT, "opendir");
+	if (!real)
+		die("missing real opendir");
+	return real(fixture_path(path));
+}
+
+int stat(const char *path, struct stat *st)
+{
+	int (*real)(const char *, struct stat *) = dlsym(RTLD_NEXT, "stat");
+	if (!real)
+		die("missing real stat");
+	return real(fixture_path(path), st);
+}
+
 int open(const char *path, int flags, ...)
 {
 	int (*real)(const char *, int, ...) = dlsym(RTLD_NEXT, "open");
@@ -49,9 +74,8 @@ int open(const char *path, int flags, ...)
 
 	if (!real)
 		die("missing real open");
-	if (!strcmp(path, "/proc/cmdline"))
-		path = "cmdline";
-	if (!strcmp(path, "fixture-volume") && (flags & O_ACCMODE) != O_RDONLY) {
+	if ((!strncmp(path, "/dev/", 5) || !strncmp(path, "ubi", 3)) &&
+	    (flags & O_ACCMODE) != O_RDONLY) {
 		record("raw-volume");
 		errno = EPERM;
 		return -1;
@@ -62,63 +86,7 @@ int open(const char *path, int flags, ...)
 		mode = va_arg(ap, int);
 		va_end(ap);
 	}
-	return real(path, flags, mode);
-}
-
-static int init_fixture(struct volume *v)
-{
-	v->blk = "fixture-volume";
-	v->type = UBIVOLUME;
-	return 0;
-}
-
-static int identify_fixture(struct volume *v)
-{
-	(void)v;
-	return FS_UBIFS;
-}
-
-struct volume *volume_find(char *name)
-{
-	static struct driver driver = {
-		.init = init_fixture,
-		.identify = identify_fixture,
-	};
-	static struct volume vol = { .drv = &driver };
-	char expected[128];
-
-	record(name);
-	if (!read_fixture("volume", expected, sizeof(expected)) ||
-	    strcmp(name, expected))
-		return NULL;
-	return &vol;
-}
-
-int find_filesystem(char *fs)
-{
-	(void)fs;
-	return 0;
-}
-
-char *find_mount_point(char *block, int root_only)
-{
-	char path[128];
-
-	(void)root_only;
-	if (strcmp(block, "fixture-volume"))
-		die("unexpected block device");
-	if (!read_fixture("mountpoint", path, sizeof(path)) || !path[0])
-		return NULL;
-	return strdup(path);
-}
-
-char *find_mount(char *mp)
-{
-	static char root[128];
-
-	if (strcmp(mp, "/"))
-		die("unexpected root lookup");
-	return read_fixture("root-mount", root, sizeof(root));
+	return real(fixture_path(path), flags, mode);
 }
 
 static const char *fixture_overlay(const char *path)
@@ -155,7 +123,7 @@ int mount(const char *source, const char *target, const char *fs,
 	static bool recovering;
 
 	(void)flags; (void)data;
-	if (source && fs && !strcmp(source, "fixture-volume") &&
+	if (source && fs && !strcmp(source, "ubi1:openwrt_data") &&
 	    !strcmp(target, "/tmp/overlay") && !strcmp(fs, "ubifs")) {
 		recovering = true;
 		record("mounted-fixture");

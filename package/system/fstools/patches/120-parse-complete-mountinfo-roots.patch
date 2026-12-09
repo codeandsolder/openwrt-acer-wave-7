@@ -1,0 +1,363 @@
+diff --git a/factoryreset.c b/factoryreset.c
+index e4d5788..f090a62 100644
+--- a/factoryreset.c
++++ b/factoryreset.c
+@@ -48,7 +48,7 @@ static int jffs2_reset(struct volume *v, int reset, int keep, bool named)
+ {
+ 	char *mp, *root;
+ 
+-	mp = find_mount_point(v->blk, 1);
++	mp = find_mount_point_at(v->blk, 1, named ? "/overlay" : NULL);
+ 	/* A named overlay may contain installation state outside upper/work.
+ 	 * Reset only the mounted root's actual upper filesystem; never mark
+ 	 * an unmounted volume for erasure or select the vendor fallback. */
+diff --git a/libfstools/find.c b/libfstools/find.c
+index 1d91c51..47d6530 100644
+--- a/libfstools/find.c
++++ b/libfstools/find.c
+@@ -39,185 +39,195 @@ find_overlay_mount(char *overlay)
+ 	return ret;
+ }
+ 
+-/*
+- * Find path of a device mounted to the given point.
+- */
+-char*
+-find_mount(char *mp)
++/* mountinfo has six fixed leading fields, zero or more optional fields,
++ * then a '-' separator, filesystem type, source and superblock options.
++ * Path fields use the kernel's octal escapes. */
++struct mount_entry {
++	unsigned int major, minor;
++	char *root, *point, *fstype, *source;
++};
++
++static void unescape_mount_path(char *path)
+ {
+-	FILE *fp = fopen("/proc/mounts", "r");
+-	static char line[256];
+-
+-	if(!fp)
+-		return NULL;
+-
+-	while (fgets(line, sizeof(line), fp)) {
+-		char *s, *t = strstr(line, " ");
+-
+-		if (!t) {
+-			fclose(fp);
+-			return NULL;
++	char *in = path, *out = path;
++
++	while (*in) {
++		if (!strncmp(in, "\\040", 4)) {
++			*out++ = ' ';
++			in += 4;
++		} else if (!strncmp(in, "\\011", 4)) {
++			*out++ = '\t';
++			in += 4;
++		} else if (!strncmp(in, "\\012", 4)) {
++			*out++ = '\n';
++			in += 4;
++		} else if (!strncmp(in, "\\134", 4)) {
++			*out++ = '\\';
++			in += 4;
++		} else {
++			*out++ = *in++;
+ 		}
+-		*t = '\0';
+-		t++;
+-		s = strstr(t, " ");
+-		if (!s) {
+-			fclose(fp);
+-			return NULL;
+-		}
+-		*s = '\0';
+-
+-		if (!strcmp(t, mp)) {
+-			fclose(fp);
+-			return line;
+-		}
+-	}
+-
+-	fclose(fp);
+-
+-	return NULL;
+-}
+-
+-/*
+- * Match filesystem type against a bunch of valid types
+- *
+- * jffs2reset may ask if the filesystem type is actually ready for use
+- * with overlayfs before wiping it...
+- */
+-static int fs_rootfs_only(char *fstype)
+-{
+-	if (strncmp(fstype, "ext4", 4) &&
+-	    strncmp(fstype, "f2fs", 4) &&
+-	    strncmp(fstype, "jffs2", 5) &&
+-	    strncmp(fstype, "ubifs", 5)) {
+-		ULOG_ERR("block is mounted with wrong fs\n");
+-		return 1;
+ 	}
+-	return 0;
++	*out = '\0';
+ }
+ 
+-/*
+- * Check if a given device is mounted and return its mountpoint
+- */
+-char*
+-find_mount_point(char *block, int root_only)
++static bool next_mount(FILE *fp, char **line, size_t *size, struct mount_entry *m)
+ {
+-	FILE *fp = fopen("/proc/self/mountinfo", "r");
+-	static char line[256];
+-	char *point = NULL, *pos, *tmp, *cpoint, *devname, *fstype;
+-	struct stat s;
+-	int rstat;
+-	unsigned int minor, major;
++	char *save, *field, *device;
++	int consumed;
+ 
+-	if (!block)
+-		return NULL;
+-
+-	if (!fp)
+-		return NULL;
+-
+-	rstat = stat(block, &s);
+-
+-	while (fgets(line, sizeof(line), fp)) {
+-		/* skip first two columns */
+-		pos = strchr(line, ' ');
+-		if (!pos)
++	while (getline(line, size, fp) >= 0) {
++		/* Skip mount ID and parent mount ID. */
++		if (!strtok_r(*line, " \n", &save) ||
++		    !strtok_r(NULL, " \n", &save))
+ 			continue;
+ 
+-		pos = strchr(pos + 1, ' ');
+-		if (!pos)
++		device = strtok_r(NULL, " \n", &save);
++		if (!device ||
++		    sscanf(device, "%u:%u%n", &m->major, &m->minor, &consumed) != 2 ||
++		    device[consumed])
+ 			continue;
+ 
+-		/* extract block device major:minor */
+-		tmp = ++pos;
+-		pos = strchr(pos, ':');
+-		if (!pos)
++		m->root = strtok_r(NULL, " \n", &save);
++		m->point = strtok_r(NULL, " \n", &save);
++		if (!m->root || !m->point || !strtok_r(NULL, " \n", &save))
+ 			continue;
+ 
+-		*pos = '\0';
+-		major = atoi(tmp);
++		do {
++			field = strtok_r(NULL, " \n", &save);
++		} while (field && strcmp(field, "-"));
+ 
+-		tmp = ++pos;
+-		pos = strchr(pos, ' ');
+-		if (!pos)
++		if (!field)
+ 			continue;
+ 
+-		*pos = '\0';
+-		minor = atoi(tmp);
+-
+-		/* skip another column */
+-		pos = strchr(pos + 1, ' ');
+-		if (!pos)
++		m->fstype = strtok_r(NULL, " \n", &save);
++		m->source = strtok_r(NULL, " \n", &save);
++		if (!m->fstype || !m->source || !strtok_r(NULL, " \n", &save))
+ 			continue;
+ 
+-		/* get mountpoint */
+-		tmp = ++pos;
+-		pos = strchr(pos, ' ');
+-		if (!pos)
+-			continue;
++		unescape_mount_path(m->root);
++		unescape_mount_path(m->point);
++		unescape_mount_path(m->source);
++		return true;
++	}
+ 
+-		*pos = '\0';
+-		cpoint = tmp;
++	return false;
++}
+ 
+-		/* skip another two columns */
+-		pos = strchr(pos + 1, ' ');
+-		if (!pos)
+-			continue;
++/* Return the source of one unambiguous, complete filesystem mount.
++ * A mounted subtree or a hidden/stacked mount is not a root mount. */
++char *
++find_mount(char *mp)
++{
++	static char *source;
++	struct mount_entry m;
++	char *line = NULL;
++	size_t size = 0;
++	FILE *fp;
++
++	free(source);
++	source = NULL;
++	fp = fopen("/proc/self/mountinfo", "r");
++	if (!fp)
++		return NULL;
+ 
+-		pos = strchr(pos + 1, ' ');
+-		if (!pos)
++	while (next_mount(fp, &line, &size, &m)) {
++		if (strcmp(m.point, mp))
+ 			continue;
++		if (source || strcmp(m.root, "/")) {
++			free(source);
++			source = NULL;
++			break;
++		}
++		source = strdup(m.source);
++		if (!source)
++			break;
++	}
+ 
+-		/* get fstype */
+-		tmp = ++pos;
+-		pos = strchr(pos, ' ');
+-		if (!pos)
+-			continue;
++	if (ferror(fp)) {
++		free(source);
++		source = NULL;
++	}
++	free(line);
++	fclose(fp);
++	return source;
++}
+ 
+-		*pos = '\0';
+-		fstype = tmp;
++/* Valid writable root filesystems. */
++static bool fs_rootfs_only(const char *fstype)
++{
++	if (strcmp(fstype, "ext4") && strcmp(fstype, "f2fs") &&
++	    strcmp(fstype, "jffs2") && strcmp(fstype, "ubifs")) {
++		ULOG_ERR("block is mounted with wrong fs\n");
++		return false;
++	}
++	return true;
++}
+ 
+-		/* get device name */
+-		tmp = ++pos;
+-		pos = strchr(pos, ' ');
+-		if (!pos)
+-			continue;
++/* Check if a device is mounted, optionally at one particular mountpoint.
++ * root_only is used for destructive root-filesystem reset, not ordinary
++ * discovery of arbitrary mounts. */
++char *
++find_mount_point_at(char *block, int root_only, const char *target)
++{
++	struct mount_entry m;
++	char *line = NULL, *point = NULL;
++	size_t size = 0;
++	struct stat s;
++	bool blockdev;
++	unsigned int matches = 0;
++	FILE *fp;
+ 
+-		*pos = '\0';
+-		devname = tmp;
++	if (!block)
++		return NULL;
++	fp = fopen("/proc/self/mountinfo", "r");
++	if (!fp)
++		return NULL;
+ 
+-		/* if device name matches */
+-		if (!strcmp(block, devname)) {
+-			if (root_only && fs_rootfs_only(fstype))
++	blockdev = !stat(block, &s) && S_ISBLK(s.st_mode);
++	while (next_mount(fp, &line, &size, &m)) {
++		if (target) {
++			if (strcmp(m.point, target))
++				continue;
++			if (++matches > 1) {
++				free(point);
++				point = NULL;
+ 				break;
+-
+-			/* found, return mountpoint */
+-			point = strdup(cpoint);
+-			break;
++			}
+ 		}
+ 
+-		/* last chance: check if major:minor of block device match */
+-		if (rstat)
++		if (strcmp(block, m.source) &&
++		    (!blockdev || m.major != major(s.st_rdev) ||
++		     m.minor != minor(s.st_rdev)))
+ 			continue;
+ 
+-		if (!S_ISBLK(s.st_mode))
++		if (root_only && (strcmp(m.root, "/") || !fs_rootfs_only(m.fstype)))
+ 			continue;
+ 
+-		if (major == major(s.st_rdev) &&
+-		    minor == minor(s.st_rdev)) {
+-			if (root_only && fs_rootfs_only(fstype))
+-				break;
+-
+-			/* found, return mountpoint */
+-			point = strdup(cpoint);
++		point = strdup(m.point);
++		if (!target || !point)
+ 			break;
+-		}
+ 	}
+ 
++	if (ferror(fp)) {
++		free(point);
++		point = NULL;
++	}
++	free(line);
+ 	fclose(fp);
+-
++	if (root_only && !target && point && !find_mount(point)) {
++		free(point);
++		point = NULL;
++	}
+ 	return point;
+ }
+ 
++char *
++find_mount_point(char *block, int root_only)
++{
++	return find_mount_point_at(block, root_only, NULL);
++}
++
+ int
+ find_filesystem(char *fs)
+ {
+diff --git a/libfstools/libfstools.h b/libfstools/libfstools.h
+index b498019..4fa2ab9 100644
+--- a/libfstools/libfstools.h
++++ b/libfstools/libfstools.h
+@@ -51,6 +51,7 @@ extern int ramoverlay(void);
+ extern int find_overlay_mount(char *overlay);
+ extern char* find_mount(char *mp);
+ extern char* find_mount_point(char *block, int root_only);
++extern char* find_mount_point_at(char *block, int root_only, const char *target);
+ extern int find_filesystem(char *fs);
+ 
+ extern int jffs2_switch(struct volume *v);
