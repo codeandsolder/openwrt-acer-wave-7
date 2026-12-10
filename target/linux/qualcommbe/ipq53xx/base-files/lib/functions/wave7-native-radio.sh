@@ -85,13 +85,34 @@ wave7_native_coldboot_valid() {
 # Reserve the only permitted startup attempt in this running RAM image.
 # The caller has already checked the external physical reset witness.
 # Kernel watchdog absence is necessary, not a physical disarm witness.
+wave7_native_coldboot_sysfs_readonly() {
+	# Check both mount and superblock access, all visible sysfs aliases,
+	# and the actual /sys root. A read-only bind of a writable superblock
+	# cannot protect the other platform/remoteproc control paths.
+	awk '
+		function readonly(options) {return ("," options ",") ~ /,ro,/}
+		{
+			for (i=7; i<=NF && $i!="-"; i++) {}
+			if (i+3!=NF) {bad=1; next}
+			type=$(i+1)
+			if (type=="debugfs" || type=="tracefs") bad=1
+			if (type=="sysfs") {
+				if ($4=="/" && $5=="/sys") root++
+				if (!readonly($6) || !readonly($(i+3))) bad=1
+			} else if ($5=="/sys") bad=1
+		}
+		END {exit (bad || root!=1)}
+	' "$1"
+}
+
 wave7_native_coldboot_admit() {
 	local marker="$1" cmdline="$2" sys="$3" panic_file="$4"
-	local ready="$5" hard_pid="$6" attempt="$7" watchdog
+	local ready="$5" hard_pid="$6" mountinfo="$7" attempt="$8" watchdog
 	wave7_native_coldboot_valid "$marker" "$cmdline" || return 1
 	[ -f "$ready" ] && [ ! -L "$ready" ] || return 1
 	[ "$(cat "$panic_file")" = 0 ] || return 1
 	[ ! -e "$hard_pid" ] && [ ! -L "$hard_pid" ] || return 1
+	wave7_native_coldboot_sysfs_readonly "$mountinfo" || return 1
 	for watchdog in "$sys/class/watchdog/"watchdog*; do
 		[ ! -e "$watchdog" ] && [ ! -L "$watchdog" ] || return 1
 	done
@@ -448,7 +469,7 @@ wave7_native_radio_start() {
 		# exposed/uncertain attempt, even under a different log path.
 		wave7_native_coldboot_admit "$marker" "$(cat /proc/cmdline)" "$sys" \
 			/proc/sys/kernel/panic /tmp/wave7-native-preflight-ready \
-			/tmp/wave7-firstboot-hard-panic.pid /tmp/wave7-coldboot-attempt || return 1
+			/tmp/wave7-firstboot-hard-panic.pid /proc/self/mountinfo /tmp/wave7-coldboot-attempt || return 1
 	fi
 	touch "$receipt" || return 1
 	printf 'ABOUT_TO_MODPROBE %s\n' "$module"

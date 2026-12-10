@@ -68,7 +68,7 @@ printf '%s\n' 'wireless_ath12k_coldboot_native separate' > "$marker"
 printf '0\n' > "$work/panic"
 admit() {
     wave7_native_coldboot_admit "$marker" "$cmdline" "$work/sys" "$work/panic" \
-        "$work/ready" "$work/hard-pid" "$work/attempt"
+        "$work/ready" "$work/hard-pid" "$work/mountinfo" "$work/attempt"
 }
 reject admit
 touch "$work/ready"
@@ -81,6 +81,21 @@ rm "$work/hard-pid"
 ln -s "$work/nonexistent" "$work/sys/class/watchdog/watchdog0"
 reject admit
 rm "$work/sys/class/watchdog/watchdog0"
+printf '%s\n' '12 1 0:4 / /sys rw,nosuid,nodev - sysfs sysfs rw' > "$work/mountinfo"
+reject admit
+printf '%s\n' '12 1 0:4 / /sys ro,nosuid,nodev - sysfs sysfs rw' > "$work/mountinfo"
+reject admit
+printf '%s\n' '12 1 0:4 / /sys ro,nosuid,nodev - sysfs sysfs ro' \
+    '13 1 0:4 / /sys-alias rw,nosuid,nodev - sysfs sysfs ro' > "$work/mountinfo"
+reject admit
+printf '%s\n' '12 1 0:4 / /sys ro,nosuid,nodev - sysfs sysfs ro' \
+    '13 12 0:5 / /sys/kernel/debug ro - debugfs debugfs ro' > "$work/mountinfo"
+reject admit
+printf '%s\n' '12 1 0:4 / /sys ro,nosuid,nodev - sysfs sysfs ro' \
+    '13 12 0:5 / /sys/kernel/tracing ro - tracefs tracefs ro' > "$work/mountinfo"
+reject admit
+printf '%s\n' '12 1 0:4 / /sys ro,nosuid,nodev - sysfs sysfs ro' \
+    '14 1 0:6 / /proc rw,nosuid,nodev - proc proc rw' > "$work/mountinfo"
 [[ ! -e $work/attempt ]]
 admit
 [[ -d $work/attempt ]]
