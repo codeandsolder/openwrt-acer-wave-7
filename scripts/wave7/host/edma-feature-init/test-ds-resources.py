@@ -23,7 +23,9 @@ def main():
     ds = (args.ppe_source / "edma_ds.c").read_text()
     header = (args.ppe_source / "edma_ds.h").read_text()
     edma = (args.ppe_source / "edma.h").read_text()
-    definitions = header[header.index("#define EDMA_DS_MAX_NODES"):header.index("struct edma_context;")]
+    public = (args.ppe_source.parents[4] / "include/linux/soc/qcom/ppe_ds.h").read_text()
+    definitions = public[public.index("enum qcom_ppe_ds_ring_id"):public.index("/* Private EDMA allocations")]
+    definitions += header[header.index("#define EDMA_DS_MAX_NODES"):header.index("struct edma_context;")]
     definitions += "\n".join(structure(edma, name) for name in (
         "edma_ring_info", "edma_hw_info", "edma_intr_info"))
     functions = "\n".join(function(ds, name) for name in (

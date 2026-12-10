@@ -1,0 +1,659 @@
+Subject: [PATCH] net: ethernet: qualcomm: lease direct-switch resources
+
+Give WLAN consumers exclusive leases of validated EDMA nodes. Retain the
+original supplier DMA device and allocate all four private descriptor arrays
+transactionally. Do not expose rings to hardware before joint registration
+and a qualified producer lifecycle exist.
+
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/edma.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma.h
+@@ -129,6 +129,7 @@
+  * @tx_requeue_stop: Tx requeue stop enabled or disabled
+  * @ds_layout: Validated inactive PPE direct-switch resource map
+  * @ds_error: Direct-switch resource admission error, if any
++ * @ds_owner: Exclusive direct-switch node reservations
+  */
+ struct edma_context {
+ 	struct net_device **netdev_arr;
+@@ -147,6 +148,7 @@
+ 	bool tx_requeue_stop;
+ 	struct edma_ds_layout ds_layout;
+ 	int ds_error;
++	struct qcom_ppe_ds_lease *ds_owner[EDMA_DS_MAX_NODES];
+ };
+ 
+ /* Global EDMA context. */
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_ds.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_ds.h
+@@ -2,34 +2,17 @@
+ #ifndef __EDMA_DS_H__
+ #define __EDMA_DS_H__
+ 
+-#include <linux/types.h>
++#include <linux/soc/qcom/ppe_ds.h>
+ 
+ #define EDMA_DS_MAX_NODES	4
+ #define EDMA_DS_MAP_CELLS	6
+ 
+-enum edma_ds_ring {
+-	EDMA_DS_RXFILL,
+-	EDMA_DS_TXCMPL,
+-	EDMA_DS_RXDESC,
+-	EDMA_DS_TXDESC,
+-	EDMA_DS_RING_COUNT,
++struct edma_ds_layout {
++	u32 count;
++	struct qcom_ppe_ds_resources nodes[EDMA_DS_MAX_NODES];
+ };
+ 
+-/* TXDESC does not have a dedicated interrupt. */
+-#define EDMA_DS_IRQ_COUNT	EDMA_DS_TXDESC
+-
+-struct edma_ds_node {
+-	u32 rings[EDMA_DS_RING_COUNT];
+-	u32 queue_start;
+-	u32 queue_count;
+-	u32 irqs[EDMA_DS_IRQ_COUNT];
+-};
+-
+-struct edma_ds_layout {
+-	u32 count;
+-	struct edma_ds_node nodes[EDMA_DS_MAX_NODES];
+-};
+-
++struct qcom_ppe_ds_lease;
+ struct edma_context;
+ struct edma_hw_info;
+ struct edma_intr_info;
+@@ -43,5 +26,7 @@
+ 			  const struct edma_intr_info *intr);
+ int edma_ds_resources_init(struct edma_context *ctx);
+ int edma_ds_resources_show(struct seq_file *m, void *unused);
++void edma_ds_publish(struct edma_context *ctx);
++void edma_ds_unpublish(struct edma_context *ctx);
+ 
+ #endif
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
+@@ -1,6 +1,13 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* Resource admission for PPE direct switching. No datapath is enabled here. */
++#include <linux/device.h>
++#include <linux/dma-mapping.h>
+ #include <linux/errno.h>
++#include <linux/log2.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/soc/qcom/ppe_ds.h>
+ #include <linux/irq.h>
+ #include <linux/of.h>
+ #include <linux/of_irq.h>
+@@ -19,10 +26,10 @@
+ 		     u32 host_end, u32 queue_first, u32 queue_last)
+ {
+ 	const struct edma_ring_info *rings[] = {
+-		[EDMA_DS_RXFILL] = hw->rxfill,
+-		[EDMA_DS_TXCMPL] = hw->txcmpl,
+-		[EDMA_DS_RXDESC] = hw->rx,
+-		[EDMA_DS_TXDESC] = hw->tx,
++		[QCOM_PPE_DS_RXFILL] = hw->rxfill,
++		[QCOM_PPE_DS_TXCMPL] = hw->txcmpl,
++		[QCOM_PPE_DS_RXDESC] = hw->rx,
++		[QCOM_PPE_DS_TXDESC] = hw->tx,
+ 	};
+ 	u32 i, j, r;
+ 
+@@ -31,7 +38,7 @@
+ 		return -EINVAL;
+ 
+ 	for (i = 0; i < layout->count; i++) {
+-		const struct edma_ds_node *node = &layout->nodes[i];
++		const struct qcom_ppe_ds_resources *node = &layout->nodes[i];
+ 
+ 		if (node->queue_start < host_end ||
+ 		    node->queue_start < queue_first ||
+@@ -40,7 +47,7 @@
+ 		    node->queue_count - 1 > queue_last - node->queue_start)
+ 			return -EINVAL;
+ 
+-		for (r = 0; r < EDMA_DS_RING_COUNT; r++) {
++		for (r = 0; r < QCOM_PPE_DS_RING_COUNT; r++) {
+ 			const struct edma_ring_info *info = rings[r];
+ 			u32 id = node->rings[r];
+ 
+@@ -51,9 +58,9 @@
+ 		}
+ 
+ 		for (j = 0; j < i; j++) {
+-			const struct edma_ds_node *prev = &layout->nodes[j];
+-
+-			for (r = 0; r < EDMA_DS_RING_COUNT; r++)
++			const struct qcom_ppe_ds_resources *prev = &layout->nodes[j];
++
++			for (r = 0; r < QCOM_PPE_DS_RING_COUNT; r++)
+ 				if (node->rings[r] == prev->rings[r])
+ 					return -EEXIST;
+ 
+@@ -77,7 +84,7 @@
+ 		return -EINVAL;
+ 
+ 	for (i = 0; i < layout->count; i++) {
+-		for (r = 0; r < EDMA_DS_IRQ_COUNT; r++) {
++		for (r = 0; r < QCOM_PPE_DS_IRQ_COUNT; r++) {
+ 			u32 irq = layout->nodes[i].irqs[r];
+ 
+ 			if (!irq || irq == intr->intr_misc)
+@@ -89,7 +96,7 @@
+ 				if (irq == intr->intr_txcmpl[j])
+ 					return -EEXIST;
+ 			for (j = 0; j <= i; j++)
+-				for (s = 0; s < (j == i ? r : EDMA_DS_IRQ_COUNT); s++)
++				for (s = 0; s < (j == i ? r : QCOM_PPE_DS_IRQ_COUNT); s++)
+ 					if (irq == layout->nodes[j].irqs[s])
+ 						return -EEXIST;
+ 		}
+@@ -99,10 +106,10 @@
+ }
+ 
+ static const char * const edma_ds_ring_names[] = {
+-	[EDMA_DS_RXFILL] = "rxfill",
+-	[EDMA_DS_TXCMPL] = "txcmpl",
+-	[EDMA_DS_RXDESC] = "rxdesc",
+-	[EDMA_DS_TXDESC] = "txdesc",
++	[QCOM_PPE_DS_RXFILL] = "rxfill",
++	[QCOM_PPE_DS_TXCMPL] = "txcmpl",
++	[QCOM_PPE_DS_RXDESC] = "rxdesc",
++	[QCOM_PPE_DS_TXDESC] = "txdesc",
+ };
+ 
+ int edma_ds_resources_init(struct edma_context *ctx)
+@@ -135,10 +142,10 @@
+ 
+ 	layout.count = len / EDMA_DS_MAP_CELLS;
+ 	for (i = 0; i < layout.count; i++) {
+-		struct edma_ds_node *node = &layout.nodes[i];
++		struct qcom_ppe_ds_resources *node = &layout.nodes[i];
+ 		const u32 *row = &cells[i * EDMA_DS_MAP_CELLS];
+ 
+-		for (r = 0; r < EDMA_DS_RING_COUNT; r++)
++		for (r = 0; r < QCOM_PPE_DS_RING_COUNT; r++)
+ 			node->rings[r] = row[r];
+ 		node->queue_start = row[4];
+ 		node->queue_count = row[5];
+@@ -163,9 +170,9 @@
+ 		goto out;
+ 
+ 	for (i = 0; i < layout.count; i++) {
+-		struct edma_ds_node *node = &layout.nodes[i];
+-
+-		for (r = 0; r < EDMA_DS_IRQ_COUNT; r++) {
++		struct qcom_ppe_ds_resources *node = &layout.nodes[i];
++
++		for (r = 0; r < QCOM_PPE_DS_IRQ_COUNT; r++) {
+ 			char name[32];
+ 
+ 			snprintf(name, sizeof(name), "%s_%u",
+@@ -198,35 +205,35 @@
+  * Report base presence rather than exposing the DMA addresses.
+  */
+ static int edma_ds_ring_show(struct seq_file *m, struct regmap *map,
+-			     enum edma_ds_ring type, u32 id)
++			     enum qcom_ppe_ds_ring_id type, u32 id)
+ {
+ 	u32 base_reg, size_reg, prod_reg, cons_reg, ctrl_reg;
+ 	u32 base, size, prod, cons, ctrl;
+ 	int ret;
+ 
+ 	switch (type) {
+-	case EDMA_DS_RXFILL:
++	case QCOM_PPE_DS_RXFILL:
+ 		base_reg = EDMA_REG_RXFILL_BA(id);
+ 		size_reg = EDMA_REG_RXFILL_RING_SIZE(id);
+ 		prod_reg = EDMA_REG_RXFILL_PROD_IDX(id);
+ 		cons_reg = EDMA_REG_RXFILL_CONS_IDX(id);
+ 		ctrl_reg = EDMA_REG_RXFILL_RING_EN(id);
+ 		break;
+-	case EDMA_DS_TXCMPL:
++	case QCOM_PPE_DS_TXCMPL:
+ 		base_reg = EDMA_REG_TXCMPL_BA(id);
+ 		size_reg = EDMA_REG_TXCMPL_RING_SIZE(id);
+ 		prod_reg = EDMA_REG_TXCMPL_PROD_IDX(id);
+ 		cons_reg = EDMA_REG_TXCMPL_CONS_IDX(id);
+ 		ctrl_reg = EDMA_REG_TXCMPL_CTRL(id);
+ 		break;
+-	case EDMA_DS_RXDESC:
++	case QCOM_PPE_DS_RXDESC:
+ 		base_reg = EDMA_REG_RXDESC_BA(id);
+ 		size_reg = EDMA_REG_RXDESC_RING_SIZE(id);
+ 		prod_reg = EDMA_REG_RXDESC_PROD_IDX(id);
+ 		cons_reg = EDMA_REG_RXDESC_CONS_IDX(id);
+ 		ctrl_reg = EDMA_REG_RXDESC_CTRL(id);
+ 		break;
+-	case EDMA_DS_TXDESC:
++	case QCOM_PPE_DS_TXDESC:
+ 		base_reg = EDMA_REG_TXDESC_BA(id);
+ 		size_reg = EDMA_REG_TXDESC_RING_SIZE(id);
+ 		prod_reg = EDMA_REG_TXDESC_PROD_IDX(id);
+@@ -268,14 +275,14 @@
+ 
+ 	seq_printf(m, "status=%d nodes=%u\n", ctx->ds_error, layout->count);
+ 	for (i = 0; i < layout->count; i++) {
+-		const struct edma_ds_node *node = &layout->nodes[i];
++		const struct qcom_ppe_ds_resources *node = &layout->nodes[i];
+ 
+ 		seq_printf(m, "node=%u queue_start=%u queue_count=%u\n",
+ 			   i, node->queue_start, node->queue_count);
+-		for (r = 0; r < EDMA_DS_IRQ_COUNT; r++)
++		for (r = 0; r < QCOM_PPE_DS_IRQ_COUNT; r++)
+ 			seq_printf(m, "irq=%s id=%u\n",
+ 				   edma_ds_ring_names[r], node->irqs[r]);
+-		for (r = 0; r < EDMA_DS_RING_COUNT; r++) {
++		for (r = 0; r < QCOM_PPE_DS_RING_COUNT; r++) {
+ 			ret = edma_ds_ring_show(m, ctx->ppe_dev->regmap,
+ 						r, node->rings[r]);
+ 			if (ret)
+@@ -284,3 +291,298 @@
+ 	}
+ 	return 0;
+ }
++
++/*
++ * The existing EDMA driver is the only resource authority. Publish it
++ * after complete PPE probe, not while the host rings are being configured.
++ * A managed device link joins consumer teardown before supplier removal.
++ */
++static DEFINE_MUTEX(edma_ds_provider_lock);
++static struct edma_context *edma_ds_provider;
++
++struct edma_ds_array {
++	struct qcom_ppe_ds_dma_array geometry;
++	void *cpu;
++};
++
++struct qcom_ppe_ds_lease {
++	struct device *supplier;
++	struct edma_context *context;
++	u32 node;
++	struct qcom_ppe_ds_resources resources;
++	struct mutex lock;
++	struct edma_ds_array arrays[QCOM_PPE_DS_ARRAY_COUNT];
++	bool prepared;
++};
++
++void edma_ds_publish(struct edma_context *ctx)
++{
++	mutex_lock(&edma_ds_provider_lock);
++	if (!WARN_ON(edma_ds_provider))
++		edma_ds_provider = ctx;
++	mutex_unlock(&edma_ds_provider_lock);
++}
++
++void edma_ds_unpublish(struct edma_context *ctx)
++{
++	u32 i;
++
++	mutex_lock(&edma_ds_provider_lock);
++	if (WARN_ON(edma_ds_provider != ctx))
++		goto out;
++	/* All managed consumer actions have run before supplier removal. */
++	for (i = 0; i < EDMA_DS_MAX_NODES; i++)
++		WARN_ON(ctx->ds_owner[i]);
++	edma_ds_provider = NULL;
++out:
++	mutex_unlock(&edma_ds_provider_lock);
++}
++
++static int edma_ds_claim_node(struct edma_context *ctx, u32 node,
++			      struct qcom_ppe_ds_lease *lease)
++{
++	if (ctx->ds_error)
++		return ctx->ds_error;
++	if (!lease || node >= EDMA_DS_MAX_NODES || node >= ctx->ds_layout.count)
++		return -ENODEV;
++	if (ctx->ds_owner[node])
++		return -EBUSY;
++
++	ctx->ds_owner[node] = lease;
++	return 0;
++}
++
++static bool edma_ds_release_node(struct edma_context *ctx, u32 node,
++				 struct qcom_ppe_ds_lease *lease)
++{
++	if (!lease || node >= EDMA_DS_MAX_NODES ||
++	    node >= ctx->ds_layout.count || ctx->ds_owner[node] != lease)
++		return false;
++	ctx->ds_owner[node] = NULL;
++	return true;
++}
++
++static int edma_ds_array_geometry(const struct qcom_ppe_ds_counts *counts,
++				  struct edma_ds_array *arrays)
++{
++	const u32 entries[] = {
++		[QCOM_PPE_DS_FILL] = counts->refill,
++		[QCOM_PPE_DS_COMPLETION] = counts->completion,
++		[QCOM_PPE_DS_RX_PREHEADER] = counts->tcl,
++		[QCOM_PPE_DS_TX_SECONDARY] = counts->reo,
++	};
++	const u32 stride[] = {
++		[QCOM_PPE_DS_FILL] = sizeof(struct edma_rxfill_desc),
++		[QCOM_PPE_DS_COMPLETION] = sizeof(struct edma_txcmpl_desc),
++		[QCOM_PPE_DS_RX_PREHEADER] = sizeof(struct edma_rxdesc_sec),
++		[QCOM_PPE_DS_TX_SECONDARY] = sizeof(struct edma_txdesc_sec),
++	};
++	u32 i;
++
++	for (i = 0; i < ARRAY_SIZE(entries); i++) {
++		/* EDMA uses 16-bit indices and masks by entries - 1. */
++		if (entries[i] < 2 || entries[i] > U16_MAX ||
++		    !is_power_of_2(entries[i]))
++			return -EINVAL;
++		arrays[i].geometry.entries = entries[i];
++		arrays[i].geometry.bytes = entries[i] * stride[i];
++	}
++	return 0;
++}
++
++static bool edma_ds_array_extent(const struct edma_ds_array *array, u32 index)
++{
++	u32 align = index >= QCOM_PPE_DS_RX_PREHEADER ? 64 : 16;
++	u64 address = array->geometry.address;
++	u32 bytes = array->geometry.bytes;
++
++	/* All EDMA array base registers on the qualified platform are 32-bit.
++	 * Do not change the DMA mask used by the ordinary Ethernet datapath.
++	 */
++	return address <= U32_MAX && bytes && bytes - 1 <= U32_MAX - address &&
++	       IS_ALIGNED(address, align);
++}
++
++static void edma_ds_free_arrays(struct device *dev, struct edma_ds_array *arrays)
++{
++	u32 i;
++
++	for (i = QCOM_PPE_DS_ARRAY_COUNT; i-- > 0;) {
++		struct edma_ds_array *array = &arrays[i];
++
++		if (array->cpu)
++			dma_free_coherent(dev, array->geometry.bytes, array->cpu,
++					  array->geometry.address);
++	}
++	memset(arrays, 0, sizeof(*arrays) * QCOM_PPE_DS_ARRAY_COUNT);
++}
++
++static int edma_ds_alloc_arrays(struct device *dev,
++				const struct qcom_ppe_ds_counts *counts,
++				struct edma_ds_array *arrays)
++{
++	u32 i;
++	int ret;
++
++	ret = edma_ds_array_geometry(counts, arrays);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < QCOM_PPE_DS_ARRAY_COUNT; i++) {
++		struct edma_ds_array *array = &arrays[i];
++
++		array->cpu = dma_alloc_coherent(dev, array->geometry.bytes,
++						&array->geometry.address,
++						GFP_KERNEL);
++		if (!array->cpu) {
++			ret = -ENOMEM;
++			goto fail;
++		}
++		if (!edma_ds_array_extent(array, i)) {
++			ret = -ERANGE;
++			goto fail;
++		}
++		memset(array->cpu, 0, array->geometry.bytes);
++	}
++	return 0;
++
++fail:
++	edma_ds_free_arrays(dev, arrays);
++	return ret;
++}
++
++void qcom_ppe_ds_unprepare(struct qcom_ppe_ds_lease *lease)
++{
++	mutex_lock(&lease->lock);
++	/* There is deliberately no hardware publication API yet. */
++	edma_ds_free_arrays(lease->supplier, lease->arrays);
++	lease->prepared = false;
++	mutex_unlock(&lease->lock);
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_unprepare);
++
++static void edma_ds_lease_release(struct device *consumer, void *data)
++{
++	struct qcom_ppe_ds_lease *lease = data;
++
++	qcom_ppe_ds_unprepare(lease);
++	/* Keep the node exclusively reserved through the last DMA free. */
++	mutex_lock(&edma_ds_provider_lock);
++	if (!WARN_ON(edma_ds_provider != lease->context))
++		WARN_ON(!edma_ds_release_node(lease->context, lease->node, lease));
++	mutex_unlock(&edma_ds_provider_lock);
++	put_device(lease->supplier);
++}
++
++struct qcom_ppe_ds_lease *
++devm_qcom_ppe_ds_get(struct device *consumer, struct device *supplier, u32 node)
++{
++	struct qcom_ppe_ds_lease *lease;
++	struct edma_context *ctx;
++	const struct qcom_ppe_ds_resources *resources;
++	int ret;
++
++	if (!consumer || !supplier || consumer == supplier)
++		return ERR_PTR(-EINVAL);
++
++	lease = devres_alloc(edma_ds_lease_release, sizeof(*lease), GFP_KERNEL);
++	if (!lease)
++		return ERR_PTR(-ENOMEM);
++	mutex_init(&lease->lock);
++
++	/* Never block on the supplier's device lock while holding the
++	 * consumer's probe lock. Supplier removal may itself be waiting
++	 * for the consumer. A successful trylock excludes that race until
++	 * the managed device link is installed.
++	 */
++	if (!device_trylock(supplier)) {
++		ret = -EPROBE_DEFER;
++		goto free;
++	}
++	if (!device_is_bound(supplier)) {
++		ret = -EPROBE_DEFER;
++		goto unlock_device;
++	}
++
++	mutex_lock(&edma_ds_provider_lock);
++	ctx = edma_ds_provider;
++	if (!ctx || ctx->ppe_dev->dev != supplier) {
++		ret = -ENODEV;
++		goto unlock_provider;
++	}
++	ret = edma_ds_claim_node(ctx, node, lease);
++	if (ret)
++		goto unlock_provider;
++
++	if (!device_link_add(consumer, supplier, DL_FLAG_AUTOREMOVE_CONSUMER)) {
++		edma_ds_release_node(ctx, node, lease);
++		ret = -EINVAL;
++		goto unlock_provider;
++	}
++
++	resources = &ctx->ds_layout.nodes[node];
++	lease->supplier = get_device(supplier);
++	lease->context = ctx;
++	lease->node = node;
++	lease->resources = *resources;
++	mutex_unlock(&edma_ds_provider_lock);
++	device_unlock(supplier);
++
++	/* Storage was allocated before installing the device link. The
++	 * final devres insertion cannot fail and no orphan link is needed.
++	 */
++	devres_add(consumer, lease);
++	return lease;
++
++unlock_provider:
++	mutex_unlock(&edma_ds_provider_lock);
++unlock_device:
++	device_unlock(supplier);
++free:
++	devres_free(lease);
++	return ERR_PTR(ret);
++}
++EXPORT_SYMBOL_GPL(devm_qcom_ppe_ds_get);
++
++const struct qcom_ppe_ds_resources *
++qcom_ppe_ds_resources(const struct qcom_ppe_ds_lease *lease)
++{
++	return &lease->resources;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_resources);
++
++struct device *qcom_ppe_ds_dma_device(const struct qcom_ppe_ds_lease *lease)
++{
++	return lease->supplier;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_dma_device);
++
++int qcom_ppe_ds_prepare(struct qcom_ppe_ds_lease *lease,
++		      const struct qcom_ppe_ds_counts *counts,
++		      struct qcom_ppe_ds_local_rings *rings)
++{
++	struct edma_ds_array arrays[QCOM_PPE_DS_ARRAY_COUNT] = {};
++	u32 i;
++	int ret;
++
++	if (!counts || !rings)
++		return -EINVAL;
++
++	mutex_lock(&lease->lock);
++	if (lease->prepared) {
++		ret = -EBUSY;
++		goto out;
++	}
++	ret = edma_ds_alloc_arrays(lease->supplier, counts, arrays);
++	if (ret)
++		goto out;
++
++	memcpy(lease->arrays, arrays, sizeof(arrays));
++	for (i = 0; i < QCOM_PPE_DS_ARRAY_COUNT; i++)
++		rings->arrays[i] = arrays[i].geometry;
++	lease->prepared = true;
++out:
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_prepare);
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe.c
+@@ -364,6 +364,7 @@
+ 
+ 	ppe_debugfs_setup(ppe_dev);
+ 	platform_set_drvdata(pdev, ppe_dev);
++	edma_ds_publish(edma_ctx);
+ 
+ 	return 0;
+ }
+@@ -373,6 +374,7 @@
+ 	struct ppe_device *ppe_dev;
+ 
+ 	ppe_dev = platform_get_drvdata(pdev);
++	edma_ds_unpublish(edma_ctx);
+ 	ppe_port_mac_deinit(ppe_dev);
+ 	ppe_debugfs_teardown(ppe_dev);
+ 	edma_destroy(ppe_dev);
+--- /dev/null
++++ b/include/linux/soc/qcom/ppe_ds.h
+@@ -0,0 +1,83 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __SOC_QCOM_PPE_DS_H
++#define __SOC_QCOM_PPE_DS_H
++
++#include <linux/dma-mapping.h>
++#include <linux/types.h>
++
++struct qcom_ppe_ds_lease;
++
++/* Exact resource names from the EDMA provider's validated node inventory. */
++enum qcom_ppe_ds_ring_id {
++	QCOM_PPE_DS_RXFILL,
++	QCOM_PPE_DS_TXCMPL,
++	QCOM_PPE_DS_RXDESC,
++	QCOM_PPE_DS_TXDESC,
++	QCOM_PPE_DS_RING_COUNT,
++};
++
++#define QCOM_PPE_DS_IRQ_COUNT QCOM_PPE_DS_TXDESC
++
++struct qcom_ppe_ds_resources {
++	u32 rings[QCOM_PPE_DS_RING_COUNT];
++	u32 queue_start;
++	u32 queue_count;
++	u32 irqs[QCOM_PPE_DS_IRQ_COUNT];
++};
++
++/* Private EDMA allocations; the two primary rings belong to both devices. */
++enum qcom_ppe_ds_array_id {
++	QCOM_PPE_DS_FILL,
++	QCOM_PPE_DS_COMPLETION,
++	QCOM_PPE_DS_RX_PREHEADER,
++	QCOM_PPE_DS_TX_SECONDARY,
++	QCOM_PPE_DS_ARRAY_COUNT,
++};
++
++struct qcom_ppe_ds_counts {
++	u32 reo;
++	u32 tcl;
++	u32 refill;
++	u32 completion;
++};
++
++struct qcom_ppe_ds_dma_array {
++	dma_addr_t address;
++	u32 bytes;
++	u32 entries;
++};
++
++struct qcom_ppe_ds_local_rings {
++	struct qcom_ppe_ds_dma_array arrays[QCOM_PPE_DS_ARRAY_COUNT];
++};
++
++/*
++ * Acquire exactly the caller-selected node of the original PPE supplier.
++ * Call during consumer probe with its binding serialized. The device link
++ * joins supplier removal to consumer removal, and the managed resource
++ * holds the reservation until consumer teardown. No node is inferred from
++ * WLAN probe order. Return an ERR_PTR on failure.
++ */
++struct qcom_ppe_ds_lease *
++devm_qcom_ppe_ds_get(struct device *consumer, struct device *supplier, u32 node);
++
++/* Immutable borrowed data, valid until managed lease teardown. */
++const struct qcom_ppe_ds_resources *
++qcom_ppe_ds_resources(const struct qcom_ppe_ds_lease *lease);
++struct device *qcom_ppe_ds_dma_device(const struct qcom_ppe_ds_lease *lease);
++
++/*
++ * Allocate all four original EDMA-local arrays transactionally using the
++ * actual supplier DMA device. No register is written and no IRQ enabled.
++ * Output changes only on success. A lease holds at most one prepared set.
++ * Consumers serialize uses of its returned DMA addresses with unprepare.
++ * These private arrays are not yet registered with either hardware engine.
++ */
++int qcom_ppe_ds_prepare(struct qcom_ppe_ds_lease *lease,
++		      const struct qcom_ppe_ds_counts *counts,
++		      struct qcom_ppe_ds_local_rings *rings);
++
++/* Release never-exposed arrays; retains the exclusive node reservation. */
++void qcom_ppe_ds_unprepare(struct qcom_ppe_ds_lease *lease);
++
++#endif
