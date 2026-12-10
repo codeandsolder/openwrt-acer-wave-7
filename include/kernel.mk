@@ -34,6 +34,12 @@ else
   ifneq (,$(findstring uml,$(BOARD)))
     KERNEL_CC?=$(HOSTCC)
     KERNEL_CROSS?=
+  else ifeq ($(CONFIG_EXTERNAL_TOOLCHAIN)$(CONFIG_NATIVE_TOOLCHAIN),y)
+    # The userspace SDK wrappers prepend libc include and library paths,
+    # defeating Kbuild's freestanding -nostdinc/-nostdlib boundary. Use
+    # the configured SDK's original tools, retaining the selected cache.
+    KERNEL_CROSS?=$(or $(patsubst %gcc,%,$(firstword $(wildcard $(addsuffix /$(TARGET_CROSS)gcc,$(TOOLCHAIN_BIN_DIRS))))),$(error External kernel compiler $(TARGET_CROSS)gcc not found in $(TOOLCHAIN_BIN_DIRS)))
+    KERNEL_CC?=$(if $(CONFIG_EXTERNAL_SCCACHE),$(EXTERNAL_SCCACHE_COMMAND) ,$(if $(CONFIG_CCACHE),ccache ))$(KERNEL_CROSS)gcc
   else
     KERNEL_CC?=$(TARGET_CC)
     KERNEL_CROSS?=$(TARGET_CROSS)
