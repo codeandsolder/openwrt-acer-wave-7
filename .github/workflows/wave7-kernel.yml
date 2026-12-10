@@ -179,6 +179,10 @@ jobs:
             scripts/wave7
             include/cmake.mk
             include/kernel.mk
+            include/kernel-defaults.mk
+            include/debug.mk
+            include/verbose.mk
+            rules.mk
             include/image.mk
             include/image-commands.mk
             scripts/sysupgrade-tar.sh
@@ -215,6 +219,12 @@ jobs:
       - run: bash .github/workflows/scripts/test-wave7-hostcxx.sh
       - run: bash .github/workflows/scripts/test-wave7-cmake.sh
       - run: bash .github/workflows/scripts/test-wave7-local.sh
+      - name: Install linked ARM64 ELF fixture tools
+        run: |
+          if ! command -v llvm-mc >/dev/null || ! command -v llvm-readobj >/dev/null || ! command -v llvm-nm >/dev/null || ! command -v llvm-objcopy >/dev/null || ! command -v ld.lld >/dev/null || ! command -v modinfo >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends llvm lld kmod
+          fi
       - run: bash .github/workflows/scripts/test-wave7-harness.sh
 
   gate:
