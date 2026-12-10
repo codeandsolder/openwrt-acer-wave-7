@@ -179,6 +179,13 @@ jobs:
             scripts/wave7
             include/cmake.mk
             include/kernel.mk
+            include/kernel-defaults.mk
+            include/debug.mk
+            include/verbose.mk
+            rules.mk
+            scripts/rstrip.sh
+            scripts/strip-kmod.sh
+            target/linux/qualcommbe/ipq53xx/target.mk
             include/image.mk
             include/image-commands.mk
             scripts/sysupgrade-tar.sh
@@ -209,6 +216,10 @@ jobs:
           if ! command -v rg >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends ripgrep
+          fi
+          if ! command -v llvm-objcopy >/dev/null || ! command -v llvm-nm >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends llvm
           fi
           command -v jq
           command -v rg

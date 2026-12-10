@@ -16,6 +16,9 @@ PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(PKG_NAME)-$(PKG_SOURCE_VERSION)
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=LICENSE
 PKG_BUILD_PARALLEL:=1
+# Retain the actual Kbuild-generated module identity, not a package-assigned
+# constant. The loaded module publishes this note in sysfs.
+PKG_KEEP_BUILD_ID:=1
 NATIVE_GENL_PATCH:=$(TOPDIR)/target/linux/qualcommbe/patches-6.18/0508-netlink-native-family-dispatch-and-socket-cookie.patch
 WAVE7_FIRMWARE_PINS:=$(TOPDIR)/scripts/wave7
 PKG_FILE_DEPENDS:=$(TOPDIR)/package/kernel/wireless-redox/source.mk $(NATIVE_GENL_PATCH) $(WAVE7_FIRMWARE_PINS)/firmware.sha256 \
