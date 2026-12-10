@@ -13,6 +13,7 @@ typedef uint64_t u64;
 typedef uint64_t dma_addr_t;
 #define U16_MAX UINT16_MAX
 #define U32_MAX UINT32_MAX
+#define U64_MAX UINT64_MAX
 #define EPROBE_DEFER 517
 #define GFP_KERNEL 0
 #define GFP_DMA32 1
@@ -36,7 +37,13 @@ static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
 struct device { bool locked, bound; unsigned refs; void *resource; };
 struct resource { void (*release)(struct device *, void *); max_align_t data[]; };
-static bool fail_devres, fail_link;
+static bool fail_devres, fail_link, fail_alloc, fail_module;
+static unsigned module_refs, heap_leases;
+#define THIS_MODULE NULL
+static bool try_module_get(void *unused) { if (fail_module) return false; module_refs++; return true; }
+static void module_put(void *unused) { assert(module_refs); module_refs--; }
+static void *kzalloc(size_t bytes, int flags) { if (fail_alloc) return NULL; void *p = calloc(1, bytes); assert(p); heap_leases++; return p; }
+static void kfree(void *p) { assert(p && heap_leases); heap_leases--; free(p); }
 static void *devres_alloc(void (*release)(struct device *, void *), size_t bytes, int flags)
 {
 	if (fail_devres) return NULL;
@@ -100,6 +107,7 @@ struct edma_context {
 	struct ppe_device *ppe_dev;
 	struct edma_ds_layout ds_layout;
 	int ds_error;
+	u64 ds_generation;
 	struct qcom_ppe_ds_lease *ds_owner[EDMA_DS_MAX_NODES];
 	bool ds_poisoned[EDMA_DS_MAX_NODES];
 };
@@ -418,17 +426,23 @@ int main(void)
 	assert(devm_qcom_ppe_ds_get(&a, &supplier, 0) == ERR_PTR(-EPROBE_DEFER));
 	supplier.bound = true; fail_devres = true;
 	assert(devm_qcom_ppe_ds_get(&a, &supplier, 0) == ERR_PTR(-ENOMEM));
-	fail_devres = false; fail_link = true;
+	fail_devres = false; fail_alloc = true;
+	assert(devm_qcom_ppe_ds_get(&a, &supplier, 0) == ERR_PTR(-ENOMEM));
+	assert(!heap_leases && !a.resource && !a.refs && !supplier.refs);
+	fail_alloc = false; fail_link = true;
 	assert(devm_qcom_ppe_ds_get(&a, &supplier, 0) == ERR_PTR(-EINVAL));
 	fail_link = false;
-	assert(!supplier.refs && !context.ds_owner[0] && !a.resource);
+	assert(!supplier.refs && !context.ds_owner[0] && !a.resource && !heap_leases && !a.refs);
 	struct qcom_ppe_ds_lease *lease = devm_qcom_ppe_ds_get(&a, &supplier, 0);
-	assert(lease == a.resource && supplier.refs == 1);
+	assert(lease == *(struct qcom_ppe_ds_lease **)a.resource && supplier.refs == 1);
+	const u64 first_generation = qcom_ppe_ds_generation(lease);
+	assert(first_generation != 0);
 	assert(qcom_ppe_ds_dma_device(lease) == &supplier);
 	assert(!memcmp(qcom_ppe_ds_resources(lease), &context.ds_layout.nodes[0], sizeof(context.ds_layout.nodes[0])));
 	assert(devm_qcom_ppe_ds_get(&b, &supplier, 0) == ERR_PTR(-EBUSY));
 	struct qcom_ppe_ds_lease *other = devm_qcom_ppe_ds_get(&b, &supplier, 1);
-	assert(other == b.resource && supplier.refs == 2);
+	assert(other == *(struct qcom_ppe_ds_lease **)b.resource && supplier.refs == 2);
+	assert(qcom_ppe_ds_generation(other) == first_generation);
 	assert(!edma_ds_release_node(&context, 0, other));
 	for (unsigned field = 0; field < 4; field++) {
 		const u32 invalid[] = {0, 1, 3, 65536, UINT32_MAX};
@@ -486,9 +500,40 @@ int main(void)
 	assert(devm_qcom_ppe_ds_get(&a, &supplier, 0) == ERR_PTR(-EBUSY));
 	registration(lease, &counts);
 	prefill(lease, &counts);
+	/* Group hold joins original provider and DMA lifetime before exposure. */
+	fail_module = true;
+	assert(qcom_ppe_ds_group_hold(lease) == -ENODEV && !module_refs);
+	fail_module = false;
+	assert(qcom_ppe_ds_group_release(lease) == -EINVAL);
+	assert(qcom_ppe_ds_group_unprepare(lease) == -EINVAL);
+	assert(!qcom_ppe_ds_group_hold(lease) && module_refs == 1);
+	assert(qcom_ppe_ds_group_hold(lease) == -EBUSY && module_refs == 1);
+	reset_mmio(); reset_dma(); assert(!qcom_ppe_ds_prepare(lease, &counts, &out));
+	struct qcom_ppe_ds_indices group_indices;
+	assert(!qcom_ppe_ds_register(lease, &group_indices));
+	unsigned group_writes = writes;
+	assert(qcom_ppe_ds_unprepare(lease) == -EBUSY && writes == group_writes && live == 4 && maps_live == 4);
+	/* Scoped retirement after a bilateral fence retains the group hold. */
+	fail_write = writes; write_reaches_device = false;
+	assert(qcom_ppe_ds_group_unprepare(lease) == -EIO && module_refs == 1 && live == 4 && maps_live == 4);
+	fail_write = -1;
+	assert(!qcom_ppe_ds_group_unprepare(lease) && module_refs == 1);
+	assert_mmio_restored(); assert(!live && !maps_live && !pages_live);
+	assert(qcom_ppe_ds_group_hold(lease) == -EBUSY);
+	assert(qcom_ppe_ds_unprepare(lease) == -EBUSY);
+	assert(devm_qcom_ppe_ds_get(&b, &supplier, 0) == ERR_PTR(-EBUSY));
+	reset_mmio(); reset_dma(); assert(!qcom_ppe_ds_prepare(lease, &counts, &out));
+	assert(!qcom_ppe_ds_register(lease, &group_indices));
+	fail_write = writes; write_reaches_device = false;
+	assert(qcom_ppe_ds_group_release(lease) == -EIO && module_refs == 1 && live == 4 && maps_live == 4);
+	assert(qcom_ppe_ds_unprepare(lease) == -EBUSY);
+	fail_write = -1;
+	assert(!qcom_ppe_ds_group_release(lease) && !module_refs);
+	assert_mmio_restored(); assert(!live && !maps_live && !pages_live);
+	assert(qcom_ppe_ds_group_release(lease) == -EINVAL);
 	reset_dma(); assert(!qcom_ppe_ds_prepare(lease, &counts, &out));
 	unbind(&a); assert(!live && frees == 4 && !pages_live && !maps_live && page_frees == 2 && unmaps == 4 && !context.ds_owner[0] && supplier.refs == 1);
-	lease = devm_qcom_ppe_ds_get(&a, &supplier, 0); assert(lease == a.resource);
+	lease = devm_qcom_ppe_ds_get(&a, &supplier, 0); assert(lease == *(struct qcom_ppe_ds_lease **)a.resource);
 	/* Unbind of a never-enabled node after failed inactive register
 	 * restoration forbids reacquisition until the supplier resets.
 	 */
@@ -499,7 +544,42 @@ int main(void)
 	unbind(&a);
 	assert(!live && !maps_live && !pages_live && !context.ds_owner[0]);
 	assert(devm_qcom_ppe_ds_get(&a, &supplier, 0) == ERR_PTR(-EIO));
-	unbind(&b); assert(!supplier.refs);
+	unbind(&b); assert(!supplier.refs && !a.refs && !b.refs && !heap_leases);
 	edma_ds_unpublish(&context); assert(!edma_ds_provider);
+	/* Supplier reprobe clears the inactive-only node poison, but not a
+	 * group abandonment. No managed release may free exposed backing. */
+	context.ds_poisoned[0] = false;
+	edma_ds_publish(&context);
+	lease = devm_qcom_ppe_ds_get(&a, &supplier, 0);
+	other = devm_qcom_ppe_ds_get(&b, &supplier, 1);
+	const u64 second_generation = qcom_ppe_ds_generation(lease);
+	assert(second_generation > first_generation && qcom_ppe_ds_generation(other) == second_generation);
+	assert(!qcom_ppe_ds_group_hold(lease));
+	assert(!qcom_ppe_ds_group_hold(other));
+	reset_mmio(); reset_dma(); assert(!qcom_ppe_ds_prepare(lease, &counts, &out));
+	assert(!qcom_ppe_ds_register(lease, &indices));
+	group_writes = writes;
+	unbind(&a);
+	assert(!a.resource && a.refs == 1 && supplier.refs == 2 && module_refs == 2);
+	assert(live == 4 && maps_live == 4 && pages_live == 2 && !frees && !unmaps);
+	assert(writes == group_writes && !context.ds_owner[0]);
+	assert(qcom_ppe_ds_group_release(lease) == -ENODEV);
+	assert(qcom_ppe_ds_group_unprepare(lease) == -ENODEV);
+	assert(qcom_ppe_ds_prepare(lease, &counts, &out) == -ENODEV);
+	assert(qcom_ppe_ds_register(lease, &indices) == -ENODEV);
+	assert(qcom_ppe_ds_unprepare(lease) == -EBUSY);
+	assert(qcom_ppe_ds_prepare(other, &counts, &out) == -ENODEV);
+	assert(devm_qcom_ppe_ds_get(&a, &supplier, 0) == ERR_PTR(-EIO));
+	assert(!qcom_ppe_ds_group_release(other));
+	unbind(&b); assert(module_refs == 1 && supplier.refs == 1 && heap_leases == 1);
+	edma_ds_unpublish(&context); assert(!edma_ds_provider);
+	context.ds_poisoned[0] = false;
+	edma_ds_publish(&context);
+	assert(devm_qcom_ppe_ds_get(&a, &supplier, 0) == ERR_PTR(-EIO));
+	assert(devm_qcom_ppe_ds_get(&b, &supplier, 1) == ERR_PTR(-EIO));
+	assert(qcom_ppe_ds_generation(lease) == second_generation);
+	edma_ds_unpublish(&context);
+	assert(live == 4 && maps_live == 4 && pages_live == 2 && module_refs == 1);
+	puts("EDMA group retention: scoped restart, failed release retry and permanent abandoned-domain quarantine passed");
 	puts("EDMA provider: lease, geometry, DMA rollback, zeroing, teardown and reacquisition passed");
 }
