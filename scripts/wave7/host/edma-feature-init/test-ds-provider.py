@@ -19,6 +19,13 @@ for file, names in [('edma_rx.h', ['edma_rxfill_desc', 'edma_rxdesc_sec', 'edma_
     source = (ppe / file).read_text()
     for name in names:
         definitions += '\n' + re.search(r'^struct ' + name + r' \{.*?^\};', source, re.M | re.S)[0]
+# Use the actual register ABI, not a second hand-written register table.
+registers = (ppe / 'ppe_regs.h').read_text()
+for line in registers.splitlines():
+    if re.match(r'^#define (EDMA_BASE_OFFSET|EDMA_REG_(?:RXFILL|TXCMPL|RXDESC|TXDESC|RX_MOD_TIMER|TX_MOD_TIMER|RX_INT_CTRL|TX_INT_CTRL|TX_INT_MASK)[A-Z0-9_]*(?:\(|\s)|EDMA_(?:TXCMPL_RETMODE_OPAQUE|TX_MOD_TIMER|RX_MOD_TIMER_INIT|RX_NE_INT_EN|TX_NE_INT_EN)\s|PPE_RING_Q_MAP_TBL_[A-Z_]+\s)', line):
+        definitions += '\n' + line
+api = (ppe / 'ppe_api.h').read_text()
+definitions += '\n' + re.search(r'^#define PPE_QUEUE_ID_MAX[ \t]+.*$', api, re.M)[0]
 source = (ppe / 'edma_ds.c').read_text()
 implementation = source[source.index('static DEFINE_MUTEX(edma_ds_provider_lock);'):]
 fixture = Path(__file__).with_name('ds-provider-fixture.c').read_text()
