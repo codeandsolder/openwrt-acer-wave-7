@@ -36,12 +36,13 @@ def linked_archive(binary, debug, scratch):
             require(name not in symbols, f'duplicate ELF symbol {name}')
             symbols[name] = int(address, 16)
     require(symbols.keys() == wanted, 'missing Kbuild initramfs symbols')
-    # OpenWrt Kernel/CopyImage uses these exact strip options. Verify the
+    # IPQ53xx Kernel/CopyImage retains the linked allocatable .notes.
+    # Use its exact strip options. Verify the
     # whole independent ELF, not merely a coincidental archive occurrence.
     with tempfile.TemporaryDirectory(prefix='linked-ram-', dir=scratch) as work:
         flat = Path(work) / 'flat'
         subprocess.run(['llvm-objcopy', '-O', 'binary', '-R', '.reginfo',
-                        '-R', '.notes', '-R', '.note', '-R', '.comment',
+                        '-R', '.note', '-R', '.comment',
                         '-R', '.mdebug', '-R', '.note.gnu.build-id', '-S',
                         str(debug), str(flat)], check=True)
         require(digest(flat) == digest(binary), 'linked ELF does not match RAM kernel binary')
