@@ -188,6 +188,7 @@ jobs:
             target/linux/qualcommbe/ipq53xx/target.mk
             include/image.mk
             include/image-commands.mk
+            scripts/mkits.sh
             scripts/sysupgrade-tar.sh
             scripts/functions.sh
             target/linux/qualcommbe/image/ipq53xx.mk
@@ -221,8 +222,13 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends llvm lld kmod
           fi
+          if ! command -v mkimage >/dev/null || ! command -v dtc >/dev/null || ! command -v fdtget >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends u-boot-tools device-tree-compiler
+          fi
           command -v jq
           command -v rg
+      - run: bash .github/workflows/scripts/test-wave7-fit-tools.sh "$(command -v mkimage)" "$(command -v dtc)"
       - run: bash .github/workflows/scripts/test-wave7-hostcxx.sh
       - run: bash .github/workflows/scripts/test-wave7-cmake.sh
       - run: bash .github/workflows/scripts/test-wave7-local.sh

@@ -64,7 +64,7 @@ openssl cms -verify -binary -inform DER -in "$work/regulatory.db.p7s" \
     -content "$work/regulatory.db" -CAfile "$work/trust.pem" -no-CApath -no-CAstore \
     -purpose any -out /dev/null || fail 'release signature does not match target kernel regulatory anchors'
 # Enforce the selected package version in the real image database.
-"$apk" --root "$root" --network=no --logfile=no --repositories-file /dev/null \
+"$apk" --root "$root" --no-cache --network=no --logfile=no --repositories-file /dev/null \
     info -e "wireless-regdb=$version-r$release" >/dev/null || fail 'installed package version mismatch'
 sha256sum "$archive" "$package" "$root/lib/firmware/regulatory.db" "$root/lib/firmware/regulatory.db.p7s"
 echo 'WAVE7_SIGNED_REGDB_APK_PASS'
