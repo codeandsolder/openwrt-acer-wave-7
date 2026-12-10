@@ -11,6 +11,7 @@
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef uint64_t dma_addr_t;
+#define U8_MAX UINT8_MAX
 #define U16_MAX UINT16_MAX
 #define U32_MAX UINT32_MAX
 #define U64_MAX UINT64_MAX
@@ -489,6 +490,8 @@ static void active_ring_lifecycle(struct qcom_ppe_ds_lease *lease,
 	assert(qcom_ppe_ds_next_completion(lease, words) == -EBUSY);
 	unsigned first_write = writes;
 	assert(!qcom_ppe_ds_start(lease));
+	struct qcom_ppe_ds_vp active_vp;
+	assert(!qcom_ppe_ds_vp_reserve(lease, 7, 1, &active_vp));
 	assert(writes - first_write == 5);
 	assert(*reg(EDMA_REG_RXDESC_CTRL(3)) == 1 && *reg(EDMA_REG_RXFILL_RING_EN(1)) == 1);
 	assert(*reg(EDMA_REG_TXDESC_CTRL(4)) == 1 && !qcom_ppe_ds_stop_observed(lease));
@@ -517,6 +520,12 @@ static void active_ring_lifecycle(struct qcom_ppe_ds_lease *lease,
 	observed_stop(lease);
 	assert(qcom_ppe_ds_refill_space(lease, 1, &space) == -EBUSY);
 	active_expected_registers();
+	struct qcom_ppe_ds_vp rejected = active_vp;
+	assert(qcom_ppe_ds_vp_reserve(lease, 8, 1, &rejected) == -EBUSY);
+	assert(!memcmp(&active_vp, &rejected, sizeof(rejected)));
+	assert(qcom_ppe_ds_group_unprepare(lease) == -EBUSY);
+	/* Actual route fence is supplied by this fixture. */
+	assert(!qcom_ppe_ds_vp_release(lease, &active_vp));
 	/* The explicit external fence is supplied by the test only here. */
 	assert(!qcom_ppe_ds_group_unprepare(lease) && module_refs == 1);
 	assert_mmio_restored(); assert(!live && !maps_live && !pages_live);
@@ -650,6 +659,57 @@ static void shared_cursor_exchange(struct qcom_ppe_ds_lease *lease,
 	puts("EDMA shared cursor exchange: wrapped progress, bounded peer/caller advances and ambiguous pair publication passed");
 }
 
+static void vp_reservations(struct qcom_ppe_ds_lease *lease,
+			    struct qcom_ppe_ds_lease *other)
+{
+	struct qcom_ppe_ds_vp first[32], second[32], fresh;
+	struct qcom_ppe_ds_vp untouched = { .serial = 1, .incarnation = 2,
+					    .vdev = 3, .port = 4 };
+	struct qcom_ppe_ds_vp output = untouched;
+	unsigned old_writes = writes, old_reads = reads;
+
+	assert(qcom_ppe_ds_vp_reserve(lease, 0, 1, &output) == -EBUSY);
+	assert(!qcom_ppe_ds_group_hold(lease));
+	assert(!qcom_ppe_ds_group_hold(other));
+	assert(qcom_ppe_ds_vp_reserve(lease, 256, 1, &output) == -EINVAL);
+	assert(qcom_ppe_ds_vp_reserve(lease, 0, 0, &output) == -EINVAL);
+	assert(!memcmp(&output, &untouched, sizeof(output)));
+	for (u32 i = 0; i < 32; i++) {
+		assert(!qcom_ppe_ds_vp_reserve(lease, i, 1, &first[i]));
+		assert(!qcom_ppe_ds_vp_reserve(other, i, 1, &second[i]));
+		assert(first[i].port >= 64 && first[i].port <= 255);
+		assert(second[i].port >= 64 && second[i].port <= 255);
+		assert(first[i].serial && second[i].serial);
+		for (u32 j = 0; j <= i; j++) {
+			assert(first[i].port != second[j].port);
+			assert(second[i].port != first[j].port);
+			if (j < i) {
+				assert(first[i].port != first[j].port);
+				assert(second[i].port != second[j].port);
+			}
+		}
+	}
+	assert(qcom_ppe_ds_vp_reserve(lease, 0, 2, &output) == -EEXIST);
+	assert(qcom_ppe_ds_vp_reserve(lease, 32, 1, &output) == -ENOSPC);
+	assert(!memcmp(&output, &untouched, sizeof(output)));
+	assert(qcom_ppe_ds_vp_release(other, &first[0]) == -ESTALE);
+	assert(qcom_ppe_ds_group_unprepare(lease) == -EBUSY);
+	assert(qcom_ppe_ds_group_release(other) == -EBUSY);
+	assert(!qcom_ppe_ds_vp_release(lease, &first[0]));
+	assert(!qcom_ppe_ds_vp_reserve(lease, 0, 2, &fresh));
+	assert(fresh.port == first[0].port && fresh.serial != first[0].serial);
+	assert(qcom_ppe_ds_vp_release(lease, &first[0]) == -ESTALE);
+	assert(!qcom_ppe_ds_vp_release(lease, &fresh));
+	for (u32 i = 1; i < 32; i++)
+		assert(!qcom_ppe_ds_vp_release(lease, &first[i]));
+	for (u32 i = 0; i < 32; i++)
+		assert(!qcom_ppe_ds_vp_release(other, &second[i]));
+	assert(!qcom_ppe_ds_group_release(lease));
+	assert(!qcom_ppe_ds_group_release(other));
+	assert(writes == old_writes && reads == old_reads && !module_refs);
+	puts("EDMA external VP reservation: original cross-node identity, exhaustion, stale handle and group retirement passed");
+}
+
 int main(void)
 {
 	struct device a = {0}, b = {0}, foreign = { .bound = true };
@@ -744,6 +804,7 @@ int main(void)
 	prefill(lease, &counts);
 	active_ring_lifecycle(lease, &counts);
 	shared_cursor_exchange(lease, &counts);
+	vp_reservations(lease, other);
 	/* Group hold joins original provider and DMA lifetime before exposure. */
 	fail_module = true;
 	assert(qcom_ppe_ds_group_hold(lease) == -ENODEV && !module_refs);
