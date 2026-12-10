@@ -231,12 +231,14 @@ endef
 # already has the ramdisk support (see Kernel/SetNoInitramfs)
 define Kernel/CompileImage/Initramfs
 	$(call locked,{ \
+		set -e; \
 		$(if $(2),$(call Kernel/PrepareConfigPerRootfs,$(LINUX_DIR)$(2));) \
 		$(if $(CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE),, \
 			$(call Kernel/Configure/Initramfs,$(if $(1),$(1),$(TARGET_DIR)),$(LINUX_DIR)$(2)); \
 			rm -rf $(LINUX_DIR)$(2)/usr/initramfs_data.cpio*;) \
 		$(if $(CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE), \
 			$(call locked,{ \
+				set -e; \
 				$(if $(call qstrip,$(CONFIG_EXTERNAL_CPIO)), \
 					$(CP) $(CONFIG_EXTERNAL_CPIO) $(KERNEL_BUILD_DIR)/initrd$(2).cpio;,\
 					( cd $(if $(1),$(1),$(TARGET_DIR)); find . | LC_ALL=C sort | $(STAGING_DIR_HOST)/bin/cpio --reproducible -o -H newc -R 0:0 > $(KERNEL_BUILD_DIR)/initrd$(2).cpio ); \
