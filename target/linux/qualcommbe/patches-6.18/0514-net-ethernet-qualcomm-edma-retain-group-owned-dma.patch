@@ -1,0 +1,438 @@
+Subject: [PATCH] net: ethernet: qualcomm: retain group-owned direct-switch DMA
+
+Consumer devres teardown is not a two-engine DMA fence. Give the group
+explicit ownership before any publication, retain DMA resources and
+provider module on abandoned unbind, and close the original domain
+against reassignment even after supplier reprobe. Scoped ring retirement
+retains the original group hold; full release joins every DMA owner.
+The original supplier publication assigns its own binding generation.
+
+---
+--- a/include/linux/soc/qcom/ppe_ds.h
++++ b/include/linux/soc/qcom/ppe_ds.h
+@@ -77,10 +77,32 @@
+ struct qcom_ppe_ds_lease *
+ devm_qcom_ppe_ds_get(struct device *consumer, struct device *supplier, u32 node);
+ 
++/*
++ * Transfer retention of this managed node to a WLAN group before any
++ * group DMA mapping or hardware publication. Call under the original
++ * consumer probe lock; at most one group may adopt a lease.
++ *
++ * Group release requires that the caller has joined every original
++ * mapping, producer and callback, or proved no publication occurred.
++ * It restores and releases the arrays. Failure preserves group ownership.
++ * Unexpected consumer unbind abandons an unreleased group permanently:
++ * retain all DMA backing, both device references and the provider module,
++ * and prohibit further DS admission even across supplier reprobe.
++ */
++int qcom_ppe_ds_group_hold(struct qcom_ppe_ds_lease *lease);
++/* After a scoped bilateral producer fence and joined packet owners,
++ * restore and retire only this node's arrays. Keep the group hold,
++ * including the DMA domain used by the group's ordinary RX pools.
++ */
++int qcom_ppe_ds_group_unprepare(struct qcom_ppe_ds_lease *lease);
++int qcom_ppe_ds_group_release(struct qcom_ppe_ds_lease *lease);
++
+ /* Immutable borrowed data, valid until managed lease teardown. */
+ const struct qcom_ppe_ds_resources *
+ qcom_ppe_ds_resources(const struct qcom_ppe_ds_lease *lease);
+ struct device *qcom_ppe_ds_dma_device(const struct qcom_ppe_ds_lease *lease);
++/* Nonrepeating original provider binding generation, common to all its nodes. */
++u64 qcom_ppe_ds_generation(const struct qcom_ppe_ds_lease *lease);
+ 
+ /*
+  * Allocate all four EDMA-local arrays and both shared primary rings
+@@ -120,6 +142,7 @@
+ int qcom_ppe_ds_publish_refill(struct qcom_ppe_ds_lease *lease, u32 count);
+ 
+ /* Restore inactive registration and release never-exposed arrays.
++ * Reject group-owned leases; only the group owner can retire them.
+  * On failure retain the original allocations and node for retry.
+  */
+ int qcom_ppe_ds_unprepare(struct qcom_ppe_ds_lease *lease);
+--- a/drivers/net/ethernet/qualcomm/ppe/edma.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma.h
+@@ -129,6 +129,7 @@
+  * @tx_requeue_stop: Tx requeue stop enabled or disabled
+  * @ds_layout: Validated inactive PPE direct-switch resource map
+  * @ds_error: Direct-switch resource admission error, if any
++ * @ds_generation: Original provider publication incarnation
+  * @ds_owner: Exclusive direct-switch node reservations
+  * @ds_poisoned: Inactive nodes with unrestored configuration after unbind
+  */
+@@ -149,6 +150,7 @@
+ 	bool tx_requeue_stop;
+ 	struct edma_ds_layout ds_layout;
+ 	int ds_error;
++	u64 ds_generation;
+ 	struct qcom_ppe_ds_lease *ds_owner[EDMA_DS_MAX_NODES];
+ 	bool ds_poisoned[EDMA_DS_MAX_NODES];
+ };
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
+@@ -300,6 +300,11 @@
+  */
+ static DEFINE_MUTEX(edma_ds_provider_lock);
+ static struct edma_context *edma_ds_provider;
++static u64 edma_ds_generation;
++/* An abandoned group can have live DMA in the common EDMA domain.
++ * Its module reference keeps this quarantine across supplier reprobe.
++ */
++static bool edma_ds_group_abandoned;
+ 
+ struct edma_ds_array {
+ 	struct qcom_ppe_ds_dma_array geometry;
+@@ -331,10 +336,13 @@
+ 	struct device *supplier;
+ 	struct edma_context *context;
+ 	u32 node;
++	u64 generation;
+ 	struct qcom_ppe_ds_resources resources;
+ 	struct mutex lock;
+ 	struct edma_ds_array arrays[QCOM_PPE_DS_ARRAY_COUNT];
+ 	struct edma_ds_shared shared[QCOM_PPE_DS_SHARED_COUNT];
++	bool group_owned;
++	bool detached;
+ 	bool prepared;
+ 	bool registered;
+ 	u32 reg_count;
+@@ -349,8 +357,18 @@
+ void edma_ds_publish(struct edma_context *ctx)
+ {
+ 	mutex_lock(&edma_ds_provider_lock);
+-	if (!WARN_ON(edma_ds_provider))
++	if (!WARN_ON(edma_ds_provider)) {
++		/* A new supplier binding never inherits the preceding generation.
++		 * Module unload requires all group holds to have been released.
++		 */
++		if (edma_ds_generation == U64_MAX) {
++			ctx->ds_generation = 0;
++			ctx->ds_error = -EOVERFLOW;
++		} else {
++			ctx->ds_generation = ++edma_ds_generation;
++		}
+ 		edma_ds_provider = ctx;
++	}
+ 	mutex_unlock(&edma_ds_provider_lock);
+ }
+ 
+@@ -372,6 +390,8 @@
+ static int edma_ds_claim_node(struct edma_context *ctx, u32 node,
+ 			      struct qcom_ppe_ds_lease *lease)
+ {
++	if (edma_ds_group_abandoned)
++		return -EIO;
+ 	if (ctx->ds_error)
+ 		return ctx->ds_error;
+ 	if (!lease || node >= EDMA_DS_MAX_NODES || node >= ctx->ds_layout.count)
+@@ -805,6 +825,10 @@
+ 		return -EINVAL;
+ 	mutex_lock(&lease->lock);
+ 	mutex_lock(&edma_ds_provider_lock);
++	if (lease->detached || edma_ds_group_abandoned) {
++		ret = -ENODEV;
++		goto out;
++	}
+ 	if (!lease->prepared || lease->reg_dirty) {
+ 		ret = -EBUSY;
+ 		goto out;
+@@ -860,7 +884,8 @@
+ 	if (!space)
+ 		return -EINVAL;
+ 	mutex_lock(&lease->lock);
+-	if (!lease->registered || lease->refill_staged)
++	mutex_lock(&edma_ds_provider_lock);
++	if (lease->detached || edma_ds_group_abandoned || !lease->registered || lease->refill_staged)
+ 		goto out;
+ 	entries = lease->arrays[QCOM_PPE_DS_FILL].geometry.entries;
+ 	ret = edma_ds_read(lease, EDMA_REG_RXFILL_PROD_IDX(f), &prod);
+@@ -885,6 +910,7 @@
+ fault:
+ 	lease->registered = false;
+ out:
++	mutex_unlock(&edma_ds_provider_lock);
+ 	mutex_unlock(&lease->lock);
+ 	return ret;
+ }
+@@ -905,7 +931,8 @@
+ 	    words[0] > U32_MAX - (length - 1))
+ 		return -EINVAL;
+ 	mutex_lock(&lease->lock);
+-	if (!lease->registered) {
++	mutex_lock(&edma_ds_provider_lock);
++	if (lease->detached || edma_ds_group_abandoned || !lease->registered) {
+ 		ret = -EBUSY;
+ 		goto out;
+ 	}
+@@ -920,6 +947,7 @@
+ 	lease->refill_staged++;
+ 	ret = 0;
+ out:
++	mutex_unlock(&edma_ds_provider_lock);
+ 	mutex_unlock(&lease->lock);
+ 	return ret;
+ }
+@@ -935,7 +963,8 @@
+ 	int ret = -EINVAL;
+ 
+ 	mutex_lock(&lease->lock);
+-	if (!lease->registered) {
++	mutex_lock(&edma_ds_provider_lock);
++	if (lease->detached || edma_ds_group_abandoned || !lease->registered) {
+ 		ret = -EBUSY;
+ 		goto out;
+ 	}
+@@ -957,6 +986,7 @@
+ 	lease->refill_staged = 0;
+ 	lease->refill_space = 0;
+ out:
++	mutex_unlock(&edma_ds_provider_lock);
+ 	mutex_unlock(&lease->lock);
+ 	return ret;
+ }
+@@ -969,51 +999,144 @@
+ 	lease->prepared = false;
+ }
+ 
+-int qcom_ppe_ds_unprepare(struct qcom_ppe_ds_lease *lease)
+-{
+-	int ret;
+-
+-	mutex_lock(&lease->lock);
++/* The caller holds the lease lock; only this path can retire arrays. */
++static int edma_ds_unprepare_locked(struct qcom_ppe_ds_lease *lease)
++{
++	int ret;
++
++	if (lease->detached)
++		return -ENODEV;
+ 	mutex_lock(&edma_ds_provider_lock);
+ 	ret = edma_ds_restore(lease);
+ 	mutex_unlock(&edma_ds_provider_lock);
+ 	if (!ret)
+ 		edma_ds_free_prepared(lease);
++	return ret;
++}
++
++int qcom_ppe_ds_unprepare(struct qcom_ppe_ds_lease *lease)
++{
++	int ret;
++
++	mutex_lock(&lease->lock);
++	ret = lease->group_owned ? -EBUSY : edma_ds_unprepare_locked(lease);
+ 	mutex_unlock(&lease->lock);
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(qcom_ppe_ds_unprepare);
+ 
++int qcom_ppe_ds_group_hold(struct qcom_ppe_ds_lease *lease)
++{
++	int ret = -EBUSY;
++
++	mutex_lock(&lease->lock);
++	mutex_lock(&edma_ds_provider_lock);
++	if (lease->detached || edma_ds_group_abandoned) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (lease->group_owned)
++		goto out;
++	if (!try_module_get(THIS_MODULE)) {
++		ret = -ENODEV;
++		goto out;
++	}
++	lease->group_owned = true;
++	ret = 0;
++out:
++	mutex_unlock(&edma_ds_provider_lock);
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_group_hold);
++
++/* Scoped restart retains the supplier hold and original node reservation.
++ * The caller has joined both producers, all callbacks and packet owners.
++ * Inactive registration is never a substitute for that external fence.
++ */
++int qcom_ppe_ds_group_unprepare(struct qcom_ppe_ds_lease *lease)
++{
++	int ret = -EINVAL;
++
++	mutex_lock(&lease->lock);
++	if (lease->detached)
++		ret = -ENODEV;
++	else if (lease->group_owned)
++		ret = edma_ds_unprepare_locked(lease);
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_group_unprepare);
++
++int qcom_ppe_ds_group_release(struct qcom_ppe_ds_lease *lease)
++{
++	int ret = -EINVAL;
++
++	mutex_lock(&lease->lock);
++	if (lease->detached) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (!lease->group_owned)
++		goto out;
++	ret = edma_ds_unprepare_locked(lease);
++	if (!ret) {
++		lease->group_owned = false;
++		module_put(THIS_MODULE);
++	}
++out:
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_group_release);
++
+ static void edma_ds_lease_release(struct device *consumer, void *data)
+ {
+-	struct qcom_ppe_ds_lease *lease = data;
+-	int ret = qcom_ppe_ds_unprepare(lease);
+-
+-	/* No producer can have been started by this interface. On failed
+-	 * inactive restoration, forbid reuse of the node until PPE reprobe;
+-	 * freeing the never-exposed buffers cannot race an enabled ring.
+-	 * A future activation interface must join both producers before this
+-	 * managed release is allowed to run.
++	struct qcom_ppe_ds_lease *lease = *(struct qcom_ppe_ds_lease **)data;
++	int ret;
++
++	mutex_lock(&lease->lock);
++	if (lease->group_owned) {
++		/* Non-fallible Linux unbind is not a DMA fence. Do not touch
++		 * registers, unmap memory, or drop the provider module ref.
++		 * The group may be permanently quarantined with live DMA.
++		 */
++		mutex_lock(&edma_ds_provider_lock);
++		edma_ds_group_abandoned = true;
++		if (!WARN_ON(edma_ds_provider != lease->context)) {
++			lease->context->ds_poisoned[lease->node] = true;
++			WARN_ON(!edma_ds_release_node(lease->context, lease->node, lease));
++		}
++		lease->detached = true;
++		lease->registered = false;
++		lease->context = NULL;
++		mutex_unlock(&edma_ds_provider_lock);
++		mutex_unlock(&lease->lock);
++		return;
++	}
++	ret = edma_ds_unprepare_locked(lease);
++	/* Only never-exposed arrays reach this path. A failed inactive
++	 * restoration forbids reuse of the node until supplier reprobe.
+ 	 */
+ 	mutex_lock(&edma_ds_provider_lock);
+ 	if (!WARN_ON(edma_ds_provider != lease->context)) {
+ 		if (ret) {
+ 			lease->context->ds_poisoned[lease->node] = true;
+-			/* The unbind callback is exclusive. Keep the reservation
+-			 * until even the last private mapping has been freed.
+-			 */
+ 			edma_ds_free_prepared(lease);
+ 		}
+ 		WARN_ON(!edma_ds_release_node(lease->context, lease->node, lease));
+ 	}
+ 	mutex_unlock(&edma_ds_provider_lock);
++	mutex_unlock(&lease->lock);
++	put_device(lease->consumer);
+ 	put_device(lease->supplier);
++	kfree(lease);
+ }
+ 
+ struct qcom_ppe_ds_lease *
+ devm_qcom_ppe_ds_get(struct device *consumer, struct device *supplier, u32 node)
+ {
+-	struct qcom_ppe_ds_lease *lease;
++	struct qcom_ppe_ds_lease *lease, **resource;
+ 	struct edma_context *ctx;
+ 	const struct qcom_ppe_ds_resources *resources;
+ 	int ret;
+@@ -1021,9 +1144,14 @@
+ 	if (!consumer || !supplier || consumer == supplier)
+ 		return ERR_PTR(-EINVAL);
+ 
+-	lease = devres_alloc(edma_ds_lease_release, sizeof(*lease), GFP_KERNEL);
+-	if (!lease)
++	resource = devres_alloc(edma_ds_lease_release, sizeof(*resource), GFP_KERNEL);
++	if (!resource)
+ 		return ERR_PTR(-ENOMEM);
++	lease = kzalloc(sizeof(*lease), GFP_KERNEL);
++	if (!lease) {
++		devres_free(resource);
++		return ERR_PTR(-ENOMEM);
++	}
+ 	mutex_init(&lease->lock);
+ 
+ 	/* Never block on the supplier's device lock while holding the
+@@ -1057,10 +1185,11 @@
+ 	}
+ 
+ 	resources = &ctx->ds_layout.nodes[node];
+-	lease->consumer = consumer;
++	lease->consumer = get_device(consumer);
+ 	lease->supplier = get_device(supplier);
+ 	lease->context = ctx;
+ 	lease->node = node;
++	lease->generation = ctx->ds_generation;
+ 	lease->resources = *resources;
+ 	mutex_unlock(&edma_ds_provider_lock);
+ 	device_unlock(supplier);
+@@ -1068,7 +1197,8 @@
+ 	/* Storage was allocated before installing the device link. The
+ 	 * final devres insertion cannot fail and no orphan link is needed.
+ 	 */
+-	devres_add(consumer, lease);
++	*resource = lease;
++	devres_add(consumer, resource);
+ 	return lease;
+ 
+ unlock_provider:
+@@ -1076,7 +1206,8 @@
+ unlock_device:
+ 	device_unlock(supplier);
+ free:
+-	devres_free(lease);
++	kfree(lease);
++	devres_free(resource);
+ 	return ERR_PTR(ret);
+ }
+ EXPORT_SYMBOL_GPL(devm_qcom_ppe_ds_get);
+@@ -1093,6 +1224,12 @@
+ 	return lease->supplier;
+ }
+ EXPORT_SYMBOL_GPL(qcom_ppe_ds_dma_device);
++
++u64 qcom_ppe_ds_generation(const struct qcom_ppe_ds_lease *lease)
++{
++	return lease->generation;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_generation);
+ 
+ int qcom_ppe_ds_prepare(struct qcom_ppe_ds_lease *lease,
+ 		      const struct qcom_ppe_ds_counts *counts,
+@@ -1107,6 +1244,11 @@
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&lease->lock);
++	mutex_lock(&edma_ds_provider_lock);
++	if (lease->detached || edma_ds_group_abandoned) {
++		ret = -ENODEV;
++		goto out;
++	}
+ 	if (lease->prepared) {
+ 		ret = -EBUSY;
+ 		goto out;
+@@ -1129,6 +1271,7 @@
+ 		rings->shared[i] = shared[i].geometry;
+ 	lease->prepared = true;
+ out:
++	mutex_unlock(&edma_ds_provider_lock);
+ 	mutex_unlock(&lease->lock);
+ 	return ret;
+ }
