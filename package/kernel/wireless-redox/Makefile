@@ -24,9 +24,12 @@ WAVE7_FIRMWARE_PINS:=$(TOPDIR)/scripts/wave7
 PKG_FILE_DEPENDS:=$(TOPDIR)/package/kernel/wireless-redox/source.mk $(NATIVE_GENL_PATCH) $(WAVE7_FIRMWARE_PINS)/firmware.sha256 \
   $(WAVE7_FIRMWARE_PINS)/firmware-6ghz.sha256 $(WAVE7_FIRMWARE_PINS)/diagnostic-firmware.sha256 \
   $(WAVE7_FIRMWARE_PINS)/stage-firmware.sh \
-  $(WAVE7_FIRMWARE_PINS)/host/check-native-regdb-kernel.sh
-PKG_CONFIG_DEPENDS:=CONFIG_PACKAGE_kmod-wireless-redox-ath12k CONFIG_PACKAGE_kmod-wireless-redox-qualification
-PKG_EXTMOD_SUBDIRS:=$(if $(filter y m,$(CONFIG_PACKAGE_kmod-wireless-redox-ath12k)),kernel/production/ath12k,kernel/probe)
+  $(WAVE7_FIRMWARE_PINS)/host/check-native-regdb-kernel.sh $(WAVE7_FIRMWARE_PINS)/host/check-native-coldboot-kernel.sh
+PKG_CONFIG_DEPENDS:=CONFIG_PACKAGE_kmod-wireless-redox-ath12k CONFIG_PACKAGE_kmod-wireless-redox-ath12k-coldboot CONFIG_PACKAGE_kmod-wireless-redox-qualification
+NATIVE_PHYSICAL:=$(filter y m,$(CONFIG_PACKAGE_kmod-wireless-redox-ath12k) $(CONFIG_PACKAGE_kmod-wireless-redox-ath12k-coldboot))
+NATIVE_COLD_BOOT:=$(filter y m,$(CONFIG_PACKAGE_kmod-wireless-redox-ath12k-coldboot))
+PKG_EXTMOD_SUBDIRS:=$(if $(NATIVE_PHYSICAL),kernel/production/ath12k,kernel/probe)
+NATIVE_MODULE:=$(if $(NATIVE_COLD_BOOT),wireless_ath12k_coldboot_native,wireless_ath12k_native)
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -48,7 +51,7 @@ endef
 define KernelPackage/wireless-redox-qualification
   $(call KernelPackage/wireless-redox/Default)
   TITLE:=Native Rust wireless registration qualification
-  DEPENDS+=@!TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native
+  DEPENDS+=@!TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native @!TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot
   FILES:=$(PKG_BUILD_DIR)/kernel/probe/wireless_production_test.ko
 endef
 
@@ -58,13 +61,21 @@ define KernelPackage/wireless-redox-qualification/description
   Not selected in the normal Wave 7 image and not autoloaded.
 endef
 
-# Physical Wave7 driver; the diagnostic module cannot stand in for it.
-define KernelPackage/wireless-redox-ath12k
+# Physical Wave7 drivers use the same production startup/frontend and
+# providers. The cold-boot diagnostic has an independent package and
+# module identity; it cannot satisfy the production profile or guard.
+define KernelPackage/wireless-redox-ath12k/Common
   $(call KernelPackage/wireless-redox/Default)
-  TITLE:=Native Rust Wave7 wireless driver
-  DEPENDS+=@TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native @!TARGET_MULTI_PROFILE +kmod-qrtr-smd +kmod-qrtr-mhi +kmod-crypto-cmac +wireless-regdb +wireless-dfs-store
+  DEPENDS+=@!TARGET_MULTI_PROFILE +kmod-qrtr-smd +kmod-qrtr-mhi +kmod-crypto-cmac +wireless-regdb +wireless-dfs-store
   KCONFIG:=CONFIG_WIRELESS_REDOX_REGDB_VERIFY=y CONFIG_FILE_LOCKING=y
   CONFLICTS+=kmod-wireless-redox-qualification
+endef
+
+define KernelPackage/wireless-redox-ath12k
+  $(call KernelPackage/wireless-redox-ath12k/Common)
+  TITLE:=Native Rust Wave7 wireless driver
+  DEPENDS+=@TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native
+  CONFLICTS+=kmod-wireless-redox-ath12k-coldboot
   FILES:=$(PKG_BUILD_DIR)/kernel/production/ath12k/wireless_ath12k_native.ko
 endef
 
@@ -73,11 +84,31 @@ define KernelPackage/wireless-redox-ath12k/description
   The immutable Wave7 boot policy owns the single explicit module load.
 endef
 
-define KernelPackage/wireless-redox-ath12k/install
+define KernelPackage/wireless-redox-ath12k-coldboot
+  $(call KernelPackage/wireless-redox-ath12k/Common)
+  TITLE:=Native Rust Wave7 cold-boot diagnostic (RAM only)
+  DEPENDS+=@TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot
+  FILES:=$(PKG_BUILD_DIR)/kernel/production/ath12k/wireless_ath12k_coldboot_native.ko
+endef
+
+define KernelPackage/wireless-redox-ath12k-coldboot/description
+  Manually admitted cold-boot diagnostic of the native physical startup
+  path. Not a production driver; no runtime removal/recovery or NAND image.
+endef
+
+define NativeRadioPolicy/Install
 	$(INSTALL_DIR) $(1)/etc/wave7
-	printf '%s\n' 'wireless_ath12k_native separate' > "$(1)/etc/wave7/native-radio-policy"
+	printf '%s\n' '$(2) separate' > "$(1)/etc/wave7/native-radio-policy"
 	$(WAVE7_FIRMWARE_PINS)/stage-firmware.sh manifest 5g > "$(1)/etc/wave7/native-radio-firmware-5g.sha256"
 	$(WAVE7_FIRMWARE_PINS)/stage-firmware.sh manifest 6g > "$(1)/etc/wave7/native-radio-firmware-6g.sha256"
+endef
+
+define KernelPackage/wireless-redox-ath12k/install
+	$(call NativeRadioPolicy/Install,$(1),wireless_ath12k_native)
+endef
+
+define KernelPackage/wireless-redox-ath12k-coldboot/install
+	$(call NativeRadioPolicy/Install,$(1),wireless_ath12k_coldboot_native)
 endef
 
 define Build/Prepare
@@ -93,7 +124,7 @@ define Build/Compile
 	! grep -Eq '^CONFIG_(CFG80211|MAC80211)=[ym]' "$(LINUX_DIR)/.config"
 	grep -Eq '^[^[:space:]]+[[:space:]]+genl_sender_cookie[[:space:]]+vmlinux[[:space:]]+EXPORT_SYMBOL_GPL' "$(LINUX_DIR)/Module.symvers"
 	grep -Eq '^[^[:space:]]+[[:space:]]+netlink_unicast_cookie[[:space:]]+vmlinux[[:space:]]+EXPORT_SYMBOL_GPL' "$(LINUX_DIR)/Module.symvers"
-	$(if $(filter y m,$(CONFIG_PACKAGE_kmod-wireless-redox-ath12k)),\
+	$(if $(NATIVE_PHYSICAL),\
 		$(call Build/Compile/Native),$(call Build/Compile/Diagnostic))
 endef
 
@@ -101,14 +132,16 @@ define Build/Compile/Native
 	$(foreach feature,CRYPTO_AEAD CRYPTO_HASH CRYPTO_MANAGER CRYPTO_AES CRYPTO_CTR CRYPTO_CCM CRYPTO_GCM CRYPTO_GHASH CRYPTO_LIB_AES CRYPTO_LIB_ARC4 CRYPTO_LIB_GF128MUL CRC32,grep -Fxq "CONFIG_$(feature)=y" "$(LINUX_DIR)/.config" &&) true
 	grep -Exq 'CONFIG_CRYPTO_CMAC=[ym]' "$(LINUX_DIR)/.config"
 	$(TOPDIR)/scripts/wave7/host/check-native-regdb-kernel.sh "$(LINUX_DIR)"
+	$(if $(NATIVE_COLD_BOOT),$(TOPDIR)/scripts/wave7/host/check-native-coldboot-kernel.sh "$(LINUX_DIR)/.config",true)
+	test "$(words $(NATIVE_PHYSICAL))" = 1
 	test -z "$(filter y m,$(CONFIG_PACKAGE_kmod-wireless-redox-qualification))"
 	test -f "$(PKG_BUILD_DIR)/kernel/production/ath12k/Kbuild" && test -f "$(PKG_BUILD_DIR)/kernel/production/ath12k/module.rs"
 	grep -Fxq 'CONFIG_FRAME_WARN=2048' "$(LINUX_DIR)/.config"
 	grep -Fxq 'CONFIG_WERROR=y' "$(LINUX_DIR)/.config"
-	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/kernel/production/ath12k" modules
+	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/kernel/production/ath12k" $(if $(NATIVE_COLD_BOOT),WIRELESS_REDOX_COLD_BOOT=1) modules
 	$(PKG_BUILD_DIR)/kernel/probe/check-stack.sh 2048 \
 		$(foreach object,module wireless_ieee80211 wireless_mac80211 wireless_cfg80211 wireless_ath12k,"$(PKG_BUILD_DIR)/kernel/production/ath12k/$(object).o")
-	test -s "$(PKG_BUILD_DIR)/kernel/production/ath12k/wireless_ath12k_native.ko"
+	test -s "$(PKG_BUILD_DIR)/kernel/production/ath12k/$(NATIVE_MODULE).ko"
 endef
 
 define Build/Compile/Diagnostic
@@ -118,3 +151,4 @@ endef
 
 $(eval $(call KernelPackage,wireless-redox-qualification))
 $(eval $(call KernelPackage,wireless-redox-ath12k))
+$(eval $(call KernelPackage,wireless-redox-ath12k-coldboot))

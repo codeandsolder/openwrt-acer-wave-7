@@ -2,7 +2,7 @@
 set -eu
 
 [ "$#" -eq 3 ] || {
-    echo "Usage: $0 nand|ram DTB DTC" >&2
+    echo "Usage: $0 nand|ram|coldboot DTB DTC" >&2
     exit 2
 }
 mode=$1
@@ -20,6 +20,9 @@ case "$mode" in
         ;;
     ram)
         expected=' root=/dev/ram0 rdinit=/init panic=10 reboot=panic_w wave7.defer_wifi=1 wave7.autoprobe=1 clk_ignore_unused ubi.no_autoattach=1'
+        ;;
+    coldboot)
+        expected=' root=/dev/ram0 rdinit=/init panic=0 wave7.coldboot=1 clk_ignore_unused ubi.no_autoattach=1'
         ;;
     *)
         echo "Unknown Wave 7 boot mode: $mode" >&2

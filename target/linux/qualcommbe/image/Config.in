@@ -1,6 +1,6 @@
 choice
 	prompt "Wave 7 native external radio RF path"
-	depends on TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native
+	depends on TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native || TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot
 	default WAVE7_NATIVE_RF_5GHZ
 	help
 	  Select the physical QCN6432 RF switch path, board identity and

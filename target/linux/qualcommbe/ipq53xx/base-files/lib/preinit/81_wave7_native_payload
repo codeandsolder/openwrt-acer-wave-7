@@ -4,6 +4,7 @@
 wave7_firstboot_native_payload_gate() {
 	[ "${wave7_native_boot_selected:-0}" = 1 ] || return 0
 	local marker="$1" etc="$2" release="$3" receipt="$4"
+	[ "${wave7_coldboot_boot:-none}" != invalid ] || return 1
 	# NAND must actually expose the original lower root. Do not compare
 	# an accidentally mounted RAM overlay against itself.
 	wave7_firstboot_nand_root_ready || return 1

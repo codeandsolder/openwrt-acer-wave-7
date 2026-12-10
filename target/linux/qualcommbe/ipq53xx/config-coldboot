@@ -1,0 +1,13 @@
+# Cold-boot diagnostic retains exposed resources until physical power cycle.
+# CONFIG_MODULE_UNLOAD is not set
+# CONFIG_WATCHDOG is not set
+# CONFIG_QCOM_WDT is not set
+CONFIG_PANIC_TIMEOUT=0
+# CONFIG_MAGIC_SYSRQ is not set
+# CONFIG_KEXEC is not set
+# CONFIG_KEXEC_FILE is not set
+# CONFIG_CRASH_DUMP is not set
+# CONFIG_OF_DYNAMIC is not set
+# CONFIG_OF_OVERLAY is not set
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y

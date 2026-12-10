@@ -76,3 +76,29 @@ define Device/acer_wave7_native
 		verify-wave7-bootargs ram $(WAVE7_NATIVE_DTS) | fit lzma $$(KDIR)/image-$(WAVE7_NATIVE_DTS)-initramfs.dtb with-initrd | pad-to 64k
 endef
 TARGET_DEVICES += acer_wave7_native
+
+
+define Device/acer_wave7_native_coldboot
+	$(call Device/acer_wave7-common)
+	DEVICE_DTS := $(WAVE7_NATIVE_DTS)-coldboot-initramfs
+	DEVICE_VARIANT := Native Rust cold-boot diagnostic (RAM only)
+	DEFAULT := n
+	SUPPORTED_DEVICES :=
+	IMAGES :=
+	KERNEL :=
+	KERNEL_INSTALL :=
+	DEVICE_PACKAGES += kmod-wireless-redox-ath12k-coldboot iw wifi-scripts wireless-regdb \
+		kmod-qrtr-smd kmod-qrtr-mhi
+	KERNEL_INITRAMFS := verify-wave7-coldboot-radio | verify-wave7-firmware $(WAVE7_NATIVE_RF) | kernel-bin | lzma | \
+		verify-wave7-coldboot-dtb $(WAVE7_NATIVE_DTS)-coldboot-initramfs | fit lzma $$(KDIR)/image-$(WAVE7_NATIVE_DTS)-coldboot-initramfs.dtb with-initrd | pad-to 64k
+endef
+TARGET_DEVICES += acer_wave7_native_coldboot
+
+define Build/verify-wave7-coldboot-radio
+	$(TOPDIR)/scripts/wave7/verify-native-coldboot-image.sh "$(TOPDIR)/.config" "$(LINUX_DIR)/.config" "$(TARGET_DIR)"
+endef
+
+define Build/verify-wave7-coldboot-dtb
+	$(TOPDIR)/scripts/wave7/verify-boot-mode-dtb.sh coldboot \
+		$(KDIR)/image-$(1).dtb $(LINUX_DIR)/scripts/dtc/dtc
+endef

@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR BSD-3-Clause)
+// Cold-boot diagnostic only. No automatic probe, panic reboot or UBI attach.
+#include "ipq5332-acer-wave7-native-6g-initramfs.dts"
+
+&{/chosen} {
+	bootargs-append = " root=/dev/ram0 rdinit=/init panic=0 wave7.coldboot=1 clk_ignore_unused ubi.no_autoattach=1";
+};

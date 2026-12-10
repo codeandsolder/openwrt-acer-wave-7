@@ -13,7 +13,7 @@ selected_band() {
     config=$1
     [ -r "$config" ] || fail "missing resolved configuration: $config"
     awk '
-        /^CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native=y$/ {native++}
+        /^CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native(_coldboot)?=y$/ {native++}
         /^CONFIG_WAVE7_NATIVE_RF_5GHZ=y$/ {five++}
         /^CONFIG_WAVE7_NATIVE_RF_6GHZ=y$/ {six++}
         END {

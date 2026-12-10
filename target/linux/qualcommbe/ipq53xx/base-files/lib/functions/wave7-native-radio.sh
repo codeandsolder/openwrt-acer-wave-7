@@ -49,6 +49,55 @@ wave7_native_radio_policy() {
 	printf '%s %s\n' "$module" "$layout"
 }
 
+
+# A diagnostic marker or any coldboot command-line argument expresses
+# diagnostic intent. A mismatched pair must never become stock or
+# ordinary autonomous startup. Validate the *effective* kernel args
+# because the bootloader may prepend its own root= setting.
+wave7_native_coldboot_intent() {
+	local marker="$1" cmdline="$2" policy
+	policy=$(wave7_native_radio_policy "$marker") || policy=''
+	[ "${policy% *}" != wireless_ath12k_coldboot_native ] || return 0
+	printf '%s\n' "$cmdline" | awk '{
+		for (i=1; i<=NF; i++) if ($i ~ /^wave7\.coldboot(=|$)/) found=1
+	} END {exit !found}'
+}
+
+wave7_native_coldboot_valid() {
+	local marker="$1" cmdline="$2"
+	[ "$(wave7_native_radio_policy "$marker")" = 'wireless_ath12k_coldboot_native separate' ] || return 1
+	printf '%s\n' 'wireless_ath12k_coldboot_native separate' | cmp -s - "$marker" || return 1
+	printf '%s\n' "$cmdline" | awk '{
+		for (i=1; i<=NF; i++) {
+			if ($i ~ /^root=/) root=$i
+			if ($i ~ /^rdinit=/) init=$i
+			if ($i ~ /^panic=/) panic=$i
+			if ($i ~ /^ubi\.no_autoattach=/) ubi=$i
+			if ($i ~ /^wave7\.coldboot(=|$)/) {cold=$i; count++}
+			if ($i ~ /^(wave7\.autoprobe|wave7\.defer_wifi|reboot)(=|$)/) bad=1
+		}
+	} END {exit (bad || count != 1 || cold != "wave7.coldboot=1" ||
+		root != "root=/dev/ram0" || init != "rdinit=/init" ||
+		panic != "panic=0" || ubi != "ubi.no_autoattach=1")}'
+}
+
+
+# Reserve the only permitted startup attempt in this running RAM image.
+# The caller has already checked the external physical reset witness.
+# Kernel watchdog absence is necessary, not a physical disarm witness.
+wave7_native_coldboot_admit() {
+	local marker="$1" cmdline="$2" sys="$3" panic_file="$4"
+	local ready="$5" hard_pid="$6" attempt="$7" watchdog
+	wave7_native_coldboot_valid "$marker" "$cmdline" || return 1
+	[ -f "$ready" ] && [ ! -L "$ready" ] || return 1
+	[ "$(cat "$panic_file")" = 0 ] || return 1
+	[ ! -e "$hard_pid" ] && [ ! -L "$hard_pid" ] || return 1
+	for watchdog in "$sys/class/watchdog/"watchdog*; do
+		[ ! -e "$watchdog" ] && [ ! -L "$watchdog" ] || return 1
+	done
+	mkdir "$attempt"
+}
+
 wave7_native_radio_no_autoload() {
 	local etc="$1" dir file
 	for dir in "$etc/modules.d" "$etc/modules-boot.d"; do
@@ -393,6 +442,14 @@ wave7_native_radio_start() {
 	local release
 	release=$(uname -r) || return 1
 	wave7_native_radio_preflight "$marker" "$sys" "$etc" "$release" || return 1
+	if [ "$module" = wireless_ath12k_coldboot_native ]; then
+		# The external cold-reset witness and operator supervision are
+		# prerequisites to invoking this explicitly. Do not retry an
+		# exposed/uncertain attempt, even under a different log path.
+		wave7_native_coldboot_admit "$marker" "$(cat /proc/cmdline)" "$sys" \
+			/proc/sys/kernel/panic /tmp/wave7-native-preflight-ready \
+			/tmp/wave7-firstboot-hard-panic.pid /tmp/wave7-coldboot-attempt || return 1
+	fi
 	touch "$receipt" || return 1
 	printf 'ABOUT_TO_MODPROBE %s\n' "$module"
 	modprobe "$module" > "$output" 2>&1 || { echo "native modprobe failed"; return 1; }

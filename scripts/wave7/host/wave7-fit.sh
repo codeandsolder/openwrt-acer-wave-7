@@ -3,14 +3,14 @@
 # Common inline Wave7 FIT verification, for the distinct NAND and RAM DTBs.
 wave7_verify_fit() {
     local mode=$1 fit=$2 kernel=$3 dtb=$4 out=$5 repo=$6
-    [[ "$mode" == nand || "$mode" == ram ]] || fail 'unknown boot mode'
+    [[ "$mode" == nand || "$mode" == ram || "$mode" == coldboot ]] || fail 'unknown boot mode'
     local bytes total padding key configuration knode dnode
     bytes=$(stat -c %s "$fit")
     total=$(od -An -tx1 -j4 -N4 "$fit" | tr -d '[:space:]')
     [[ "$total" =~ ^[0-9a-f]{8}$ ]] || fail 'FIT header'
     total=$((16#$total))
     (( total >= 40 )) || fail 'FIT header'
-    if [[ "$mode" == ram ]]; then
+    if [[ "$mode" != nand ]]; then
         (( bytes == (total+65535)/65536*65536 )) ||
             fail 'RAM FIT alignment'
         padding=$((bytes-total))

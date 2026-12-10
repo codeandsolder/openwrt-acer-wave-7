@@ -136,4 +136,39 @@ for profile in production production-6g stock native; do
         *) require_no_match -Eq '^CONFIG_WIRELESS_REDOX_REGDB_VERIFY=[ym]$' "$work/$profile.kernel" ;;
     esac
 done
+# Cold boot is an independent RAM-only profile. The production/stock
+# profiles cannot select its module, and the diagnostic cannot select
+# either normal driver or registration-only diagnostic.
+cat "$base" scripts/wave7/native-wireless-coldboot.config > "$work/coldboot.input"
+for band in 5g 6g; do
+    if [[ $band == 6g ]]; then
+        sed -i 's/^CONFIG_WAVE7_NATIVE_RF_5GHZ=y$/CONFIG_WAVE7_NATIVE_RF_6GHZ=y/' "$work/coldboot.input"
+    fi
+    "$conf" --defconfig "$work/coldboot.input" -w "$work/coldboot-$band.config" Config.in
+    cfg="$work/coldboot-$band.config"
+    rg -Fxq 'CONFIG_TARGET_PROFILE="DEVICE_acer_wave7_native_coldboot"' "$cfg"
+    rg -Fxq 'CONFIG_PACKAGE_kmod-wireless-redox-ath12k-coldboot=y' "$cfg"
+    rg -Fxq 'CONFIG_TARGET_ROOTFS_INITRAMFS=y' "$cfg"
+    rg -Fxq 'CONFIG_TARGET_INITRAMFS_COMPRESSION_LZMA=y' "$cfg"
+    rg -Fxq 'CONFIG_PACKAGE_wireless-dfs-store=y' "$cfg"
+    require_no_match -Eq '^CONFIG_(TARGET_(MULTI_PROFILE|PER_DEVICE_ROOTFS|ROOTFS_(SQUASHFS|INITRAMFS_SEPARATE|TARGZ|CPIOGZ|EXT4FS|EROFS|JFFS2))|PACKAGE_kmod-(wireless-redox-ath12k|wireless-redox-qualification|ath12k|ath|mac80211|cfg80211))=[ym]$' "$cfg"
+    test "$("$rf" selected-band "$cfg")" = "$band"
+    for selection in m y; do
+        cp "$work/coldboot.input" "$work/coldboot-conflict.input"
+        printf 'CONFIG_PACKAGE_kmod-wireless-redox-ath12k=%s\nCONFIG_PACKAGE_kmod-wireless-redox-qualification=%s\n' \
+            "$selection" "$selection" >> "$work/coldboot-conflict.input"
+        "$conf" --defconfig "$work/coldboot-conflict.input" -w "$work/coldboot-conflict.config" Config.in
+        rg -Fxq 'CONFIG_PACKAGE_kmod-wireless-redox-ath12k-coldboot=y' "$work/coldboot-conflict.config"
+        require_no_match -Eq '^CONFIG_PACKAGE_kmod-wireless-redox-(ath12k|qualification)=[ym]$' "$work/coldboot-conflict.config"
+    done
+    scripts/package-metadata.pl kconfig tmp/.packageinfo "$cfg" 6.18 > "$work/coldboot-$band.kernel"
+    rg -Fxq 'CONFIG_WIRELESS_REDOX_REGDB_VERIFY=y' "$work/coldboot-$band.kernel"
+    rg -Fxq 'CONFIG_FILE_LOCKING=y' "$work/coldboot-$band.kernel"
+done
+for profile in production stock native; do
+    cp "$work/$profile.config" "$work/coldboot-forbidden.input"
+    printf 'CONFIG_PACKAGE_kmod-wireless-redox-ath12k-coldboot=y\n' >> "$work/coldboot-forbidden.input"
+    "$conf" --defconfig "$work/coldboot-forbidden.input" -w "$work/coldboot-forbidden.config" Config.in
+    require_no_match -Eq '^CONFIG_PACKAGE_kmod-wireless-redox-ath12k-coldboot=[ym]$' "$work/coldboot-forbidden.config"
+done
 echo 'WAVE7_NATIVE_WIRELESS_PROFILE_PASS'

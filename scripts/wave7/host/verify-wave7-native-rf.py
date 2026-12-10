@@ -7,14 +7,14 @@ import sys
 
 
 def main():
-    if len(sys.argv) != 4 or sys.argv[1] not in ('5g', '6g'):
-        sys.exit('usage: verify-wave7-native-rf.py 5g|6g NAND_DTB RAM_DTB')
+    if len(sys.argv) < 3 or sys.argv[1] not in ('5g', '6g'):
+        sys.exit('usage: verify-wave7-native-rf.py 5g|6g DTB...')
     band = sys.argv[1]
     helper = runpy.run_path(str(Path(__file__).with_name(
         'wmi-transport-lifetime') / 'band-profile.py'))
     for path in sys.argv[2:]:
         helper['verify_rf_dtb'](Path(path).read_bytes(), band + '80')
-    print(f'Wave7 native RF {band}: both exact DTBs select matching external RF path')
+    print(f'Wave7 native RF {band}: {len(sys.argv)-2} exact DTBs select matching external RF path')
 
 
 if __name__ == '__main__':

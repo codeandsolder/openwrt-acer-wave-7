@@ -20,6 +20,10 @@ start() {
 	. /lib/functions/system.sh || return 1
 	. /lib/functions/wave7-native-radio.sh || return 1
 	[ "$(board_name)" = "acer,wave7" ] || return 0
+	local marker cmdline
+	marker=$(wave7_native_radio_marker) || return 1
+	cmdline=$(cat /proc/cmdline) || return 1
+	wave7_native_coldboot_intent "$marker" "$cmdline" && return 0
 	[ -s /tmp/wave7-firstboot-hard-panic.pid ] && \
 		kill -0 "$(cat /tmp/wave7-firstboot-hard-panic.pid)" 2>/dev/null && return 0
 	(
