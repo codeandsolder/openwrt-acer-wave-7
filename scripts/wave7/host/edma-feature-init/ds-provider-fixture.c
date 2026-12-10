@@ -24,6 +24,8 @@ typedef uint64_t dma_addr_t;
 #define EXPORT_SYMBOL_GPL(name)
 #define min(a,b) ((a) < (b) ? (a) : (b))
 #define cpu_to_le32(a) (a)
+#define le32_to_cpu(a) (a)
+#define BIT(n) (1UL << (n))
 #define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define IS_ALIGNED(x, a) (!((x) & ((a) - 1)))
@@ -72,7 +74,10 @@ static void put_device(struct device *d) { assert(d->refs); d->refs--; }
  */
 struct regmap { u32 words[0xc00000 / 4]; };
 static struct regmap mmio, original;
-static unsigned reads, writes, barriers;
+static unsigned reads, writes, barriers, read_barriers, full_barriers;
+static bool allow_controls;
+static void dma_rmb(void) { read_barriers++; }
+static void dma_mb(void) { full_barriers++; }
 static void dma_wmb(void) { barriers++; }
 static int fail_read = -1, fail_write = -1, fail_restore = -1;
 static bool write_reaches_device = true;
@@ -88,9 +93,13 @@ static int regmap_update_bits(struct regmap *map, u32 reg, u32 mask, u32 value)
 {
 	assert(map == &mmio && !(reg % 4) && reg / 4 < ARRAY_SIZE(map->words));
 	/* A registration cannot ever enable either engine or IRQ. */
-	assert(reg != EDMA_BASE_OFFSET + EDMA_REG_RXFILL_RING_EN(1));
-	assert(reg != EDMA_BASE_OFFSET + EDMA_REG_RXDESC_CTRL(3));
-	assert(reg != EDMA_BASE_OFFSET + EDMA_REG_TXDESC_CTRL(4));
+	if (!allow_controls) {
+		assert(reg != EDMA_BASE_OFFSET + EDMA_REG_RXFILL_RING_EN(1));
+		assert(reg != EDMA_BASE_OFFSET + EDMA_REG_RXDESC_CTRL(3));
+		assert(reg != EDMA_BASE_OFFSET + EDMA_REG_TXDESC_CTRL(4));
+		assert(reg != EDMA_BASE_OFFSET + EDMA_REG_RXDESC_DISABLE(3));
+		assert(reg != EDMA_BASE_OFFSET + EDMA_REG_RXFILL_DISABLE(1));
+	}
 	assert(reg != EDMA_BASE_OFFSET + EDMA_REG_RXFILL_INT_MASK(1));
 	assert(reg != EDMA_BASE_OFFSET + EDMA_REG_RXDESC_INT_MASK(3));
 	assert(reg != EDMA_BASE_OFFSET + EDMA_REG_TX_INT_MASK(2));
@@ -218,7 +227,8 @@ static void reset_mmio(void)
 	*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * 3 + 4) = 0xaaff0000;
 	*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * 7 + 4) = 0xbbccdd00;
 	original = mmio;
-	reads = writes = barriers = 0;
+	reads = writes = barriers = read_barriers = full_barriers = 0;
+	allow_controls = false;
 	fail_read = fail_write = fail_restore = lost_write = -1;
 	write_reaches_device = true;
 }
@@ -408,6 +418,238 @@ static void prefill(struct qcom_ppe_ds_lease *lease,
 	puts("EDMA RXFILL: wraparound, bounded exact prefix, one-empty-slot, barrier and ambiguous doorbell recovery passed");
 }
 
+/* Set up a real registered node, not an independently synthesized lease.
+ * Hardware progress is modeled only by writes to hardware-owned fields.
+ */
+static void prepared_prefill(struct qcom_ppe_ds_lease *lease,
+			     const struct qcom_ppe_ds_counts *counts)
+{
+	struct qcom_ppe_ds_rings rings;
+	struct qcom_ppe_ds_indices indices;
+	u32 space, record[] = {0x100000, 2048U << 16, 0x12345, 0};
+	reset_mmio(); reset_dma();
+	assert(!qcom_ppe_ds_prepare(lease, counts, &rings));
+	assert(!qcom_ppe_ds_register(lease, &indices));
+	assert(!qcom_ppe_ds_refill_space(lease, 2, &space) && space == 2);
+	assert(!qcom_ppe_ds_stage_refill(lease, 0, record));
+	record[2]++;
+	assert(!qcom_ppe_ds_stage_refill(lease, 1, record));
+	assert(!qcom_ppe_ds_publish_refill(lease, 2));
+}
+
+static void observed_stop(struct qcom_ppe_ds_lease *lease)
+{
+	assert(!qcom_ppe_ds_stop(lease));
+	assert(!qcom_ppe_ds_stop_observed(lease));
+	assert(qcom_ppe_ds_group_unprepare(lease) == -EBUSY);
+	assert(live == 4 && maps_live == 4);
+	*reg(EDMA_REG_RXDESC_DISABLE_DONE(3)) = 1;
+	assert(!qcom_ppe_ds_stop_observed(lease));
+	*reg(EDMA_REG_RXFILL_DISABLE_DONE(1)) = 1;
+	assert(qcom_ppe_ds_stop_observed(lease) == 1);
+}
+
+static void active_expected_registers(void)
+{
+	/* Only the writable cursor half is realigned to the final hardware
+	 * index. The engine's stop request and ack are retained until start.
+	 */
+	const u32 cursors[][2] = {
+		{EDMA_REG_RXFILL_PROD_IDX(1), EDMA_REG_RXFILL_CONS_IDX(1)},
+		{EDMA_REG_TXCMPL_CONS_IDX(2), EDMA_REG_TXCMPL_PROD_IDX(2)},
+		{EDMA_REG_RXDESC_CONS_IDX(3), EDMA_REG_RXDESC_PROD_IDX(3)},
+		{EDMA_REG_TXDESC_PROD_IDX(4), EDMA_REG_TXDESC_CONS_IDX(4)},
+	};
+	for (unsigned i = 0; i < ARRAY_SIZE(cursors); i++) {
+		const u32 h = (EDMA_BASE_OFFSET + cursors[i][0]) / 4;
+		const u32 p = (EDMA_BASE_OFFSET + cursors[i][1]) / 4;
+		original.words[h] = (original.words[h] & ~U16_MAX) | (mmio.words[p] & U16_MAX);
+		original.words[p] = mmio.words[p];
+	}
+	const u32 controls[] = {EDMA_REG_RXDESC_DISABLE(3), EDMA_REG_RXDESC_DISABLE_DONE(3),
+		EDMA_REG_RXFILL_DISABLE(1), EDMA_REG_RXFILL_DISABLE_DONE(1)};
+	for (unsigned i = 0; i < ARRAY_SIZE(controls); i++)
+		original.words[(EDMA_BASE_OFFSET + controls[i]) / 4] = *reg(controls[i]);
+}
+
+static void active_ring_lifecycle(struct qcom_ppe_ds_lease *lease,
+				  const struct qcom_ppe_ds_counts *counts)
+{
+	u32 space, words[4], untouched[] = {0xdead, 0xbeef, 0xcafe, 0xface};
+	struct qcom_ppe_ds_indices indices;
+	struct qcom_ppe_ds_rings rings;
+	const u32 fill_last = counts->refill - 1, completion_last = counts->completion - 1;
+	prepared_prefill(lease, counts);
+	assert(qcom_ppe_ds_start(lease) == -EBUSY); /* no group hold */
+	assert(!qcom_ppe_ds_unprepare(lease));
+	assert(!qcom_ppe_ds_group_hold(lease));
+	prepared_prefill(lease, counts);
+	allow_controls = true;
+	memcpy(words, untouched, sizeof(words));
+	assert(qcom_ppe_ds_next_completion(lease, words) == -EBUSY);
+	unsigned first_write = writes;
+	assert(!qcom_ppe_ds_start(lease));
+	assert(writes - first_write == 5);
+	assert(*reg(EDMA_REG_RXDESC_CTRL(3)) == 1 && *reg(EDMA_REG_RXFILL_RING_EN(1)) == 1);
+	assert(*reg(EDMA_REG_TXDESC_CTRL(4)) == 1 && !qcom_ppe_ds_stop_observed(lease));
+	assert(qcom_ppe_ds_group_unprepare(lease) == -EBUSY);
+	assert(qcom_ppe_ds_group_release(lease) == -EBUSY);
+	assert(qcom_ppe_ds_start(lease) == -EBUSY);
+	assert(!qcom_ppe_ds_next_completion(lease, words));
+	assert(!memcmp(words, untouched, sizeof(words)) && !read_barriers && !full_barriers);
+	/* Actual progress permits running refill to reclaim exactly one slot. */
+	*reg(EDMA_REG_RXFILL_CONS_IDX(1)) = 0;
+	assert(!qcom_ppe_ds_refill_space(lease, UINT32_MAX, &space) && space == fill_last - 1);
+	struct edma_txcmpl_desc *ring = allocations[QCOM_PPE_DS_COMPLETION].cpu;
+	ring[completion_last] = (struct edma_txcmpl_desc){0x12345678, 0, 0x123, 0x5};
+	ring[0] = (struct edma_txcmpl_desc){0x23456789, 0, 0x456, 0};
+	*reg(EDMA_REG_TXCMPL_PROD_IDX(2)) = 1;
+	assert(qcom_ppe_ds_next_completion(lease, words) == 1);
+	assert(words[0] == 0x12345678 && words[2] == 0x123 && words[3] == 5);
+	assert(*reg(EDMA_REG_TXCMPL_CONS_IDX(2)) == 0 && read_barriers == 1 && full_barriers == 1);
+	assert(qcom_ppe_ds_next_completion(lease, words) == 1 && words[0] == 0x23456789);
+	assert(*reg(EDMA_REG_TXCMPL_CONS_IDX(2)) == 1 && read_barriers == 2 && full_barriers == 2);
+	assert(!qcom_ppe_ds_next_completion(lease, words));
+	/* Hardware leaves other pending records when both engines stop. */
+	*reg(EDMA_REG_RXDESC_PROD_IDX(3)) = 7;
+	*reg(EDMA_REG_TXDESC_CONS_IDX(4)) = 9;
+	*reg(EDMA_REG_TXCMPL_PROD_IDX(2)) = 3;
+	observed_stop(lease);
+	assert(qcom_ppe_ds_refill_space(lease, 1, &space) == -EBUSY);
+	active_expected_registers();
+	/* The explicit external fence is supplied by the test only here. */
+	assert(!qcom_ppe_ds_group_unprepare(lease) && module_refs == 1);
+	assert_mmio_restored(); assert(!live && !maps_live && !pages_live);
+	/* Re-register using final cursors, without a hardware reset. */
+	reset_dma(); assert(!qcom_ppe_ds_prepare(lease, counts, &rings));
+	assert(!qcom_ppe_ds_register(lease, &indices));
+	assert(indices.tcl_head == 7 && indices.reo_tail == 9 && indices.refill_producer == 0 && indices.completion_consumer == 3);
+	assert(!qcom_ppe_ds_group_unprepare(lease)); assert_mmio_restored();
+	/* Every possible ambiguous start retains all backing. */
+	for (unsigned i = 0; i < 5; i++) {
+		for (unsigned mode = 0; mode < 3; mode++) {
+			prepared_prefill(lease, counts); allow_controls = true;
+			if (mode < 2) { fail_write = writes + i; write_reaches_device = mode; }
+			else fail_read = reads + i;
+			assert(qcom_ppe_ds_start(lease) == -EIO);
+			assert(live == 4 && maps_live == 4 && qcom_ppe_ds_group_unprepare(lease) == -EBUSY);
+			fail_write = fail_read = -1;
+			observed_stop(lease); active_expected_registers();
+			assert(!qcom_ppe_ds_group_unprepare(lease)); assert_mmio_restored();
+		}
+	}
+	/* Completion read, malformed opaque, fragmented record and ambiguous
+	 * consumer write must never return a packet owner to the caller. */
+	for (unsigned mode = 0; mode < 8; mode++) {
+		prepared_prefill(lease, counts); allow_controls = true;
+		assert(!qcom_ppe_ds_start(lease));
+		ring = allocations[QCOM_PPE_DS_COMPLETION].cpu;
+		ring[completion_last] = (struct edma_txcmpl_desc){0x12345678, 0, 0, 0};
+		*reg(EDMA_REG_TXCMPL_PROD_IDX(2)) = 0;
+		if (mode == 0) fail_read = reads;
+		if (mode == 1) fail_read = reads + 1;
+		if (mode == 2) ring[completion_last].word1 = 1;
+		if (mode == 3) ring[completion_last].word2 = BIT(30);
+		if (mode == 4) { fail_write = writes; write_reaches_device = false; }
+		if (mode == 5) fail_write = writes;
+		if (mode == 6) fail_read = reads + 2;
+		if (mode == 7) *reg(EDMA_REG_TXCMPL_PROD_IDX(2)) = counts->completion;
+		memcpy(words, untouched, sizeof(words));
+		assert(qcom_ppe_ds_next_completion(lease, words) == -EIO);
+		assert(!memcmp(words, untouched, sizeof(words)));
+		assert(qcom_ppe_ds_next_completion(lease, words) == -EBUSY && live == 4 && maps_live == 4);
+		fail_read = fail_write = -1;
+		if (mode == 7) *reg(EDMA_REG_TXCMPL_PROD_IDX(2)) = 0;
+		observed_stop(lease); active_expected_registers();
+		assert(!qcom_ppe_ds_group_unprepare(lease)); assert_mmio_restored();
+	}
+	/* A failed stop attempts every local engine control and preserves the
+	 * original backing until the requested stop has actually completed. */
+	for (unsigned i = 0; i < 5; i++) {
+		prepared_prefill(lease, counts); allow_controls = true;
+		assert(!qcom_ppe_ds_start(lease));
+		first_write = writes; fail_write = writes + i; write_reaches_device = false;
+		assert(qcom_ppe_ds_stop(lease) == -EIO && writes - first_write == 5);
+		assert(qcom_ppe_ds_group_unprepare(lease) == -EBUSY);
+		fail_write = -1; observed_stop(lease); active_expected_registers();
+		assert(!qcom_ppe_ds_group_unprepare(lease)); assert_mmio_restored();
+	}
+	assert(!qcom_ppe_ds_group_release(lease) && !module_refs);
+	puts("EDMA active local controls: ambiguous start/stop, running refill, completion wrap/faults and final-cursor scoped retirement passed");
+}
+
+static void exchange_setup(struct qcom_ppe_ds_lease *lease,
+			   const struct qcom_ppe_ds_counts *counts)
+{
+	prepared_prefill(lease, counts);
+	allow_controls = true;
+	assert(!qcom_ppe_ds_start(lease));
+	/* EDMA produces two TCL entries across wrap; WLAN publishes two REO
+	 * entries across wrap from the original registration indices. */
+	*reg(EDMA_REG_RXDESC_PROD_IDX(3)) = 1;
+	struct qcom_ppe_ds_peer_indices peer;
+	assert(!qcom_ppe_ds_exchange(lease, counts->tcl - 1, 1, &peer));
+	assert(peer.tcl_head == 1 && peer.reo_tail == counts->reo - 1);
+	assert(*reg(EDMA_REG_RXDESC_CONS_IDX(3)) == counts->tcl - 1);
+	assert(*reg(EDMA_REG_TXDESC_PROD_IDX(4)) == 1);
+	*reg(EDMA_REG_TXDESC_CONS_IDX(4)) = 0;
+}
+
+static void shared_cursor_exchange(struct qcom_ppe_ds_lease *lease,
+				   const struct qcom_ppe_ds_counts *counts)
+{
+	struct qcom_ppe_ds_peer_indices peer, untouched = {0xdead, 0xbeef};
+	assert(!qcom_ppe_ds_group_hold(lease));
+	exchange_setup(lease, counts);
+	unsigned before = writes;
+	assert(!qcom_ppe_ds_exchange(lease, 0, 2, &peer));
+	assert(peer.tcl_head == 1 && peer.reo_tail == 0);
+	assert(*reg(EDMA_REG_RXDESC_CONS_IDX(3)) == 0 && *reg(EDMA_REG_TXDESC_PROD_IDX(4)) == 2);
+	assert(writes - before == 2);
+	*reg(EDMA_REG_RXDESC_PROD_IDX(3)) = 2;
+	*reg(EDMA_REG_TXDESC_CONS_IDX(4)) = 2;
+	assert(!qcom_ppe_ds_exchange(lease, 1, 3, &peer));
+	assert(peer.tcl_head == 2 && peer.reo_tail == 2);
+	before = writes;
+	assert(!qcom_ppe_ds_exchange(lease, 1, 3, &peer) && writes == before);
+	observed_stop(lease); active_expected_registers();
+	assert(qcom_ppe_ds_exchange(lease, 2, 4, &peer) == -EBUSY);
+	assert(!qcom_ppe_ds_group_unprepare(lease)); assert_mmio_restored();
+	/* Invalid caller delta is rejected before any hardware write, even if
+	 * a more recent, not-yet-exposed peer cursor would have made it legal. */
+	for (unsigned mode = 0; mode < 6; mode++) {
+		exchange_setup(lease, counts);
+		before = writes; peer = untouched;
+		u32 tail = 0, head = 2;
+		if (mode == 0) { *reg(EDMA_REG_RXDESC_PROD_IDX(3)) = 2; tail = 2; }
+		if (mode == 1) head = counts->reo - 1; /* would wrap past free capacity */
+		if (mode == 2) tail = counts->tcl;
+		if (mode == 3) *reg(EDMA_REG_TXDESC_CONS_IDX(4)) = 2; /* consume unsubmitted */
+		if (mode == 4) *reg(EDMA_REG_RXDESC_PROD_IDX(3)) = counts->tcl - 1; /* overrun */
+		if (mode == 5) *reg(EDMA_REG_RXDESC_CONS_IDX(3)) = 0; /* foreign host writer */
+		assert(qcom_ppe_ds_exchange(lease, tail, head, &peer) == (mode < 3 ? -EINVAL : -EIO));
+		assert(writes == before && !memcmp(&peer, &untouched, sizeof(peer)));
+		assert(qcom_ppe_ds_exchange(lease, 0, 2, &peer) == -EBUSY);
+		observed_stop(lease); active_expected_registers();
+		assert(!qcom_ppe_ds_group_unprepare(lease)); assert_mmio_restored();
+	}
+	/* All four index reads, both cursor writes and their readbacks are
+	 * injected. Ambiguity of the second write retains both ring owners. */
+	for (unsigned mode = 0; mode < 10; mode++) {
+		exchange_setup(lease, counts); peer = untouched;
+		if (mode < 6) fail_read = reads + mode;
+		else { fail_write = writes + (mode - 6) / 2; write_reaches_device = mode & 1; }
+		assert(qcom_ppe_ds_exchange(lease, 0, 2, &peer) == -EIO);
+		assert(!memcmp(&peer, &untouched, sizeof(peer)) && live == 4 && maps_live == 4);
+		assert(qcom_ppe_ds_exchange(lease, 0, 2, &peer) == -EBUSY);
+		fail_read = fail_write = -1;
+		observed_stop(lease); active_expected_registers();
+		assert(!qcom_ppe_ds_group_unprepare(lease)); assert_mmio_restored();
+	}
+	assert(!qcom_ppe_ds_group_release(lease));
+	puts("EDMA shared cursor exchange: wrapped progress, bounded peer/caller advances and ambiguous pair publication passed");
+}
+
 int main(void)
 {
 	struct device a = {0}, b = {0}, foreign = { .bound = true };
@@ -500,6 +742,8 @@ int main(void)
 	assert(devm_qcom_ppe_ds_get(&a, &supplier, 0) == ERR_PTR(-EBUSY));
 	registration(lease, &counts);
 	prefill(lease, &counts);
+	active_ring_lifecycle(lease, &counts);
+	shared_cursor_exchange(lease, &counts);
 	/* Group hold joins original provider and DMA lifetime before exposure. */
 	fail_module = true;
 	assert(qcom_ppe_ds_group_hold(lease) == -ENODEV && !module_refs);

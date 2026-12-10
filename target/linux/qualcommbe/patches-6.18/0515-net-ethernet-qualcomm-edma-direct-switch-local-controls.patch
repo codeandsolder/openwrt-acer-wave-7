@@ -1,0 +1,591 @@
+Subject: [PATCH] net: ethernet: qualcomm: implement leased EDMA node controls and cursor exchange
+
+Retain exposed node resources until a caller with an independent
+bilateral fence observes local stop. Poll only the original TXCMPL ring,
+validate shared primary cursor progress, and retire host-owned cursors
+against the final hardware observations without resetting other rings.
+
+---
+--- a/include/linux/soc/qcom/ppe_ds.h
++++ b/include/linux/soc/qcom/ppe_ds.h
+@@ -131,15 +131,54 @@
+ /*
+  * Prepare one contiguous logical prefix in the original EDMA RXFILL ring.
+  * These operations are serialized by the consumer, in sleepable context.
++ * The same transaction serves initial prefill and running refill.
+  * The provider owns its actual coherent descriptors and producer cursor.
+  * The consumer retains each original dual-mapped packet before staging.
+- * No entry is exposed to an enabled engine by these inactive APIs.
++ * Inactive prefill cannot expose an entry to an enabled engine.
+  */
+ int qcom_ppe_ds_refill_space(struct qcom_ppe_ds_lease *lease, u32 maximum,
+ 			     u32 *space);
+ int qcom_ppe_ds_stage_refill(struct qcom_ppe_ds_lease *lease, u32 offset,
+ 			     const u32 words[4]);
+ int qcom_ppe_ds_publish_refill(struct qcom_ppe_ds_lease *lease, u32 count);
++
++/*
++ * Start only the original EDMA node, in poll-only mode. The WLAN owner
++ * must already own the shared rings, arrange initial WLAN pointers,
++ * and provide a qualified bilateral shutdown path before calling this.
++ * An ambiguous start is exposed until an explicit joined retirement.
++ */
++int qcom_ppe_ds_start(struct qcom_ppe_ds_lease *lease);
++/* Close admission and request local EDMA stop; safe to retry. */
++int qcom_ppe_ds_stop(struct qcom_ppe_ds_lease *lease);
++/*
++ * Observe local controls and RX disable acknowledgments. Returns 1 if
++ * observed, 0 if pending, negative errno on failure. NOT a fabric fence:
++ * TXDESC disable is not proof of outstanding DMA exclusion, and the
++ * WLAN owner must join its own producers and all callbacks independently.
++ */
++int qcom_ppe_ds_stop_observed(struct qcom_ppe_ds_lease *lease);
++/* Original EDMA-owned shared-primary cursor observations (entries). */
++struct qcom_ppe_ds_peer_indices {
++	u32 tcl_head;
++	u32 reo_tail;
++};
++/*
++ * Exchange the WLAN-owned TCL consumer and REO producer with the actual
++ * EDMA-owned peer cursors. The consumer must use only these observations
++ * to publish the next WLAN pointer updates. Both advances are bounded by
++ * the prior acknowledged ring capacity; failure closes both directions.
++ * No host reads or writes the shared streaming DMA descriptor arrays.
++ */
++int qcom_ppe_ds_exchange(struct qcom_ppe_ds_lease *lease, u32 tcl_tail,
++			 u32 reo_head, struct qcom_ppe_ds_peer_indices *indices);
++/*
++ * Copy and consume one original TXCMPL record. Returns 1 for a copied
++ * record, 0 for an empty ring, negative errno otherwise. The consumer
++ * must retain original RX owners on any ambiguous completion. Output
++ * is unchanged on failure or empty. No ordinary EDMA rings are read.
++ */
++int qcom_ppe_ds_next_completion(struct qcom_ppe_ds_lease *lease, u32 words[4]);
+ 
+ /* Restore inactive registration and release never-exposed arrays.
+  * Reject group-owned leases; only the group owner can retire them.
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
+@@ -345,6 +345,13 @@
+ 	bool detached;
+ 	bool prepared;
+ 	bool registered;
++	bool exposed;
++	bool running;
++	bool stopping;
++	bool retirement_cursors;
++	u32 completion_cursor;
++	u32 tcl_head, tcl_tail;
++	u32 reo_head, reo_tail;
+ 	u32 reg_count;
+ 	u32 reg_dirty;
+ 	u32 refill_cursor;
+@@ -755,6 +762,18 @@
+ 			    U16_MAX, 0, indices->refill_producer);
+ 	if (ret)
+ 		return ret;
++	ret = edma_ds_field(lease, EDMA_BASE_OFFSET + EDMA_REG_TXCMPL_CONS_IDX(c),
++			    U16_MAX, 0, indices->completion_consumer);
++	if (ret)
++		return ret;
++	ret = edma_ds_field(lease, EDMA_BASE_OFFSET + EDMA_REG_RXDESC_CONS_IDX(rx),
++			    U16_MAX, 0, indices->tcl_head);
++	if (ret)
++		return ret;
++	ret = edma_ds_field(lease, EDMA_BASE_OFFSET + EDMA_REG_TXDESC_PROD_IDX(tx),
++			    U16_MAX, 0, indices->reo_tail);
++	if (ret)
++		return ret;
+ 	/* TXDESC->TXCMPL and RXDESC->RXFILL use distinct packed fields. */
+ 	ret = edma_ds_field(lease, EDMA_BASE_OFFSET + EDMA_REG_TXDESC2CMPL_MAP_0_ADDR + 4 * (tx / 6),
+ 			    0x1f, 5 * (tx % 6), c);
+@@ -857,11 +876,17 @@
+ 			goto out;
+ 		}
+ 	}
++	lease->tcl_head = lease->tcl_tail = initial.tcl_head;
++	lease->reo_head = lease->reo_tail = initial.reo_tail;
++	lease->completion_cursor = initial.completion_consumer;
+ 	lease->refill_cursor = initial.refill_producer;
+ 	lease->refill_consumer = initial.refill_producer;
+ 	lease->refill_space = 0;
+ 	lease->refill_staged = 0;
+ 	lease->registered = true;
++	lease->running = false;
++	lease->stopping = false;
++	lease->retirement_cursors = false;
+ 	*indices = initial;
+ out:
+ 	mutex_unlock(&edma_ds_provider_lock);
+@@ -870,7 +895,7 @@
+ }
+ EXPORT_SYMBOL_GPL(qcom_ppe_ds_register);
+ 
+-/* An inactive prefill transaction acquires actual ring space, stages a
++/* A refill transaction acquires actual ring space, stages a
+  * complete prefix in provider-owned coherent memory and publishes once.
+  * No caller-supplied cursor or ring pointer can alias another node.
+  */
+@@ -885,7 +910,8 @@
+ 		return -EINVAL;
+ 	mutex_lock(&lease->lock);
+ 	mutex_lock(&edma_ds_provider_lock);
+-	if (lease->detached || edma_ds_group_abandoned || !lease->registered || lease->refill_staged)
++	if (lease->detached || edma_ds_group_abandoned || !lease->registered ||
++	    lease->stopping || lease->refill_staged)
+ 		goto out;
+ 	entries = lease->arrays[QCOM_PPE_DS_FILL].geometry.entries;
+ 	ret = edma_ds_read(lease, EDMA_REG_RXFILL_PROD_IDX(f), &prod);
+@@ -896,19 +922,24 @@
+ 		goto fault;
+ 	prod &= U16_MAX;
+ 	cons &= U16_MAX;
+-	/* Only this provider writes prod, and no consumer can advance while
+-	 * registered but inactive. Never reinterpret an impossible cursor.
++	/* A running consumer can advance only across the already published
++	 * prefix. An inactive consumer must remain at its initial cursor.
+ 	 */
+-	if (prod != lease->refill_cursor || cons != lease->refill_consumer) {
++	if (prod != lease->refill_cursor || cons >= entries ||
++	    (!lease->running && cons != lease->refill_consumer) ||
++	    ((cons - lease->refill_consumer) & (entries - 1)) >
++	    ((prod - lease->refill_consumer) & (entries - 1))) {
+ 		ret = -EIO;
+ 		goto fault;
+ 	}
++	lease->refill_consumer = cons;
+ 	available = (cons - prod - 1) & (entries - 1);
+ 	lease->refill_space = min(maximum, available);
+ 	*space = lease->refill_space;
+ 	goto out;
+ fault:
+ 	lease->registered = false;
++	lease->running = false;
+ out:
+ 	mutex_unlock(&edma_ds_provider_lock);
+ 	mutex_unlock(&lease->lock);
+@@ -932,7 +963,8 @@
+ 		return -EINVAL;
+ 	mutex_lock(&lease->lock);
+ 	mutex_lock(&edma_ds_provider_lock);
+-	if (lease->detached || edma_ds_group_abandoned || !lease->registered) {
++	if (lease->detached || edma_ds_group_abandoned || !lease->registered ||
++	    lease->stopping) {
+ 		ret = -EBUSY;
+ 		goto out;
+ 	}
+@@ -964,7 +996,8 @@
+ 
+ 	mutex_lock(&lease->lock);
+ 	mutex_lock(&edma_ds_provider_lock);
+-	if (lease->detached || edma_ds_group_abandoned || !lease->registered) {
++	if (lease->detached || edma_ds_group_abandoned || !lease->registered ||
++	    lease->stopping) {
+ 		ret = -EBUSY;
+ 		goto out;
+ 	}
+@@ -980,6 +1013,7 @@
+ 		 * and original register snapshot until explicit restoration.
+ 		 */
+ 		lease->registered = false;
++		lease->running = false;
+ 		goto out;
+ 	}
+ 	lease->refill_cursor = next;
+@@ -992,6 +1026,312 @@
+ }
+ EXPORT_SYMBOL_GPL(qcom_ppe_ds_publish_refill);
+ 
++static int edma_ds_control(struct qcom_ppe_ds_lease *lease, u32 reg, bool set)
++{
++	const struct edma_ds_change field = { .reg = EDMA_BASE_OFFSET + reg, .mask = 1 };
++
++	return edma_ds_write_checked(lease, &field, set);
++}
++
++/* The original EDMA instance is intentionally poll-only. Interrupts are
++ * never enabled by this interface, and no unrelated ring is stopped.
++ */
++int qcom_ppe_ds_start(struct qcom_ppe_ds_lease *lease)
++{
++	const u32 *r = lease->resources.rings;
++	u32 rx = r[QCOM_PPE_DS_RXDESC], f = r[QCOM_PPE_DS_RXFILL];
++	u32 tx = r[QCOM_PPE_DS_TXDESC];
++	int ret = -EBUSY;
++
++	mutex_lock(&lease->lock);
++	mutex_lock(&edma_ds_provider_lock);
++	if (lease->detached || edma_ds_group_abandoned || !lease->group_owned ||
++	    !lease->registered || lease->exposed || lease->stopping || lease->refill_staged ||
++	    lease->refill_cursor == lease->refill_consumer)
++		goto out;
++	/* Latch exposure BEFORE the first write. Even a failed write may
++	 * start the engine; never run inactive rollback after this point.
++	 */
++	lease->exposed = true;
++	dma_wmb();
++	ret = edma_ds_control(lease, EDMA_REG_RXDESC_CTRL(rx), true);
++	if (ret)
++		goto fault;
++	ret = edma_ds_control(lease, EDMA_REG_RXDESC_DISABLE(rx), false);
++	if (ret)
++		goto fault;
++	ret = edma_ds_control(lease, EDMA_REG_RXFILL_RING_EN(f), true);
++	if (ret)
++		goto fault;
++	ret = edma_ds_control(lease, EDMA_REG_RXFILL_DISABLE(f), false);
++	if (ret)
++		goto fault;
++	ret = edma_ds_control(lease, EDMA_REG_TXDESC_CTRL(tx), true);
++	if (ret)
++		goto fault;
++	lease->running = true;
++	goto out;
++fault:
++	lease->registered = false;
++	lease->running = false;
++out:
++	mutex_unlock(&edma_ds_provider_lock);
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_start);
++
++int qcom_ppe_ds_stop(struct qcom_ppe_ds_lease *lease)
++{
++	const u32 *r = lease->resources.rings;
++	u32 rx = r[QCOM_PPE_DS_RXDESC], f = r[QCOM_PPE_DS_RXFILL];
++	u32 tx = r[QCOM_PPE_DS_TXDESC];
++	const struct { u32 reg; bool set; } controls[] = {
++		{ EDMA_REG_TXDESC_CTRL(tx), false },
++		{ EDMA_REG_RXDESC_CTRL(rx), false },
++		{ EDMA_REG_RXDESC_DISABLE(rx), true },
++		{ EDMA_REG_RXFILL_RING_EN(f), false },
++		{ EDMA_REG_RXFILL_DISABLE(f), true },
++	};
++	u32 i;
++	int ret = -ENODEV, error;
++
++	mutex_lock(&lease->lock);
++	mutex_lock(&edma_ds_provider_lock);
++	if (lease->detached)
++		goto out;
++	lease->running = false;
++	lease->stopping = true;
++	ret = 0;
++	if (!lease->exposed)
++		goto out;
++	/* Always attempt every independent stop, even if an earlier
++	 * register operation failed. Preserve the first failure for retry.
++	 */
++	for (i = 0; i < ARRAY_SIZE(controls); i++) {
++		error = edma_ds_control(lease, controls[i].reg, controls[i].set);
++		if (!ret && error)
++			ret = error;
++	}
++out:
++	mutex_unlock(&edma_ds_provider_lock);
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_stop);
++
++/* Local register observation only, not a bilateral DMA fence. */
++static int edma_ds_stop_observed_locked(struct qcom_ppe_ds_lease *lease)
++{
++	const u32 *r = lease->resources.rings;
++	u32 rx = r[QCOM_PPE_DS_RXDESC], f = r[QCOM_PPE_DS_RXFILL];
++	u32 tx = r[QCOM_PPE_DS_TXDESC], value, i;
++	const u32 clear[] = { EDMA_REG_TXDESC_CTRL(tx), EDMA_REG_RXDESC_CTRL(rx),
++			      EDMA_REG_RXFILL_RING_EN(f) };
++	const u32 set[] = { EDMA_REG_RXDESC_DISABLE(rx), EDMA_REG_RXFILL_DISABLE(f),
++			    EDMA_REG_RXDESC_DISABLE_DONE(rx), EDMA_REG_RXFILL_DISABLE_DONE(f) };
++	int ret;
++
++	if (!lease->exposed)
++		return 1;
++	if (!lease->stopping)
++		return 0;
++	for (i = 0; i < ARRAY_SIZE(clear); i++) {
++		ret = edma_ds_read(lease, clear[i], &value);
++		if (ret || (value & 1))
++			return ret ?: 0;
++	}
++	for (i = 0; i < ARRAY_SIZE(set); i++) {
++		ret = edma_ds_read(lease, set[i], &value);
++		if (ret || !(value & 1))
++			return ret ?: 0;
++	}
++	return 1;
++}
++
++int qcom_ppe_ds_stop_observed(struct qcom_ppe_ds_lease *lease)
++{
++	int ret;
++
++	mutex_lock(&lease->lock);
++	mutex_lock(&edma_ds_provider_lock);
++	ret = lease->detached ? -ENODEV : edma_ds_stop_observed_locked(lease);
++	mutex_unlock(&edma_ds_provider_lock);
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_stop_observed);
++
++/* Each participant can advance only across entries made visible by its
++ * counterpart. The returned peer cursor becomes the next acknowledged
++ * bound; a modulo delta can never turn an arbitrary rewind into space.
++ */
++static bool edma_ds_advance_valid(u32 old, u32 next, u32 limit, u32 mask)
++{
++	return next <= mask && ((next - old) & mask) <= limit;
++}
++
++int qcom_ppe_ds_exchange(struct qcom_ppe_ds_lease *lease, u32 tcl_tail,
++			 u32 reo_head, struct qcom_ppe_ds_peer_indices *indices)
++{
++	const u32 *r = lease->resources.rings;
++	u32 rx = r[QCOM_PPE_DS_RXDESC], tx = r[QCOM_PPE_DS_TXDESC];
++	const struct edma_ds_change tcl = {
++		.reg = EDMA_BASE_OFFSET + EDMA_REG_RXDESC_CONS_IDX(rx), .mask = U16_MAX,
++	};
++	const struct edma_ds_change reo = {
++		.reg = EDMA_BASE_OFFSET + EDMA_REG_TXDESC_PROD_IDX(tx), .mask = U16_MAX,
++	};
++	u32 tcl_mask, reo_mask, tcl_head, reo_tail, value;
++	int ret = -EBUSY;
++
++	if (!indices)
++		return -EINVAL;
++	mutex_lock(&lease->lock);
++	mutex_lock(&edma_ds_provider_lock);
++	if (lease->detached || edma_ds_group_abandoned || !lease->registered ||
++	    !lease->running || lease->stopping)
++		goto out;
++	tcl_mask = lease->shared[QCOM_PPE_DS_PPE_TO_TCL].geometry.entries - 1;
++	reo_mask = lease->shared[QCOM_PPE_DS_REO_TO_PPE].geometry.entries - 1;
++	/* The caller can only have used peer cursors returned by the prior
++	 * successful exchange, not a new hardware observation below.
++	 */
++	if (!edma_ds_advance_valid(lease->tcl_tail, tcl_tail,
++				   (lease->tcl_head - lease->tcl_tail) & tcl_mask, tcl_mask) ||
++	    !edma_ds_advance_valid(lease->reo_head, reo_head,
++				   (lease->reo_tail - lease->reo_head - 1) & reo_mask, reo_mask)) {
++		ret = -EINVAL;
++		goto fault;
++	}
++	ret = edma_ds_read(lease, EDMA_REG_RXDESC_CONS_IDX(rx), &value);
++	if (ret)
++		goto fault;
++	if ((value & U16_MAX) != lease->tcl_tail) {
++		ret = -EIO;
++		goto fault;
++	}
++	ret = edma_ds_read(lease, EDMA_REG_TXDESC_PROD_IDX(tx), &value);
++	if (ret)
++		goto fault;
++	if ((value & U16_MAX) != lease->reo_head) {
++		ret = -EIO;
++		goto fault;
++	}
++	ret = edma_ds_read(lease, EDMA_REG_RXDESC_PROD_IDX(rx), &tcl_head);
++	if (ret)
++		goto fault;
++	ret = edma_ds_read(lease, EDMA_REG_TXDESC_CONS_IDX(tx), &reo_tail);
++	if (ret)
++		goto fault;
++	tcl_head &= U16_MAX;
++	reo_tail &= U16_MAX;
++	if (!edma_ds_advance_valid(lease->tcl_head, tcl_head,
++				   (lease->tcl_tail - lease->tcl_head - 1) & tcl_mask, tcl_mask) ||
++	    !edma_ds_advance_valid(lease->reo_tail, reo_tail,
++				   (lease->reo_head - lease->reo_tail) & reo_mask, reo_mask)) {
++		ret = -EIO;
++		goto fault;
++	}
++	/* The original peer's descriptor reads/writes precede both published
++	 * cursors. The observations precede WLAN notification by the caller.
++	 */
++	dma_mb();
++	if (tcl_tail != lease->tcl_tail) {
++		ret = edma_ds_write_checked(lease, &tcl, tcl_tail);
++		if (ret)
++			goto fault;
++	}
++	if (reo_head != lease->reo_head) {
++		ret = edma_ds_write_checked(lease, &reo, reo_head);
++		if (ret)
++			goto fault;
++	}
++	lease->tcl_tail = tcl_tail;
++	lease->reo_head = reo_head;
++	lease->tcl_head = tcl_head;
++	lease->reo_tail = reo_tail;
++	indices->tcl_head = tcl_head;
++	indices->reo_tail = reo_tail;
++	ret = 0;
++	goto out;
++fault:
++	lease->registered = false;
++	lease->running = false;
++out:
++	mutex_unlock(&edma_ds_provider_lock);
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_exchange);
++
++int qcom_ppe_ds_next_completion(struct qcom_ppe_ds_lease *lease, u32 words[4])
++{
++	const u32 c = lease->resources.rings[QCOM_PPE_DS_TXCMPL];
++	const struct edma_ds_array *array = &lease->arrays[QCOM_PPE_DS_COMPLETION];
++	const struct edma_ds_change cursor = {
++		.reg = EDMA_BASE_OFFSET + EDMA_REG_TXCMPL_CONS_IDX(c), .mask = U16_MAX,
++	};
++	const struct edma_txcmpl_desc *ring;
++	u32 prod, cons, next, record[4];
++	int ret = -EBUSY;
++
++	if (!words)
++		return -EINVAL;
++	mutex_lock(&lease->lock);
++	mutex_lock(&edma_ds_provider_lock);
++	if (lease->detached || edma_ds_group_abandoned || !lease->registered ||
++	    !lease->exposed)
++		goto out;
++	ret = edma_ds_read(lease, EDMA_REG_TXCMPL_PROD_IDX(c), &prod);
++	if (ret)
++		goto fault;
++	ret = edma_ds_read(lease, EDMA_REG_TXCMPL_CONS_IDX(c), &cons);
++	if (ret)
++		goto fault;
++	prod &= U16_MAX;
++	cons &= U16_MAX;
++	if (prod >= array->geometry.entries || cons != lease->completion_cursor) {
++		ret = -EIO;
++		goto fault;
++	}
++	if (prod == cons)
++		goto out;
++	/* Producer visibility precedes reading coherent descriptor words;
++	 * copy before returning space, even if the device immediately wraps.
++	 */
++	dma_rmb();
++	ring = array->cpu;
++	record[0] = le32_to_cpu(ring[cons].word0);
++	record[1] = le32_to_cpu(ring[cons].word1);
++	record[2] = le32_to_cpu(ring[cons].word2);
++	record[3] = le32_to_cpu(ring[cons].word3);
++	/* Native shared packets are single-buffer. Do not claim a partial
++	 * or malformed record as a terminal or recycle its original owner.
++	 */
++	if (record[1] || (record[2] & EDMA_TXCMPL_MORE_BIT_MASK)) {
++		ret = -EIO;
++		goto fault;
++	}
++	next = (cons + 1) & (array->geometry.entries - 1);
++	dma_mb();
++	ret = edma_ds_write_checked(lease, &cursor, next);
++	if (ret)
++		goto fault;
++	lease->completion_cursor = next;
++	memcpy(words, record, sizeof(record));
++	ret = 1;
++	goto out;
++fault:
++	lease->registered = false;
++	lease->running = false;
++out:
++	mutex_unlock(&edma_ds_provider_lock);
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_next_completion);
++
+ static void edma_ds_free_prepared(struct qcom_ppe_ds_lease *lease)
+ {
+ 	edma_ds_free_shared(lease, lease->shared);
+@@ -999,6 +1339,54 @@
+ 	lease->prepared = false;
+ }
+ 
++/* After a bilateral fence, discard the retired rings' pending entries by
++ * moving only the writable host-side cursors to their final hardware peer
++ * indices. Hardware-owned indices must never be rewound to the pre-start
++ * snapshot. Take all four observations before changing the undo records;
++ * retain the exact values across a failed partial restoration.
++ */
++static int edma_ds_retirement_cursors(struct qcom_ppe_ds_lease *lease)
++{
++	const u32 *r = lease->resources.rings;
++	u32 rx = r[QCOM_PPE_DS_RXDESC], f = r[QCOM_PPE_DS_RXFILL];
++	u32 tx = r[QCOM_PPE_DS_TXDESC], c = r[QCOM_PPE_DS_TXCMPL];
++	const struct { u32 host, peer, entries; } cursors[] = {
++		{ EDMA_REG_RXFILL_PROD_IDX(f), EDMA_REG_RXFILL_CONS_IDX(f),
++		  lease->arrays[QCOM_PPE_DS_FILL].geometry.entries },
++		{ EDMA_REG_TXCMPL_CONS_IDX(c), EDMA_REG_TXCMPL_PROD_IDX(c),
++		  lease->arrays[QCOM_PPE_DS_COMPLETION].geometry.entries },
++		{ EDMA_REG_RXDESC_CONS_IDX(rx), EDMA_REG_RXDESC_PROD_IDX(rx),
++		  lease->shared[QCOM_PPE_DS_PPE_TO_TCL].geometry.entries },
++		{ EDMA_REG_TXDESC_PROD_IDX(tx), EDMA_REG_TXDESC_CONS_IDX(tx),
++		  lease->shared[QCOM_PPE_DS_REO_TO_PPE].geometry.entries },
++	};
++	u32 values[ARRAY_SIZE(cursors)], positions[ARRAY_SIZE(cursors)], i, j;
++	int ret;
++
++	if (lease->retirement_cursors)
++		return 0;
++	for (i = 0; i < ARRAY_SIZE(cursors); i++) {
++		ret = edma_ds_read(lease, cursors[i].peer, &values[i]);
++		if (ret)
++			return ret;
++		values[i] &= U16_MAX;
++		if (values[i] >= cursors[i].entries)
++			return -EIO;
++		for (j = 0; j < lease->reg_dirty; j++) {
++			if (lease->changes[j].reg == EDMA_BASE_OFFSET + cursors[i].host &&
++			    lease->changes[j].mask == U16_MAX)
++				break;
++		}
++		if (j == lease->reg_dirty)
++			return -EIO;
++		positions[i] = j;
++	}
++	for (i = 0; i < ARRAY_SIZE(cursors); i++)
++		lease->changes[positions[i]].old = values[i];
++	lease->retirement_cursors = true;
++	return 0;
++}
++
+ /* The caller holds the lease lock; only this path can retire arrays. */
+ static int edma_ds_unprepare_locked(struct qcom_ppe_ds_lease *lease)
+ {
+@@ -1007,7 +1395,28 @@
+ 	if (lease->detached)
+ 		return -ENODEV;
+ 	mutex_lock(&edma_ds_provider_lock);
++	if (lease->exposed) {
++		/* The explicit group retirement caller supplies the external
++		 * bilateral fence. Still require the original local stop
++		 * observations; neither observation alone permits retirement.
++		 */
++		ret = edma_ds_stop_observed_locked(lease);
++		if (ret <= 0) {
++			ret = ret ?: -EBUSY;
++			goto out;
++		}
++		ret = edma_ds_retirement_cursors(lease);
++		if (ret)
++			goto out;
++	}
+ 	ret = edma_ds_restore(lease);
++	if (!ret) {
++		lease->exposed = false;
++		lease->running = false;
++		lease->stopping = false;
++		lease->retirement_cursors = false;
++	}
++out:
+ 	mutex_unlock(&edma_ds_provider_lock);
+ 	if (!ret)
+ 		edma_ds_free_prepared(lease);
