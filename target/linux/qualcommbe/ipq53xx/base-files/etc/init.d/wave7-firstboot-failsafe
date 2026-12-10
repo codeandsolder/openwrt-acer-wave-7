@@ -1,9 +1,6 @@
 #!/bin/sh /etc/rc.common
 START=99
-STOP=1
-
-. /lib/functions/system.sh
-. /lib/functions/wave7-native-radio.sh
+STOP=01
 
 wave7_firstboot_link_ready() {
 	# Only the preinit watchdog verifies the native radio, NAND root
@@ -20,6 +17,8 @@ wave7_firstboot_link_ready() {
 }
 
 start() {
+	. /lib/functions/system.sh || return 1
+	. /lib/functions/wave7-native-radio.sh || return 1
 	[ "$(board_name)" = "acer,wave7" ] || return 0
 	[ -s /tmp/wave7-firstboot-hard-panic.pid ] && \
 		kill -0 "$(cat /tmp/wave7-firstboot-hard-panic.pid)" 2>/dev/null && return 0
