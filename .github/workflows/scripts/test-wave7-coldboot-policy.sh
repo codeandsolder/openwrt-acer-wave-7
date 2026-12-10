@@ -130,7 +130,7 @@ CONFIG
 guard="$repo/scripts/wave7/verify-native-coldboot-image.sh"
 "$guard" "$work/profile" "$work/kernel" "$root"
 reject "$repo/scripts/wave7/verify-native-radio-image.sh" "$root"
-for bad in MODULE_UNLOAD WATCHDOG QCOM_WDT MAGIC_SYSRQ KEXEC KEXEC_FILE CRASH_DUMP OF_DYNAMIC OF_OVERLAY; do
+for bad in MODULE_UNLOAD WATCHDOG QCOM_WDT MAGIC_SYSRQ KEXEC KEXEC_FILE KEXEC_CORE CRASH_DUMP OF_DYNAMIC OF_OVERLAY DEBUG_FS; do
     cp "$work/kernel" "$work/bad-kernel"
     printf 'CONFIG_%s=y\n' "$bad" >> "$work/bad-kernel"
     reject "$guard" "$work/profile" "$work/bad-kernel" "$root"

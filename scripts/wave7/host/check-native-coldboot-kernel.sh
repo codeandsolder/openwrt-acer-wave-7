@@ -6,7 +6,7 @@
 set -eu
 [ "$#" = 1 ] && [ -f "$1" ] || exit 2
 config=$1
-for feature in MODULE_UNLOAD WATCHDOG QCOM_WDT MAGIC_SYSRQ KEXEC KEXEC_FILE CRASH_DUMP OF_DYNAMIC OF_OVERLAY; do
+for feature in MODULE_UNLOAD WATCHDOG QCOM_WDT MAGIC_SYSRQ KEXEC KEXEC_FILE KEXEC_CORE CRASH_DUMP OF_DYNAMIC OF_OVERLAY DEBUG_FS; do
     if rg -q "^CONFIG_$feature=[ym]$" "$config"; then
         echo "Cold-boot diagnostic: enabled $feature" >&2
         exit 1

@@ -36,4 +36,18 @@ if [ "$args" != "$expected" ]; then
     echo "Wave 7 $mode bootargs-append does not match its pinned mode: $dtb" >&2
     exit 1
 fi
+# The immutable boolean is also checked in the actual native module.
+# Never permit a production DTB to carry the diagnostic identity.
+if [ "$mode" = coldboot ]; then
+    [ "$(fdtget -p "$dtb" /chosen | awk '$0=="wireless-redox,coldboot-diagnostic"{n++} END{print n+0}')" = 1 ] ||
+        { echo 'Missing diagnostic DT identity' >&2; exit 1; }
+    [ -z "$(fdtget -t bx "$dtb" /chosen wireless-redox,coldboot-diagnostic)" ] ||
+        { echo 'Diagnostic DT identity must be a boolean' >&2; exit 1; }
+else
+    props=$(fdtget -p "$dtb" /chosen) || exit 1
+    if printf '%s\n' "$props" | rg -Fxq wireless-redox,coldboot-diagnostic; then
+        echo 'Diagnostic identity on production DT' >&2
+        exit 1
+    fi
+fi
 echo "Wave 7 $mode bootargs-append verified"
