@@ -3,11 +3,151 @@
 import copy
 import json
 import runpy
+import subprocess
 from pathlib import Path
 import tempfile
 
 helpers = runpy.run_path(str(Path(__file__).with_name('audit-kernel-module-closure.py')))
 audit, audit_inventory = helpers['audit'], helpers['audit_inventory']
+
+
+def test_linked_kernel():
+    """Link real ARM64 export records, then qualify the actual image bytes."""
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        source = root/'kernel.s'
+        source.write_text(r"""
+.section .text,"ax"
+.globl _text
+_text:
+ret
+.section __ksymtab,"a"
+.balign 4
+.long _text - .
+.long public - .
+.long empty - .
+.section __ksymtab_gpl,"a"
+.balign 4
+.long _text - .
+.long restricted - .
+.long namespace - .
+.section __ksymtab_strings,"aMS",%progbits,1
+public: .asciz "public"
+restricted: .asciz "restricted"
+empty: .asciz ""
+namespace: .asciz "TEST"
+""")
+        linker = root/'kernel.ld'
+        linker.write_text("""
+ENTRY(_text)
+SECTIONS {
+    . = 0x10000;
+    .text : { *(.text) }
+    __ksymtab : {
+        __start___ksymtab = .;
+        *(__ksymtab)
+        __stop___ksymtab = .;
+    }
+    __ksymtab_gpl : {
+        __start___ksymtab_gpl = .;
+        *(__ksymtab_gpl)
+        __stop___ksymtab_gpl = .;
+    }
+    __ksymtab_strings : { *(__ksymtab_strings) }
+}
+""")
+        original_source = source.read_text()
+
+        def link_variant(stem, text):
+            elf, binary, obj = root/stem, root/(stem+'.bin'), root/(stem+'.o')
+            source.write_text(text)
+            subprocess.run(['llvm-mc', '-triple=aarch64', '-filetype=obj',
+                            '-o', obj, source], check=True)
+            subprocess.run(['ld.lld', '-T', linker, '-o', elf, obj], check=True)
+            subprocess.run(['llvm-objcopy', '-O', 'binary', elf, binary], check=True)
+            return elf, binary
+
+        elf, binary = link_variant('normal', original_source)
+        symvers = root/'Module.symvers'
+        correct = ('0x00000000\tpublic\tvmlinux\tEXPORT_SYMBOL\n'
+                   '0x00000000\trestricted\tvmlinux\tEXPORT_SYMBOL_GPL\tTEST\n')
+        symvers.write_text(correct)
+        verify = helpers['verify_linked_images']
+
+        def reject(reason, call, *args):
+            try:
+                call(*args)
+            except ValueError as exc:
+                assert reason in str(exc), exc
+            else:
+                raise AssertionError(f'accepted {reason}')
+
+        for stale in (correct.replace('TEST', 'OTHER'),
+                      correct.replace('EXPORT_SYMBOL_GPL', 'EXPORT_SYMBOL'),
+                      correct.splitlines()[0] + '\n',
+                      correct + '0x00000000\textra\tvmlinux\tEXPORT_SYMBOL\n'):
+            symvers.write_text(stale)
+            reject('linked kernel exports differ from Module.symvers',
+                   verify, symvers, [(elf, binary)])
+        symvers.write_text(correct)
+        original = binary.read_bytes()
+        binary.write_bytes(original.replace(b'TEST\0', b'FAIL\0'))
+        reject('linked export section differs from boot image',
+               verify, symvers, [(elf, binary)])
+        binary.write_bytes(original[:-1])
+        reject('linked export section outside kernel image',
+               verify, symvers, [(elf, binary)])
+        binary.write_bytes(original)
+        # Re-link with an invalid name displacement; both ELF and image
+        # agree, but the encoded table is not consumable by the loader.
+        invalid = link_variant('invalid', original_source.replace(
+            '.long public - .', '.long 0x7fffffff'))
+        reject('linked export string outside section', verify, symvers, [invalid])
+
+        # The same real ARM64 module must load against both kernel export
+        # sets. An unrelated RAM export is harmless; losing a required
+        # export or changing its namespace must fail the loader audit.
+        modules = root/'modules'
+        modules.mkdir()
+        source.write_text(r"""
+.section .text,"ax"
+.globl init_module
+init_module:
+bl public
+bl restricted
+ret
+.section .modinfo,"a"
+.asciz "name=consumer"
+.asciz "vermagic=6.18.64 SMP"
+.asciz "license=GPL"
+.asciz "import_ns=TEST"
+""")
+        subprocess.run(['llvm-mc', '-triple=aarch64', '-filetype=obj',
+                        '-o', modules/'consumer.ko', source], check=True)
+        extra = link_variant('extra', original_source + r"""
+.section __ksymtab_strings,"aMS",%progbits,1
+extra: .asciz "unused"
+.section __ksymtab,"a"
+.long _text - .
+.long extra - .
+.long empty - .
+""")
+        missing = link_variant('missing', original_source.replace(
+            'public: .asciz "public"', 'public: .asciz "other"'))
+        namespace = link_variant('namespace', original_source.replace(
+            'namespace: .asciz "TEST"', 'namespace: .asciz "OTHER"'))
+
+        def run(builtin):
+            return audit_inventory(modules, symvers, 'llvm-nm', '6.18.64',
+                                   '6.18.64 SMP', {'consumer.ko'}, set(), builtin)
+
+        variants = helpers['audit_linked_variants']
+        result = variants(run, symvers, [(elf, binary), extra])
+        assert [x['builtin_exports'] for x in result['linked_kernels']] == [2, 3]
+        assert all(x['verified_modules'] == 1 for x in result['linked_kernels'])
+        assert not result['linked_kernels'][1]['matches_module_symvers']
+        reject('unresolved consumer', variants, run, symvers, [(elf, binary), missing])
+        reject('missing namespace OTHER', variants, run, symvers, [(elf, binary), namespace])
 
 
 def test_exports():
@@ -174,5 +314,6 @@ def test():
 
 
 if __name__=='__main__':
+    test_linked_kernel()
     test_exports()
     test()
