@@ -15,6 +15,10 @@ typedef uint64_t dma_addr_t;
 #define U32_MAX UINT32_MAX
 #define EPROBE_DEFER 517
 #define GFP_KERNEL 0
+#define GFP_DMA32 1
+#define __GFP_ZERO 2
+#define DMA_BIDIRECTIONAL 0
+#define DMA_MAPPING_ERROR UINT64_MAX
 #define DL_FLAG_AUTOREMOVE_CONSUMER 1
 #define EXPORT_SYMBOL_GPL(name)
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
@@ -87,20 +91,73 @@ static void dma_free_coherent(struct device *d, size_t bytes, void *p, dma_addr_
 	assert(allocations[live-1].cpu == p && allocations[live-1].bytes == bytes && allocations[live-1].address == address);
 	live--; frees++; free(p);
 }
+struct page { unsigned id, order, maps; unsigned char *ram; };
+static unsigned page_attempts, pages_live, page_frees, map_attempts, maps_live, unmaps;
+static int fail_page = -1, fail_map = -1, bad_map = -1;
+static dma_addr_t bad_shared_address;
+static unsigned get_order(size_t bytes)
+{
+	unsigned order = 0;
+	while (((size_t)4096 << order) < bytes) order++;
+	return order;
+}
+static struct page *alloc_pages(unsigned flags, unsigned order)
+{
+	assert(flags == (GFP_KERNEL | GFP_DMA32 | __GFP_ZERO));
+	unsigned i = page_attempts++;
+	if ((int)i == fail_page) return NULL;
+	struct page *p = calloc(1, sizeof(*p)); assert(p);
+	p->id = i; p->order = order; p->ram = calloc(1, (size_t)4096 << order); assert(p->ram);
+	pages_live++;
+	return p;
+}
+static void __free_pages(struct page *p, unsigned order)
+{
+	assert(p && p->order == order && !p->maps && pages_live);
+	pages_live--; page_frees++; free(p->ram); free(p);
+}
+static struct { struct device *dev; struct page *page; dma_addr_t addr; size_t bytes; } mappings[4];
+static dma_addr_t dma_map_page_no_bounce(struct device *d, struct page *p, size_t offset, size_t bytes, int direction)
+{
+	assert(d && p && !offset && direction == DMA_BIDIRECTIONAL);
+	assert(bytes <= ((size_t)4096 << p->order));
+	for (size_t i = 0; i < bytes; i++) assert(!p->ram[i]);
+	unsigned i = map_attempts++;
+	if ((int)i == fail_map) return DMA_MAPPING_ERROR;
+	assert(maps_live < ARRAY_SIZE(mappings));
+	assert((p->maps == 0) == (d == &supplier));
+	dma_addr_t addr = (int)i == bad_map ? bad_shared_address : 0x10000000 + p->id * 0x200000;
+	mappings[maps_live++] = (typeof(mappings[0])) { d, p, addr, bytes };
+	p->maps++;
+	return addr;
+}
+static int dma_mapping_error(struct device *d, dma_addr_t addr) { return addr == DMA_MAPPING_ERROR; }
+static void dma_unmap_page(struct device *d, dma_addr_t addr, size_t bytes, int direction)
+{
+	assert(maps_live && direction == DMA_BIDIRECTIONAL);
+	const typeof(mappings[0]) *m = &mappings[maps_live - 1];
+	assert(m->dev == d && m->addr == addr && m->bytes == bytes && m->page->maps);
+	m->page->maps--; maps_live--; unmaps++;
+}
 /* IMPLEMENTATION */
-static void reset_dma(void) { assert(!live); attempts = frees = 0; fail_at = bad_at = -1; }
+static void reset_dma(void)
+{
+	assert(!live && !pages_live && !maps_live);
+	attempts = frees = page_attempts = page_frees = map_attempts = unmaps = 0;
+	fail_at = bad_at = fail_page = fail_map = bad_map = -1;
+}
 static void expect_failure(struct qcom_ppe_ds_lease *lease, struct qcom_ppe_ds_counts counts, int error)
 {
-	struct qcom_ppe_ds_local_rings out, original;
+	struct qcom_ppe_ds_rings out, original;
 	memset(&out, 0xaa, sizeof(out)); original = out;
 	assert(qcom_ppe_ds_prepare(lease, &counts, &out) == error);
-	assert(!memcmp(&out, &original, sizeof(out)) && !live);
+	assert(!memcmp(&out, &original, sizeof(out)) && !live && !pages_live && !maps_live);
 }
 int main(void)
 {
 	struct device a = {0}, b = {0}, foreign = { .bound = true };
 	const struct qcom_ppe_ds_counts counts = { 1024, 512, 256, 128 };
-	struct qcom_ppe_ds_local_rings out;
+	struct qcom_ppe_ds_rings out;
 	assert(devm_qcom_ppe_ds_get(&a, &supplier, 0) == ERR_PTR(-ENODEV));
 	edma_ds_publish(&context);
 	assert(devm_qcom_ppe_ds_get(&a, &foreign, 0) == ERR_PTR(-ENODEV));
@@ -144,7 +201,32 @@ int main(void)
 			expect_failure(lease, counts, -ERANGE); assert(frees == (unsigned)i + 1);
 		}
 	}
+	for (int i = 0; i < 2; i++) {
+		reset_dma(); fail_page = i;
+		expect_failure(lease, counts, -ENOMEM);
+		assert(frees == 4 && page_frees == (unsigned)i && unmaps == (unsigned)i * 2);
+	}
+	for (int i = 0; i < 4; i++) {
+		reset_dma(); fail_map = i;
+		expect_failure(lease, counts, -EIO);
+		assert(frees == 4 && page_frees == (unsigned)i / 2 + 1 && unmaps == (unsigned)i);
+		reset_dma(); bad_map = i; bad_shared_address = 0x100000001ULL;
+		expect_failure(lease, counts, i % 2 ? -EXDEV : -ERANGE);
+		assert(frees == 4 && page_frees == (unsigned)i / 2 + 1 && unmaps == (unsigned)i + 1);
+	}
+	reset_dma(); bad_map = 1; bad_shared_address = 0x18000000;
+	expect_failure(lease, counts, -EXDEV);
+	assert(frees == 4 && page_frees == 1 && unmaps == 2);
 	reset_dma(); assert(!qcom_ppe_ds_prepare(lease, &counts, &out));
+	assert(pages_live == 2 && maps_live == 4);
+	assert(out.shared[QCOM_PPE_DS_REO_TO_PPE].entries == counts.reo);
+	assert(out.shared[QCOM_PPE_DS_REO_TO_PPE].bytes == counts.reo * 32);
+	assert(out.shared[QCOM_PPE_DS_REO_TO_PPE].address == mappings[0].addr);
+	assert(mappings[0].page == mappings[1].page);
+	assert(out.shared[QCOM_PPE_DS_PPE_TO_TCL].entries == counts.tcl);
+	assert(out.shared[QCOM_PPE_DS_PPE_TO_TCL].bytes == counts.tcl * 32);
+	assert(out.shared[QCOM_PPE_DS_PPE_TO_TCL].address == mappings[2].addr);
+	assert(mappings[2].page == mappings[3].page && mappings[0].page != mappings[2].page);
 	const u32 sizes[] = {4096, 2048, 16384, 32768}, entries[] = {256,128,512,1024};
 	for (unsigned i = 0; i < 4; i++) {
 		assert(out.arrays[i].bytes == sizes[i] && out.arrays[i].entries == entries[i]);
@@ -152,11 +234,11 @@ int main(void)
 		for (unsigned j = 0; j < sizes[i]; j++) assert(((unsigned char *)allocations[i].cpu)[j] == 0);
 	}
 	assert(qcom_ppe_ds_prepare(lease, &counts, &out) == -EBUSY && attempts == 4);
-	qcom_ppe_ds_unprepare(lease); assert(frees == 4 && !live);
-	qcom_ppe_ds_unprepare(lease); assert(frees == 4);
+	qcom_ppe_ds_unprepare(lease); assert(frees == 4 && !live && !pages_live && !maps_live && page_frees == 2 && unmaps == 4);
+	qcom_ppe_ds_unprepare(lease); assert(frees == 4 && page_frees == 2 && unmaps == 4);
 	assert(devm_qcom_ppe_ds_get(&a, &supplier, 0) == ERR_PTR(-EBUSY));
 	reset_dma(); assert(!qcom_ppe_ds_prepare(lease, &counts, &out));
-	unbind(&a); assert(!live && frees == 4 && !context.ds_owner[0] && supplier.refs == 1);
+	unbind(&a); assert(!live && frees == 4 && !pages_live && !maps_live && page_frees == 2 && unmaps == 4 && !context.ds_owner[0] && supplier.refs == 1);
 	lease = devm_qcom_ppe_ds_get(&a, &supplier, 0); assert(lease == a.resource);
 	unbind(&a); unbind(&b); assert(!supplier.refs);
 	edma_ds_unpublish(&context); assert(!edma_ds_provider);
