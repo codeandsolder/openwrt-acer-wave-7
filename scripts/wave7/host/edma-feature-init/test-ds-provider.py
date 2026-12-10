@@ -15,7 +15,7 @@ public = (ppe.parents[4] / 'include/linux/soc/qcom/ppe_ds.h').read_text()
 header = (ppe / 'edma_ds.h').read_text()
 definitions = public[public.index('struct qcom_ppe_ds_lease;'):public.index('/*\n * Acquire exactly')]
 definitions += header[header.index('#define EDMA_DS_MAX_NODES'):header.index('struct edma_context;')]
-for file, names in [('edma_rx.h', ['edma_rxfill_desc', 'edma_rxdesc_sec']), ('edma_tx.h', ['edma_txcmpl_desc', 'edma_txdesc_sec'])]:
+for file, names in [('edma_rx.h', ['edma_rxfill_desc', 'edma_rxdesc_sec', 'edma_rxdesc_pri']), ('edma_tx.h', ['edma_txcmpl_desc', 'edma_txdesc_sec', 'edma_txdesc_pri'])]:
     source = (ppe / file).read_text()
     for name in names:
         definitions += '\n' + re.search(r'^struct ' + name + r' \{.*?^\};', source, re.M | re.S)[0]
