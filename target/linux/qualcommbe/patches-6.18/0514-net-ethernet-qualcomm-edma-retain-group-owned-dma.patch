@@ -5,11 +5,12 @@ explicit ownership before any publication, retain DMA resources and
 provider module on abandoned unbind, and close the original domain
 against reassignment even after supplier reprobe. Scoped ring retirement
 retains the original group hold; full release joins every DMA owner.
+The original supplier publication assigns its own binding generation.
 
 ---
 --- a/include/linux/soc/qcom/ppe_ds.h
 +++ b/include/linux/soc/qcom/ppe_ds.h
-@@ -77,6 +77,26 @@
+@@ -77,10 +77,32 @@
  struct qcom_ppe_ds_lease *
  devm_qcom_ppe_ds_get(struct device *consumer, struct device *supplier, u32 node);
  
@@ -36,7 +37,13 @@ retains the original group hold; full release joins every DMA owner.
  /* Immutable borrowed data, valid until managed lease teardown. */
  const struct qcom_ppe_ds_resources *
  qcom_ppe_ds_resources(const struct qcom_ppe_ds_lease *lease);
-@@ -120,6 +140,7 @@
+ struct device *qcom_ppe_ds_dma_device(const struct qcom_ppe_ds_lease *lease);
++/* Nonrepeating original provider binding generation, common to all its nodes. */
++u64 qcom_ppe_ds_generation(const struct qcom_ppe_ds_lease *lease);
+ 
+ /*
+  * Allocate all four EDMA-local arrays and both shared primary rings
+@@ -120,6 +142,7 @@
  int qcom_ppe_ds_publish_refill(struct qcom_ppe_ds_lease *lease, u32 count);
  
  /* Restore inactive registration and release never-exposed arrays.
@@ -44,12 +51,31 @@ retains the original group hold; full release joins every DMA owner.
   * On failure retain the original allocations and node for retry.
   */
  int qcom_ppe_ds_unprepare(struct qcom_ppe_ds_lease *lease);
+--- a/drivers/net/ethernet/qualcomm/ppe/edma.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma.h
+@@ -129,6 +129,7 @@
+  * @tx_requeue_stop: Tx requeue stop enabled or disabled
+  * @ds_layout: Validated inactive PPE direct-switch resource map
+  * @ds_error: Direct-switch resource admission error, if any
++ * @ds_generation: Original provider publication incarnation
+  * @ds_owner: Exclusive direct-switch node reservations
+  * @ds_poisoned: Inactive nodes with unrestored configuration after unbind
+  */
+@@ -149,6 +150,7 @@
+ 	bool tx_requeue_stop;
+ 	struct edma_ds_layout ds_layout;
+ 	int ds_error;
++	u64 ds_generation;
+ 	struct qcom_ppe_ds_lease *ds_owner[EDMA_DS_MAX_NODES];
+ 	bool ds_poisoned[EDMA_DS_MAX_NODES];
+ };
 --- a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
 +++ b/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
-@@ -300,6 +300,10 @@
+@@ -300,6 +300,11 @@
   */
  static DEFINE_MUTEX(edma_ds_provider_lock);
  static struct edma_context *edma_ds_provider;
++static u64 edma_ds_generation;
 +/* An abandoned group can have live DMA in the common EDMA domain.
 + * Its module reference keeps this quarantine across supplier reprobe.
 + */
@@ -57,7 +83,12 @@ retains the original group hold; full release joins every DMA owner.
  
  struct edma_ds_array {
  	struct qcom_ppe_ds_dma_array geometry;
-@@ -335,6 +339,8 @@
+@@ -331,10 +336,13 @@
+ 	struct device *supplier;
+ 	struct edma_context *context;
+ 	u32 node;
++	u64 generation;
+ 	struct qcom_ppe_ds_resources resources;
  	struct mutex lock;
  	struct edma_ds_array arrays[QCOM_PPE_DS_ARRAY_COUNT];
  	struct edma_ds_shared shared[QCOM_PPE_DS_SHARED_COUNT];
@@ -66,7 +97,27 @@ retains the original group hold; full release joins every DMA owner.
  	bool prepared;
  	bool registered;
  	u32 reg_count;
-@@ -372,6 +378,8 @@
+@@ -349,8 +357,18 @@
+ void edma_ds_publish(struct edma_context *ctx)
+ {
+ 	mutex_lock(&edma_ds_provider_lock);
+-	if (!WARN_ON(edma_ds_provider))
++	if (!WARN_ON(edma_ds_provider)) {
++		/* A new supplier binding never inherits the preceding generation.
++		 * Module unload requires all group holds to have been released.
++		 */
++		if (edma_ds_generation == U64_MAX) {
++			ctx->ds_generation = 0;
++			ctx->ds_error = -EOVERFLOW;
++		} else {
++			ctx->ds_generation = ++edma_ds_generation;
++		}
+ 		edma_ds_provider = ctx;
++	}
+ 	mutex_unlock(&edma_ds_provider_lock);
+ }
+ 
+@@ -372,6 +390,8 @@
  static int edma_ds_claim_node(struct edma_context *ctx, u32 node,
  			      struct qcom_ppe_ds_lease *lease)
  {
@@ -75,7 +126,7 @@ retains the original group hold; full release joins every DMA owner.
  	if (ctx->ds_error)
  		return ctx->ds_error;
  	if (!lease || node >= EDMA_DS_MAX_NODES || node >= ctx->ds_layout.count)
-@@ -805,6 +813,10 @@
+@@ -805,6 +825,10 @@
  		return -EINVAL;
  	mutex_lock(&lease->lock);
  	mutex_lock(&edma_ds_provider_lock);
@@ -86,7 +137,7 @@ retains the original group hold; full release joins every DMA owner.
  	if (!lease->prepared || lease->reg_dirty) {
  		ret = -EBUSY;
  		goto out;
-@@ -860,7 +872,8 @@
+@@ -860,7 +884,8 @@
  	if (!space)
  		return -EINVAL;
  	mutex_lock(&lease->lock);
@@ -96,7 +147,7 @@ retains the original group hold; full release joins every DMA owner.
  		goto out;
  	entries = lease->arrays[QCOM_PPE_DS_FILL].geometry.entries;
  	ret = edma_ds_read(lease, EDMA_REG_RXFILL_PROD_IDX(f), &prod);
-@@ -885,6 +898,7 @@
+@@ -885,6 +910,7 @@
  fault:
  	lease->registered = false;
  out:
@@ -104,7 +155,7 @@ retains the original group hold; full release joins every DMA owner.
  	mutex_unlock(&lease->lock);
  	return ret;
  }
-@@ -905,7 +919,8 @@
+@@ -905,7 +931,8 @@
  	    words[0] > U32_MAX - (length - 1))
  		return -EINVAL;
  	mutex_lock(&lease->lock);
@@ -114,7 +165,7 @@ retains the original group hold; full release joins every DMA owner.
  		ret = -EBUSY;
  		goto out;
  	}
-@@ -920,6 +935,7 @@
+@@ -920,6 +947,7 @@
  	lease->refill_staged++;
  	ret = 0;
  out:
@@ -122,7 +173,7 @@ retains the original group hold; full release joins every DMA owner.
  	mutex_unlock(&lease->lock);
  	return ret;
  }
-@@ -935,7 +951,8 @@
+@@ -935,7 +963,8 @@
  	int ret = -EINVAL;
  
  	mutex_lock(&lease->lock);
@@ -132,7 +183,7 @@ retains the original group hold; full release joins every DMA owner.
  		ret = -EBUSY;
  		goto out;
  	}
-@@ -957,6 +974,7 @@
+@@ -957,6 +986,7 @@
  	lease->refill_staged = 0;
  	lease->refill_space = 0;
  out:
@@ -140,7 +191,7 @@ retains the original group hold; full release joins every DMA owner.
  	mutex_unlock(&lease->lock);
  	return ret;
  }
-@@ -969,51 +987,144 @@
+@@ -969,51 +999,144 @@
  	lease->prepared = false;
  }
  
@@ -302,7 +353,7 @@ retains the original group hold; full release joins every DMA owner.
  	struct edma_context *ctx;
  	const struct qcom_ppe_ds_resources *resources;
  	int ret;
-@@ -1021,9 +1132,14 @@
+@@ -1021,9 +1144,14 @@
  	if (!consumer || !supplier || consumer == supplier)
  		return ERR_PTR(-EINVAL);
  
@@ -319,7 +370,7 @@ retains the original group hold; full release joins every DMA owner.
  	mutex_init(&lease->lock);
  
  	/* Never block on the supplier's device lock while holding the
-@@ -1057,7 +1173,7 @@
+@@ -1057,10 +1185,11 @@
  	}
  
  	resources = &ctx->ds_layout.nodes[node];
@@ -328,7 +379,11 @@ retains the original group hold; full release joins every DMA owner.
  	lease->supplier = get_device(supplier);
  	lease->context = ctx;
  	lease->node = node;
-@@ -1068,7 +1184,8 @@
++	lease->generation = ctx->ds_generation;
+ 	lease->resources = *resources;
+ 	mutex_unlock(&edma_ds_provider_lock);
+ 	device_unlock(supplier);
+@@ -1068,7 +1197,8 @@
  	/* Storage was allocated before installing the device link. The
  	 * final devres insertion cannot fail and no orphan link is needed.
  	 */
@@ -338,7 +393,7 @@ retains the original group hold; full release joins every DMA owner.
  	return lease;
  
  unlock_provider:
-@@ -1076,7 +1193,8 @@
+@@ -1076,7 +1206,8 @@
  unlock_device:
  	device_unlock(supplier);
  free:
@@ -348,7 +403,20 @@ retains the original group hold; full release joins every DMA owner.
  	return ERR_PTR(ret);
  }
  EXPORT_SYMBOL_GPL(devm_qcom_ppe_ds_get);
-@@ -1107,6 +1225,11 @@
+@@ -1093,6 +1224,12 @@
+ 	return lease->supplier;
+ }
+ EXPORT_SYMBOL_GPL(qcom_ppe_ds_dma_device);
++
++u64 qcom_ppe_ds_generation(const struct qcom_ppe_ds_lease *lease)
++{
++	return lease->generation;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_generation);
+ 
+ int qcom_ppe_ds_prepare(struct qcom_ppe_ds_lease *lease,
+ 		      const struct qcom_ppe_ds_counts *counts,
+@@ -1107,6 +1244,11 @@
  		return -EINVAL;
  
  	mutex_lock(&lease->lock);
@@ -360,7 +428,7 @@ retains the original group hold; full release joins every DMA owner.
  	if (lease->prepared) {
  		ret = -EBUSY;
  		goto out;
-@@ -1129,6 +1252,7 @@
+@@ -1129,6 +1271,7 @@
  		rings->shared[i] = shared[i].geometry;
  	lease->prepared = true;
  out:
