@@ -21,6 +21,11 @@ PKG_INSTALL:=1
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/meson.mk
 
+# The cross linker cannot use the build-time executable RUNPATH to find
+# indirect DT_NEEDED libraries. Search the not-yet-installed Meson libraries
+# at link time only; do not embed these build paths in the target binaries.
+TARGET_LDFLAGS += $(foreach lib,blkid uuid mount fdisk smartcols,-Wl$(comma)-rpath-link$(comma)$(MESON_BUILD_DIR)/lib$(lib))
+
 define Package/util-linux/Default
   SECTION:=utils
   CATEGORY:=Utilities
