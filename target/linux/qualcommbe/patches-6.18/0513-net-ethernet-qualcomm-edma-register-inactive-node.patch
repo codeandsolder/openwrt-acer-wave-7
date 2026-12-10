@@ -1,0 +1,585 @@
+Subject: [PATCH] net: ethernet: qualcomm: register inactive direct-switch rings
+
+Program only the exclusively leased empty rings and their packed mapping
+fields, preserving all other owners. Verify each register update and
+restore the original values before freeing the never-exposed arrays.
+Stage and publish bounded RXFILL prefixes through the original coherent
+array and producer cursor. No producer or interrupt activation.
+
+---
+--- a/include/linux/soc/qcom/ppe_ds.h
++++ b/include/linux/soc/qcom/ppe_ds.h
+@@ -59,6 +59,14 @@
+ 	struct qcom_ppe_ds_dma_array shared[QCOM_PPE_DS_SHARED_COUNT];
+ };
+ 
++/* Original hardware index units (entries, not WLAN SRNG words). */
++struct qcom_ppe_ds_indices {
++	u32 tcl_head;
++	u32 reo_tail;
++	u32 refill_producer;
++	u32 completion_consumer;
++};
++
+ /*
+  * Acquire exactly the caller-selected node of the original PPE supplier.
+  * Call during consumer probe with its binding serialized. The device link
+@@ -87,7 +95,33 @@
+ 		      const struct qcom_ppe_ds_counts *counts,
+ 		      struct qcom_ppe_ds_rings *rings);
+ 
+-/* Release never-exposed arrays; retains the exclusive node reservation. */
+-void qcom_ppe_ds_unprepare(struct qcom_ppe_ds_lease *lease);
++/*
++ * Register the prepared arrays in an inactive, empty EDMA node. Install
++ * the leased queue/ring mappings and retain their previous values.
++ * Neither hardware engine nor any IRQ may be enabled in this phase.
++ * The consumer must not publish the arrays to WLAN hardware yet.
++ * Initial indices are returned only after all register readbacks pass.
++ * A failed rollback is retained for unprepare to retry.
++ */
++int qcom_ppe_ds_register(struct qcom_ppe_ds_lease *lease,
++			 struct qcom_ppe_ds_indices *indices);
++
++/*
++ * Prepare one contiguous logical prefix in the original EDMA RXFILL ring.
++ * These operations are serialized by the consumer, in sleepable context.
++ * The provider owns its actual coherent descriptors and producer cursor.
++ * The consumer retains each original dual-mapped packet before staging.
++ * No entry is exposed to an enabled engine by these inactive APIs.
++ */
++int qcom_ppe_ds_refill_space(struct qcom_ppe_ds_lease *lease, u32 maximum,
++			     u32 *space);
++int qcom_ppe_ds_stage_refill(struct qcom_ppe_ds_lease *lease, u32 offset,
++			     const u32 words[4]);
++int qcom_ppe_ds_publish_refill(struct qcom_ppe_ds_lease *lease, u32 count);
++
++/* Restore inactive registration and release never-exposed arrays.
++ * On failure retain the original allocations and node for retry.
++ */
++int qcom_ppe_ds_unprepare(struct qcom_ppe_ds_lease *lease);
+ 
+ #endif
+--- a/drivers/net/ethernet/qualcomm/ppe/edma.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma.h
+@@ -130,6 +130,7 @@
+  * @ds_layout: Validated inactive PPE direct-switch resource map
+  * @ds_error: Direct-switch resource admission error, if any
+  * @ds_owner: Exclusive direct-switch node reservations
++ * @ds_poisoned: Inactive nodes with unrestored configuration after unbind
+  */
+ struct edma_context {
+ 	struct net_device **netdev_arr;
+@@ -149,6 +150,7 @@
+ 	struct edma_ds_layout ds_layout;
+ 	int ds_error;
+ 	struct qcom_ppe_ds_lease *ds_owner[EDMA_DS_MAX_NODES];
++	bool ds_poisoned[EDMA_DS_MAX_NODES];
+ };
+ 
+ /* Global EDMA context. */
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
+@@ -314,6 +314,18 @@
+ 	bool consumer_mapped;
+ };
+ 
++/* Four ring configurations, two packed ring maps and two queue maps.
++ * At most one field per queue in either table; merge adjacent fields.
++ * Storage lives in the lease, never on a kernel stack.
++ */
++#define EDMA_DS_REG_MAX (24 + DIV_ROUND_UP(PPE_QUEUE_ID_MAX, 4) + \
++			 DIV_ROUND_UP(PPE_QUEUE_ID_MAX, 32))
++#define EDMA_DS_QID2RID(q) (0xb9000 + 4 * (q))
++
++struct edma_ds_change {
++	u32 reg, mask, value, old;
++};
++
+ struct qcom_ppe_ds_lease {
+ 	struct device *consumer;
+ 	struct device *supplier;
+@@ -324,6 +336,14 @@
+ 	struct edma_ds_array arrays[QCOM_PPE_DS_ARRAY_COUNT];
+ 	struct edma_ds_shared shared[QCOM_PPE_DS_SHARED_COUNT];
+ 	bool prepared;
++	bool registered;
++	u32 reg_count;
++	u32 reg_dirty;
++	u32 refill_cursor;
++	u32 refill_consumer;
++	u32 refill_space;
++	u32 refill_staged;
++	struct edma_ds_change changes[EDMA_DS_REG_MAX];
+ };
+ 
+ void edma_ds_publish(struct edma_context *ctx)
+@@ -356,6 +376,8 @@
+ 		return ctx->ds_error;
+ 	if (!lease || node >= EDMA_DS_MAX_NODES || node >= ctx->ds_layout.count)
+ 		return -ENODEV;
++	if (ctx->ds_poisoned[node])
++		return -EIO;
+ 	if (ctx->ds_owner[node])
+ 		return -EBUSY;
+ 
+@@ -538,26 +560,452 @@
+ 	return ret;
+ }
+ 
+-void qcom_ppe_ds_unprepare(struct qcom_ppe_ds_lease *lease)
+-{
++/* The provider lock serializes all node registration transactions.
++ * Per-register masked updates preserve ordinary and partner ring fields.
++ */
++static int edma_ds_change(struct qcom_ppe_ds_lease *lease, u32 reg,
++			  u32 mask, u32 value)
++{
++	struct edma_ds_change *change;
++	u32 i;
++
++	if (!mask || (value & ~mask))
++		return -EINVAL;
++	for (i = 0; i < lease->reg_count; i++) {
++		change = &lease->changes[i];
++		if (change->reg != reg)
++			continue;
++		if (change->mask & mask)
++			return -EINVAL;
++		change->mask |= mask;
++		change->value |= value;
++		return 0;
++	}
++	if (lease->reg_count == ARRAY_SIZE(lease->changes))
++		return -E2BIG;
++	change = &lease->changes[lease->reg_count++];
++	*change = (struct edma_ds_change) { .reg = reg, .mask = mask, .value = value };
++	return 0;
++}
++
++static int edma_ds_field(struct qcom_ppe_ds_lease *lease, u32 reg,
++			 u32 mask, u32 shift, u32 value)
++{
++	if (value & ~mask)
++		return -ERANGE;
++	return edma_ds_change(lease, reg, mask << shift, value << shift);
++}
++
++static int edma_ds_read(struct qcom_ppe_ds_lease *lease, u32 reg, u32 *value)
++{
++	return regmap_read(lease->context->ppe_dev->regmap,
++			   EDMA_BASE_OFFSET + reg, value);
++}
++
++/* A disabled ring with stale pending entries is not a fresh allocation.
++ * Read both indices rather than resetting a hardware-owned pointer.
++ */
++static int edma_ds_empty(struct qcom_ppe_ds_lease *lease, u32 base_reg,
++			 u32 size_reg, u32 prod_reg, u32 cons_reg,
++			 u32 entries, u32 *index)
++{
++	u32 base, size, prod, cons;
++	int ret;
++
++	ret = edma_ds_read(lease, base_reg, &base);
++	if (ret)
++		return ret;
++	ret = edma_ds_read(lease, size_reg, &size);
++	if (ret)
++		return ret;
++	ret = edma_ds_read(lease, prod_reg, &prod);
++	if (ret)
++		return ret;
++	ret = edma_ds_read(lease, cons_reg, &cons);
++	if (ret)
++		return ret;
++	if (base || (size & U16_MAX) || (prod & U16_MAX) != (cons & U16_MAX) ||
++	    (prod & U16_MAX) >= entries)
++		return -EBUSY;
++	*index = prod & U16_MAX;
++	return 0;
++}
++
++static int edma_ds_disabled(struct qcom_ppe_ds_lease *lease, u32 reg)
++{
++	u32 value;
++	int ret = edma_ds_read(lease, reg, &value);
++
++	return ret ? ret : (value & 1 ? -EBUSY : 0);
++}
++
++/* No enable or disable command is written here. A fresh registration
++ * owns exactly the inactive rings admitted during original PPE probe.
++ */
++static int edma_ds_plan(struct qcom_ppe_ds_lease *lease,
++		       struct qcom_ppe_ds_indices *indices)
++{
++	const struct qcom_ppe_ds_resources *r = &lease->resources;
++	const struct edma_ds_array *a = lease->arrays;
++	const struct edma_ds_shared *s = lease->shared;
++	u32 f = r->rings[QCOM_PPE_DS_RXFILL], c = r->rings[QCOM_PPE_DS_TXCMPL];
++	u32 rx = r->rings[QCOM_PPE_DS_RXDESC], tx = r->rings[QCOM_PPE_DS_TXDESC];
++	u32 q, shift, unused, i;
++	int ret;
++	const struct { u32 reg, value; } rings[] = {
++		{ EDMA_REG_RXFILL_BA(f), a[QCOM_PPE_DS_FILL].geometry.address },
++		{ EDMA_REG_RXFILL_RING_SIZE(f), a[QCOM_PPE_DS_FILL].geometry.entries },
++		{ EDMA_REG_TXCMPL_BA(c), a[QCOM_PPE_DS_COMPLETION].geometry.address },
++		{ EDMA_REG_TXCMPL_RING_SIZE(c), a[QCOM_PPE_DS_COMPLETION].geometry.entries },
++		{ EDMA_REG_TXCMPL_CTRL(c), EDMA_TXCMPL_RETMODE_OPAQUE },
++		{ EDMA_REG_RXDESC_BA(rx), s[QCOM_PPE_DS_PPE_TO_TCL].geometry.address },
++		{ EDMA_REG_RXDESC_PREHEADER_BA(rx), a[QCOM_PPE_DS_RX_PREHEADER].geometry.address },
++		{ EDMA_REG_RXDESC_RING_SIZE(rx), s[QCOM_PPE_DS_PPE_TO_TCL].geometry.entries },
++		{ EDMA_REG_TXDESC_BA(tx), s[QCOM_PPE_DS_REO_TO_PPE].geometry.address },
++		{ EDMA_REG_TXDESC_BA2(tx), a[QCOM_PPE_DS_TX_SECONDARY].geometry.address },
++		{ EDMA_REG_TXDESC_RING_SIZE(tx), s[QCOM_PPE_DS_REO_TO_PPE].geometry.entries },
++		{ EDMA_REG_TX_MOD_TIMER(c), EDMA_TX_MOD_TIMER },
++		{ EDMA_REG_TX_INT_CTRL(c), EDMA_TX_NE_INT_EN },
++		{ EDMA_REG_RX_MOD_TIMER(rx), EDMA_RX_MOD_TIMER_INIT },
++		{ EDMA_REG_RX_INT_CTRL(rx), EDMA_RX_NE_INT_EN },
++	};
++	const u32 masks[] = { EDMA_REG_RXFILL_INT_MASK(f),
++			     EDMA_REG_TX_INT_MASK(c), EDMA_REG_RXDESC_INT_MASK(rx) };
++
++	/* Validate the packed hardware field widths independently of DT. */
++	if (f >= 8 || c >= 32 || rx >= 30 || rx >= PPE_RING_Q_MAP_TBL_ENTRIES ||
++	    tx >= 32 || r->queue_start >= PPE_QUEUE_ID_MAX || !r->queue_count ||
++	    r->queue_count > PPE_QUEUE_ID_MAX - r->queue_start)
++		return -EINVAL;
++	ret = edma_ds_disabled(lease, EDMA_REG_RXFILL_RING_EN(f));
++	if (ret)
++		return ret;
++	ret = edma_ds_disabled(lease, EDMA_REG_RXDESC_CTRL(rx));
++	if (ret)
++		return ret;
++	ret = edma_ds_disabled(lease, EDMA_REG_TXDESC_CTRL(tx));
++	if (ret)
++		return ret;
++	ret = edma_ds_empty(lease, EDMA_REG_RXFILL_BA(f), EDMA_REG_RXFILL_RING_SIZE(f),
++			    EDMA_REG_RXFILL_PROD_IDX(f), EDMA_REG_RXFILL_CONS_IDX(f),
++			    a[QCOM_PPE_DS_FILL].geometry.entries, &indices->refill_producer);
++	if (ret)
++		return ret;
++	ret = edma_ds_empty(lease, EDMA_REG_TXCMPL_BA(c), EDMA_REG_TXCMPL_RING_SIZE(c),
++			    EDMA_REG_TXCMPL_PROD_IDX(c), EDMA_REG_TXCMPL_CONS_IDX(c),
++			    a[QCOM_PPE_DS_COMPLETION].geometry.entries, &indices->completion_consumer);
++	if (ret)
++		return ret;
++	ret = edma_ds_empty(lease, EDMA_REG_RXDESC_BA(rx), EDMA_REG_RXDESC_RING_SIZE(rx),
++			    EDMA_REG_RXDESC_PROD_IDX(rx), EDMA_REG_RXDESC_CONS_IDX(rx),
++			    s[QCOM_PPE_DS_PPE_TO_TCL].geometry.entries, &indices->tcl_head);
++	if (ret)
++		return ret;
++	ret = edma_ds_empty(lease, EDMA_REG_TXDESC_BA(tx), EDMA_REG_TXDESC_RING_SIZE(tx),
++			    EDMA_REG_TXDESC_PROD_IDX(tx), EDMA_REG_TXDESC_CONS_IDX(tx),
++			    s[QCOM_PPE_DS_REO_TO_PPE].geometry.entries, &indices->reo_tail);
++	if (ret)
++		return ret;
++	/* Secondary arrays must also be unprogrammed. */
++	ret = edma_ds_read(lease, EDMA_REG_RXDESC_PREHEADER_BA(rx), &unused);
++	if (ret || unused)
++		return ret ?: -EBUSY;
++	ret = edma_ds_read(lease, EDMA_REG_TXDESC_BA2(tx), &unused);
++	if (ret || unused)
++		return ret ?: -EBUSY;
++
++	/* No interrupt has been requested yet. Reject a live mask rather
++	 * than silently changing the state of an existing producer.
++	 */
++	for (i = 0; i < ARRAY_SIZE(masks); i++) {
++		ret = edma_ds_read(lease, masks[i], &unused);
++		if (ret || unused)
++			return ret ?: -EBUSY;
++	}
++	for (i = 0; i < ARRAY_SIZE(rings); i++) {
++		ret = edma_ds_change(lease, EDMA_BASE_OFFSET + rings[i].reg,
++				     U32_MAX, rings[i].value);
++		if (ret)
++			return ret;
++	}
++	/* Retain the original writable producer field even though its
++	 * initial value is unchanged. Prefill later advances that field.
++	 */
++	ret = edma_ds_field(lease, EDMA_BASE_OFFSET + EDMA_REG_RXFILL_PROD_IDX(f),
++			    U16_MAX, 0, indices->refill_producer);
++	if (ret)
++		return ret;
++	/* TXDESC->TXCMPL and RXDESC->RXFILL use distinct packed fields. */
++	ret = edma_ds_field(lease, EDMA_BASE_OFFSET + EDMA_REG_TXDESC2CMPL_MAP_0_ADDR + 4 * (tx / 6),
++			    0x1f, 5 * (tx % 6), c);
++	if (ret)
++		return ret;
++	ret = edma_ds_field(lease, EDMA_BASE_OFFSET + EDMA_REG_RXDESC2FILL_MAP_0_ADDR + 4 * (rx / 10),
++			    7, 3 * (rx % 10), f);
++	if (ret)
++		return ret;
++	for (q = r->queue_start; q < r->queue_start + r->queue_count; q++) {
++		shift = 8 * (q % 4);
++		ret = edma_ds_field(lease, EDMA_BASE_OFFSET + EDMA_DS_QID2RID(q / 4),
++				    0xff, shift, rx);
++		if (ret)
++			return ret;
++		shift = q % 32;
++		ret = edma_ds_field(lease, PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * rx + 4 * (q / 32),
++				    1, shift, 1);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static int edma_ds_write_checked(struct qcom_ppe_ds_lease *lease,
++				 const struct edma_ds_change *change, u32 value)
++{
++	struct regmap *map = lease->context->ppe_dev->regmap;
++	u32 actual;
++	int ret;
++
++	ret = regmap_update_bits(map, change->reg, change->mask, value);
++	if (ret)
++		return ret;
++	ret = regmap_read(map, change->reg, &actual);
++	if (ret)
++		return ret;
++	return (actual & change->mask) == value ? 0 : -EIO;
++}
++
++static int edma_ds_restore(struct qcom_ppe_ds_lease *lease)
++{
++	int ret;
++
++	lease->registered = false;
++	while (lease->reg_dirty) {
++		const struct edma_ds_change *change = &lease->changes[lease->reg_dirty - 1];
++
++		ret = edma_ds_write_checked(lease, change, change->old);
++		if (ret)
++			return ret;
++		lease->reg_dirty--;
++	}
++	lease->reg_count = 0;
++	lease->refill_space = 0;
++	lease->refill_staged = 0;
++	return 0;
++}
++
++int qcom_ppe_ds_register(struct qcom_ppe_ds_lease *lease,
++			 struct qcom_ppe_ds_indices *indices)
++{
++	struct qcom_ppe_ds_indices initial;
++	u32 i, value;
++	int ret;
++
++	if (!indices)
++		return -EINVAL;
+ 	mutex_lock(&lease->lock);
+-	/* There is deliberately no hardware publication API yet. */
++	mutex_lock(&edma_ds_provider_lock);
++	if (!lease->prepared || lease->reg_dirty) {
++		ret = -EBUSY;
++		goto out;
++	}
++	lease->reg_count = 0;
++	ret = edma_ds_plan(lease, &initial);
++	if (ret)
++		goto out;
++	/* Snapshot every field before the first side effect. */
++	for (i = 0; i < lease->reg_count; i++) {
++		struct edma_ds_change *change = &lease->changes[i];
++
++		ret = regmap_read(lease->context->ppe_dev->regmap, change->reg, &value);
++		if (ret)
++			goto out;
++		change->old = value & change->mask;
++	}
++	for (i = 0; i < lease->reg_count; i++) {
++		const struct edma_ds_change *change = &lease->changes[i];
++
++		/* A failed write may have reached hardware. Retain its snapshot. */
++		lease->reg_dirty = i + 1;
++		ret = edma_ds_write_checked(lease, change, change->value);
++		if (ret) {
++			edma_ds_restore(lease);
++			goto out;
++		}
++	}
++	lease->refill_cursor = initial.refill_producer;
++	lease->refill_consumer = initial.refill_producer;
++	lease->refill_space = 0;
++	lease->refill_staged = 0;
++	lease->registered = true;
++	*indices = initial;
++out:
++	mutex_unlock(&edma_ds_provider_lock);
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_register);
++
++/* An inactive prefill transaction acquires actual ring space, stages a
++ * complete prefix in provider-owned coherent memory and publishes once.
++ * No caller-supplied cursor or ring pointer can alias another node.
++ */
++int qcom_ppe_ds_refill_space(struct qcom_ppe_ds_lease *lease, u32 maximum,
++			     u32 *space)
++{
++	u32 f = lease->resources.rings[QCOM_PPE_DS_RXFILL];
++	u32 entries, prod, cons, available;
++	int ret = -EBUSY;
++
++	if (!space)
++		return -EINVAL;
++	mutex_lock(&lease->lock);
++	if (!lease->registered || lease->refill_staged)
++		goto out;
++	entries = lease->arrays[QCOM_PPE_DS_FILL].geometry.entries;
++	ret = edma_ds_read(lease, EDMA_REG_RXFILL_PROD_IDX(f), &prod);
++	if (ret)
++		goto fault;
++	ret = edma_ds_read(lease, EDMA_REG_RXFILL_CONS_IDX(f), &cons);
++	if (ret)
++		goto fault;
++	prod &= U16_MAX;
++	cons &= U16_MAX;
++	/* Only this provider writes prod, and no consumer can advance while
++	 * registered but inactive. Never reinterpret an impossible cursor.
++	 */
++	if (prod != lease->refill_cursor || cons != lease->refill_consumer) {
++		ret = -EIO;
++		goto fault;
++	}
++	available = (cons - prod - 1) & (entries - 1);
++	lease->refill_space = min(maximum, available);
++	*space = lease->refill_space;
++	goto out;
++fault:
++	lease->registered = false;
++out:
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_refill_space);
++
++int qcom_ppe_ds_stage_refill(struct qcom_ppe_ds_lease *lease, u32 offset,
++			     const u32 words[4])
++{
++	const struct edma_ds_array *fill = &lease->arrays[QCOM_PPE_DS_FILL];
++	struct edma_rxfill_desc *ring;
++	u32 length, index;
++	int ret = -EINVAL;
++
++	if (!words)
++		return -EINVAL;
++	length = words[1] >> 16;
++	if (!length || (words[1] & U16_MAX) || words[2] >= (1U << 20) || words[3] ||
++	    words[0] > U32_MAX - (length - 1))
++		return -EINVAL;
++	mutex_lock(&lease->lock);
++	if (!lease->registered) {
++		ret = -EBUSY;
++		goto out;
++	}
++	if (offset != lease->refill_staged || offset >= lease->refill_space)
++		goto out;
++	index = (lease->refill_cursor + offset) & (fill->geometry.entries - 1);
++	ring = fill->cpu;
++	ring[index].word0 = cpu_to_le32(words[0]);
++	ring[index].word1 = cpu_to_le32(words[1]);
++	ring[index].word2 = cpu_to_le32(words[2]);
++	ring[index].word3 = 0;
++	lease->refill_staged++;
++	ret = 0;
++out:
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_stage_refill);
++
++int qcom_ppe_ds_publish_refill(struct qcom_ppe_ds_lease *lease, u32 count)
++{
++	u32 f = lease->resources.rings[QCOM_PPE_DS_RXFILL];
++	const struct edma_ds_change cursor = {
++		.reg = EDMA_BASE_OFFSET + EDMA_REG_RXFILL_PROD_IDX(f), .mask = U16_MAX,
++	};
++	u32 next;
++	int ret = -EINVAL;
++
++	mutex_lock(&lease->lock);
++	if (!lease->registered) {
++		ret = -EBUSY;
++		goto out;
++	}
++	if (!count || count != lease->refill_staged)
++		goto out;
++	next = (lease->refill_cursor + count) &
++	       (lease->arrays[QCOM_PPE_DS_FILL].geometry.entries - 1);
++	/* All coherent descriptor stores precede the producer doorbell. */
++	dma_wmb();
++	ret = edma_ds_write_checked(lease, &cursor, next);
++	if (ret) {
++		/* The doorbell may have reached hardware. Keep the allocation
++		 * and original register snapshot until explicit restoration.
++		 */
++		lease->registered = false;
++		goto out;
++	}
++	lease->refill_cursor = next;
++	lease->refill_staged = 0;
++	lease->refill_space = 0;
++out:
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_publish_refill);
++
++static void edma_ds_free_prepared(struct qcom_ppe_ds_lease *lease)
++{
+ 	edma_ds_free_shared(lease, lease->shared);
+ 	edma_ds_free_arrays(lease->supplier, lease->arrays);
+ 	lease->prepared = false;
++}
++
++int qcom_ppe_ds_unprepare(struct qcom_ppe_ds_lease *lease)
++{
++	int ret;
++
++	mutex_lock(&lease->lock);
++	mutex_lock(&edma_ds_provider_lock);
++	ret = edma_ds_restore(lease);
++	mutex_unlock(&edma_ds_provider_lock);
++	if (!ret)
++		edma_ds_free_prepared(lease);
+ 	mutex_unlock(&lease->lock);
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(qcom_ppe_ds_unprepare);
+ 
+ static void edma_ds_lease_release(struct device *consumer, void *data)
+ {
+ 	struct qcom_ppe_ds_lease *lease = data;
+-
+-	qcom_ppe_ds_unprepare(lease);
+-	/* Keep the node exclusively reserved through the last DMA free. */
++	int ret = qcom_ppe_ds_unprepare(lease);
++
++	/* No producer can have been started by this interface. On failed
++	 * inactive restoration, forbid reuse of the node until PPE reprobe;
++	 * freeing the never-exposed buffers cannot race an enabled ring.
++	 * A future activation interface must join both producers before this
++	 * managed release is allowed to run.
++	 */
+ 	mutex_lock(&edma_ds_provider_lock);
+-	if (!WARN_ON(edma_ds_provider != lease->context))
++	if (!WARN_ON(edma_ds_provider != lease->context)) {
++		if (ret) {
++			lease->context->ds_poisoned[lease->node] = true;
++			/* The unbind callback is exclusive. Keep the reservation
++			 * until even the last private mapping has been freed.
++			 */
++			edma_ds_free_prepared(lease);
++		}
+ 		WARN_ON(!edma_ds_release_node(lease->context, lease->node, lease));
++	}
+ 	mutex_unlock(&edma_ds_provider_lock);
+ 	put_device(lease->supplier);
+ }
