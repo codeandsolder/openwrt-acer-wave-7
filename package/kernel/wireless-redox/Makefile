@@ -100,7 +100,10 @@ define Build/Compile/Native
 	$(TOPDIR)/scripts/wave7/host/check-native-regdb-kernel.sh "$(LINUX_DIR)"
 	test -z "$(filter y m,$(CONFIG_PACKAGE_kmod-wireless-redox-qualification))"
 	test -f "$(PKG_BUILD_DIR)/kernel/production/ath12k/Kbuild" && test -f "$(PKG_BUILD_DIR)/kernel/production/ath12k/module.rs"
+	grep -Fxq 'CONFIG_FRAME_WARN=2048' "$(LINUX_DIR)/.config"
 	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/kernel/production/ath12k" modules
+	$(PKG_BUILD_DIR)/kernel/probe/check-stack.sh 2048 \
+		$(foreach object,module wireless_ieee80211 wireless_mac80211 wireless_cfg80211 wireless_ath12k,"$(PKG_BUILD_DIR)/kernel/production/ath12k/$(object).o")
 	test -s "$(PKG_BUILD_DIR)/kernel/production/ath12k/wireless_ath12k_native.ko"
 endef
 
