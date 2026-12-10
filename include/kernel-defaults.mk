@@ -170,17 +170,24 @@ define Kernel/CompileModules/Default
 	$(CP) $(LINUX_DIR)/.config $(LINUX_DIR)/.config.modules.save
 endef
 
-OBJCOPY_STRIP = -R .reginfo -R .notes -R .note -R .comment -R .mdebug -R .note.gnu.build-id
+OBJCOPY_STRIP = -R .reginfo $(if $(KERNEL_KEEP_NOTES),,-R .notes) -R .note -R .comment -R .mdebug -R .note.gnu.build-id
 
 # AMD64 shares the location with x86
 ifeq ($(LINUX_KARCH),x86_64)
 IMAGES_DIR:=../../x86/boot
 endif
 
+# The linked ELF can remain unchanged when image stripping policy changes.
+# Record the policy only after every output is successfully regenerated.
 # $1: image suffix
 # $2: Per Device Rootfs ID
 define Kernel/CopyImage
-	cmp -s $(LINUX_DIR)$(2)/vmlinux $(KERNEL_BUILD_DIR)/vmlinux$(1).debug$(2) || { \
+	cmp -s $(LINUX_DIR)$(2)/vmlinux $(KERNEL_BUILD_DIR)/vmlinux$(1).debug$(2) && \
+		printf '%s\n' '$(OBJCOPY_STRIP)' | cmp -s - $(KERNEL_BUILD_DIR)/vmlinux$(1).strip$(2) && \
+		test -s $(LINUX_KERNEL)$(1)$(2) && test -s $(KERNEL_BUILD_DIR)/vmlinux$(1).elf$(2) && \
+		$(foreach k,$(if $(KERNEL_IMAGES),$(KERNEL_IMAGES),$(filter-out vmlinux dtbs,$(KERNELNAME))),test -s $(KERNEL_BUILD_DIR)/$(k)$(1)$(2) &&) true || { \
+		set -e; \
+		rm -f $(KERNEL_BUILD_DIR)/vmlinux$(1).strip$(2); \
 		$(KERNEL_CROSS)objcopy -O binary $(OBJCOPY_STRIP) -S $(LINUX_DIR)$(2)/vmlinux $(LINUX_KERNEL)$(1)$(2); \
 		$(KERNEL_CROSS)objcopy $(OBJCOPY_STRIP) -S $(LINUX_DIR)$(2)/vmlinux $(KERNEL_BUILD_DIR)/vmlinux$(1).elf$(2); \
 		$(CP) $(LINUX_DIR)$(2)/vmlinux $(KERNEL_BUILD_DIR)/vmlinux$(1).debug$(2); \
@@ -188,6 +195,7 @@ define Kernel/CopyImage
 			$(if $(KERNEL_IMAGES),$(KERNEL_IMAGES),$(filter-out vmlinux dtbs,$(KERNELNAME))), \
 			$(CP) $(LINUX_DIR)$(2)/arch/$(LINUX_KARCH)/boot/$(IMAGES_DIR)/$(k) $(KERNEL_BUILD_DIR)/$(k)$(1)$(2); \
 		) \
+		printf '%s\n' '$(OBJCOPY_STRIP)' > $(KERNEL_BUILD_DIR)/vmlinux$(1).strip$(2); \
 	}
 endef
 

@@ -31,4 +31,5 @@ bash "$root/.github/workflows/scripts/test-wave7-firstboot-service.sh"
 bash "$root/.github/workflows/scripts/test-wave7-initramfs-failure.sh"
 bash "$root/.github/workflows/scripts/test-wave7-upgrade-identity.sh"
 bash "$root/.github/workflows/scripts/test-wave7-upgrade-overlay.sh"
+bash "$root/.github/workflows/scripts/test-wave7-runtime-build-id.sh"
 echo 'Wave 7 hardware-independent harness fixtures passed'
