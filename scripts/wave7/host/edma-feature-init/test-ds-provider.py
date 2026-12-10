@@ -26,6 +26,6 @@ out = args.output / 'fixture.c'
 out.write_text(fixture.replace('/* DEFINITIONS */', definitions).replace('/* IMPLEMENTATION */', implementation))
 obj = args.output / 'fixture.o'
 exe = args.output / 'fixture'
-subprocess.run(['/usr/local/libexec/sccache-client', '/usr/bin/cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-O2', '-c', str(out), '-o', str(obj)], check=True)
-subprocess.run(['/usr/bin/cc', str(obj), '-o', str(exe)], check=True)
+subprocess.run(['sccache', 'gcc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-O2', '-c', str(out), '-o', str(obj)], check=True)
+subprocess.run(['gcc', str(obj), '-o', str(exe)], check=True)
 subprocess.run([str(exe)], check=True)
