@@ -16,6 +16,7 @@ PKG_VENDOR_HASH:=$(WIRELESS_REDOX_SOURCE_HASH)
 PKG_HASH:=$(WIRELESS_REDOX_DFS_VENDOR_HASH)
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=LICENSE
+SCAN_DEPS=../../kernel/wireless-redox/source.mk
 PKG_FILE_DEPENDS:=$(TOPDIR)/package/kernel/wireless-redox/source.mk
 
 # This is a single small Rust executable, not a shared runtime consumer.

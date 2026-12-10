@@ -21,6 +21,7 @@ PKG_BUILD_PARALLEL:=1
 PKG_KEEP_BUILD_ID:=1
 NATIVE_GENL_PATCH:=$(TOPDIR)/target/linux/qualcommbe/patches-6.18/0508-netlink-native-family-dispatch-and-socket-cookie.patch
 WAVE7_FIRMWARE_PINS:=$(TOPDIR)/scripts/wave7
+SCAN_DEPS=source.mk
 PKG_FILE_DEPENDS:=$(TOPDIR)/package/kernel/wireless-redox/source.mk $(NATIVE_GENL_PATCH) $(WAVE7_FIRMWARE_PINS)/firmware.sha256 \
   $(WAVE7_FIRMWARE_PINS)/firmware-6ghz.sha256 $(WAVE7_FIRMWARE_PINS)/diagnostic-firmware.sha256 \
   $(WAVE7_FIRMWARE_PINS)/stage-firmware.sh \
