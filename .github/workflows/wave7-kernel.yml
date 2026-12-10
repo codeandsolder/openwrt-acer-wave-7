@@ -217,9 +217,9 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends ripgrep
           fi
-          if ! command -v llvm-objcopy >/dev/null || ! command -v llvm-nm >/dev/null; then
+          if ! command -v llvm-mc >/dev/null || ! command -v llvm-readobj >/dev/null || ! command -v llvm-nm >/dev/null || ! command -v llvm-objcopy >/dev/null || ! command -v ld.lld >/dev/null || ! command -v modinfo >/dev/null; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends llvm
+            sudo apt-get install -y --no-install-recommends llvm lld kmod
           fi
           command -v jq
           command -v rg

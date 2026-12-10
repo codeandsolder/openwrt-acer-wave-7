@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import struct
 from pathlib import Path
 import subprocess
 
@@ -54,6 +55,140 @@ def builtin_symbols(path):
                                   fields[4] if len(fields) == 5 else '')
     require(symbols, 'no built-in kernel symbols')
     return symbols
+
+
+def linked_builtin_symbols(path, image):
+    """Decode the actual linked ARM64 PREL32 export and namespace tables.
+
+    Module.symvers is build metadata, not necessarily the table the two
+    final boot kernels contain. Check the ELF sections against the actual
+    flat image bytes and the linker-defined export table boundaries.
+    """
+    args = ('llvm-readobj', '--elf-output-style=JSON')
+    elf, = json.loads(command(*args, '--sections', '--file-headers', path))
+    header = elf['ElfHeader']
+    require(header['Type'] in ('Executable (0x2)', 'SharedObject (0x3)') and
+            elf['FileSummary']['Arch'] == 'aarch64' and
+            header['Ident']['DataEncoding']['Name'] == 'LittleEndian',
+            f'not a linked little-endian ARM64 kernel: {path}')
+    names = {}
+    relevant = {'__ksymtab', '__ksymtab_gpl', '__ksymtab_strings'}
+    for item in elf['Sections']:
+        section = item['Section']
+        name = section['Name']['Name']
+        if name in relevant:
+            require(name not in names and section['Type']['Name'] == 'SHT_PROGBITS' and
+                    section['Flags']['Value'] & 2,
+                    f'invalid linked export section {name}: {path}')
+            names[name] = section
+    require('__ksymtab_strings' in names, f'linked export strings absent: {path}')
+
+    wanted = {'_text'} | {prefix + name for name in ('__ksymtab', '__ksymtab_gpl')
+                          for prefix in ('__start_', '__stop_')}
+    symbols = {}
+    for line in command('llvm-nm', '--defined-only', '--format=posix', path).splitlines():
+        fields = line.split()
+        if fields and fields[0] in wanted:
+            name = fields[0]
+            require(name not in symbols and len(fields) >= 3,
+                    f'invalid/duplicate linker symbol {name}: {path}')
+            symbols[name] = int(fields[2], 16)
+    require(symbols.keys() == wanted, f'missing linked export boundaries: {path}')
+
+    def section_bytes(section):
+        size = section['Size']
+        offset = section['Address'] - symbols['_text']
+        require(0 <= offset <= image.stat().st_size and
+                0 <= size <= image.stat().st_size - offset and
+                0 <= section['Offset'] <= path.stat().st_size and
+                size <= path.stat().st_size - section['Offset'],
+                f'linked export section outside kernel image: {path}')
+        with path.open('rb') as f:
+            f.seek(section['Offset'])
+            data = f.read(size)
+        with image.open('rb') as f:
+            f.seek(offset)
+            require(len(data) == size and f.read(size) == data,
+                    f'linked export section differs from boot image: {image}')
+        return data
+
+    strings = names['__ksymtab_strings']
+    data = section_bytes(strings)
+
+    def string_at(address):
+        offset = address - strings['Address']
+        require(0 <= offset < len(data), f'linked export string outside section: {path}')
+        end = data.find(b'\0', offset)
+        require(end >= 0, f'unterminated linked export string: {path}')
+        return data[offset:end].decode('ascii')
+
+    exports = {}
+    for name in ('__ksymtab', '__ksymtab_gpl'):
+        start, stop = (symbols[prefix + name] for prefix in ('__start_', '__stop_'))
+        section = names.get(name)
+        if section is None:
+            require(start == stop, f'linked export table absent: {path}')
+            continue
+        require(section['Address'] == start and section['Size'] == stop - start and
+                section['Size'] % 12 == 0,
+                f'invalid linked PREL32 table boundaries: {path}')
+        for index, (_, name_offset, namespace_offset) in enumerate(
+                struct.iter_unpack('<iii', section_bytes(section))):
+            address = start + index * 12
+            symbol = string_at(address + 4 + name_offset)
+            namespace = string_at(address + 8 + namespace_offset)
+            require(symbol and symbol not in exports,
+                    f'duplicate/empty linked export {symbol}: {path}')
+            exports[symbol] = ('vmlinux', name == '__ksymtab_gpl', namespace)
+    require(exports, f'empty linked kernel export table: {path}')
+    return exports
+
+
+def verify_linked_images(symvers, pairs):
+    expected = builtin_symbols(symvers)
+    linked = []
+    for index, (path, image) in enumerate(pairs):
+        actual = linked_builtin_symbols(path, image)
+        if index == 0:
+            # The first image is the normal package-build kernel. Its
+            # metadata must match the actual export table exactly.
+            missing = expected.keys() - actual.keys()
+            extra = actual.keys() - expected.keys()
+            changed = {name for name in expected.keys() & actual.keys()
+                       if expected[name] != actual[name]}
+            require(not (missing or extra or changed),
+                    f'linked kernel exports differ from Module.symvers: {path}; '
+                    f'missing={sorted(missing)[:20]} extra={sorted(extra)[:20]} '
+                    f'policy={sorted(changed)[:20]}')
+        linked.append((actual, dict(elf_sha256=digest(path), image_sha256=digest(image),
+                                   builtin_exports=len(actual),
+                                   matches_module_symvers=actual == expected)))
+    return linked
+
+
+def audit_linked_variants(audit_candidate, symvers, pairs):
+    if not pairs:
+        return audit_candidate(None)
+    linked = verify_linked_images(symvers, pairs)
+    # The RAM kernel may contain additional built-in exports, or other
+    # differences irrelevant to the installed modules. Use its actual
+    # loader policy rather than requiring identical metadata. Read and
+    # audit the module inventory again only for distinct export tables.
+    first, _ = linked[0]
+    result = audit_candidate(first)
+    verified = [first]
+    receipts = []
+    for actual, receipt in linked:
+        if actual not in verified:
+            alternate = audit_candidate(actual)
+            require({name: mod['sha256'] for name, mod in alternate['modules'].items()} ==
+                    {name: mod['sha256'] for name, mod in result['modules'].items()},
+                    'module inventory changed during linked kernel audit')
+            verified.append(actual)
+        receipt['verified_modules'] = result['module_count']
+        receipts.append(receipt)
+    result['linked_kernels'] = receipts
+    return result
 
 
 def module_exports(path):
@@ -142,9 +277,10 @@ def namespace_allowed(namespace, name, imported):
     return False
 
 
-def inspect_modules(new, kernel_symvers, nm, kernel):
+def inspect_modules(new, kernel_symvers, nm, kernel, builtin=None):
     """Prove dependency closure independently of any predecessor image."""
-    builtin = builtin_symbols(kernel_symvers)
+    if builtin is None:
+        builtin = builtin_symbols(kernel_symvers)
     provider = builtin.copy()
     modules = {}
     for filename, path in new.items():
@@ -212,23 +348,23 @@ def inspect_modules(new, kernel_symvers, nm, kernel):
                 module_count=len(modules), modules=modules)
 
 
-def audit_inventory(candidate, kernel_symvers, nm, kernel, vermagic, required, forbidden):
+def audit_inventory(candidate, kernel_symvers, nm, kernel, vermagic, required, forbidden, builtin=None):
     """Verify a complete candidate module inventory against one exact kernel."""
     new = inventory(candidate)
     require(required <= new.keys(), f'missing required modules: {sorted(required-new.keys())}')
     require(not forbidden & new.keys(), f'forbidden modules: {sorted(forbidden & new.keys())}')
     require(vermagic.split()[:1] == [kernel], 'expected vermagic does not match kernel release')
-    result = inspect_modules(new, kernel_symvers, nm, kernel)
+    result = inspect_modules(new, kernel_symvers, nm, kernel, builtin)
     for mod in result['modules'].values():
         require(mod['vermagic'] == vermagic, f'vermagic: {mod["filename"]}')
     return result
 
 
-def audit(parent, candidate, kernel_symvers, nm, kernel, additions):
+def audit(parent, candidate, kernel_symvers, nm, kernel, additions, builtin=None):
     old, new = inventory(parent), inventory(candidate)
     require(not old.keys()-new.keys() and new.keys()-old.keys() == additions,
             f'module inventory: missing={sorted(old.keys()-new.keys())}, extra={sorted(new.keys()-old.keys())}')
-    result = inspect_modules(new, kernel_symvers, nm, kernel)
+    result = inspect_modules(new, kernel_symvers, nm, kernel, builtin)
     previous = {name: command('modinfo', '-F', 'vermagic', path).strip() for name, path in old.items()}
     for mod in result['modules'].values():
         filename = mod['filename']
@@ -250,6 +386,9 @@ def main():
     mode.add_argument('--vermagic', help='exact kernel vermagic for a standalone candidate inventory')
     parser.add_argument('--nm', required=True)
     parser.add_argument('--kernel', required=True)
+    parser.add_argument('--linked-image', nargs=2, metavar=('ELF', 'IMAGE'), type=Path,
+                        action='append', default=[],
+                        help='verify actual linked export tables and flat bytes; normal kernel first')
     parser.add_argument('--add-module', action='append', default=[])
     parser.add_argument('--require-module', action='append', default=[])
     parser.add_argument('--forbid-module', action='append', default=[])
@@ -257,13 +396,19 @@ def main():
     if args.parent is not None:
         if args.require_module or args.forbid_module:
             parser.error('required/forbidden modules apply only to standalone inventory mode')
-        result = audit(args.parent, args.candidate, args.kernel_symvers, args.nm,
-                       args.kernel, set(args.add_module))
+
+        def audit_candidate(builtin):
+            return audit(args.parent, args.candidate, args.kernel_symvers, args.nm,
+                         args.kernel, set(args.add_module), builtin)
     else:
         if args.add_module:
             parser.error('explicit additions require a parent inventory')
-        result = audit_inventory(args.candidate, args.kernel_symvers, args.nm,
-                                 args.kernel, args.vermagic, set(args.require_module), set(args.forbid_module))
+
+        def audit_candidate(builtin):
+            return audit_inventory(args.candidate, args.kernel_symvers, args.nm,
+                                   args.kernel, args.vermagic, set(args.require_module),
+                                   set(args.forbid_module), builtin)
+    result = audit_linked_variants(audit_candidate, args.kernel_symvers, args.linked_image)
     print(json.dumps(result, indent=2, sort_keys=True))
 
 
