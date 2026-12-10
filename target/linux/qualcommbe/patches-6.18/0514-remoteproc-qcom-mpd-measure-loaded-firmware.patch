@@ -1,0 +1,404 @@
+Subject: [PATCH] remoteproc: qcom: retain exact UserPD loaded firmware identity
+
+Measure the original MDT and actual copied file extents before zero-fill
+or firmware execution. Bind the receipt to the child and root generation;
+unknown or absent measurement is not a startup failure. Preserve original
+unmeasured loader callers. Query only while holding the existing paired
+remoteproc transition locks.
+
+---
+diff --git a/drivers/soc/qcom/Kconfig b/drivers/soc/qcom/Kconfig
+--- a/drivers/soc/qcom/Kconfig
++++ b/drivers/soc/qcom/Kconfig
+@@ -60,6 +60,7 @@
+ 
+ config QCOM_MDT_LOADER
+ 	tristate
++	select CRYPTO_LIB_SHA256
+ 	select QCOM_SCM
+ 
+ config QCOM_OCMEM
+diff --git a/drivers/soc/qcom/mdt_loader.c b/drivers/soc/qcom/mdt_loader.c
+--- a/drivers/soc/qcom/mdt_loader.c
++++ b/drivers/soc/qcom/mdt_loader.c
+@@ -11,9 +11,11 @@
+ #include <linux/device.h>
+ #include <linux/elf.h>
+ #include <linux/firmware.h>
++#include <linux/io.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/sched.h>
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/soc/qcom/mdt_loader.h>
+@@ -372,10 +374,34 @@
+ 	return false;
+ }
+ 
++/*
++ * Read back the original ioremap_wc() firmware destination before the
++ * zero-fill tail or processor startup. Avoid a second firmware request,
++ * a large allocation or direct SIMD access to I/O memory.
++ */
++static void mdt_measure_extent(struct sha256_ctx *ctx,
++			       const void __iomem *ptr, size_t remaining)
++{
++	u8 chunk[512];
++
++	/* Order the original firmware copy before its readback. */
++	mb();
++	while (remaining) {
++		size_t len = min(remaining, sizeof(chunk));
++
++		memcpy_fromio(chunk, ptr, len);
++		sha256_update(ctx, chunk, len);
++		ptr += len;
++		remaining -= len;
++		cond_resched();
++	}
++}
++
+ static int __qcom_mdt_load(struct device *dev, const struct firmware *fw,
+ 			   const char *fw_name, void *mem_region,
+ 			   phys_addr_t mem_phys, size_t mem_size,
+-			   phys_addr_t *reloc_base)
++			   phys_addr_t *reloc_base,
++			   struct qcom_mdt_measurement *measurement)
+ {
+ 	const struct elf32_phdr *phdrs;
+ 	const struct elf32_phdr *phdr;
+@@ -385,6 +411,7 @@
+ 	ssize_t offset;
+ 	bool relocate = false;
+ 	bool is_split;
++	struct sha256_ctx payload;
+ 	void *ptr;
+ 	int ret = 0;
+ 	int i;
+@@ -398,6 +425,11 @@
+ 	is_split = qcom_mdt_bins_are_split(fw);
+ 	ehdr = (struct elf32_hdr *)fw->data;
+ 	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
++
++	if (measurement) {
++		sha256_init(&payload);
++		sha256(fw->data, fw->size, measurement->metadata_digest);
++	}
+ 
+ 	for (i = 0; i < ehdr->e_phnum; i++) {
+ 		phdr = &phdrs[i];
+@@ -466,12 +498,29 @@
+ 				break;
+ 		}
+ 
++		if (measurement) {
++			measurement->loadable_segments++;
++			measurement->file_bytes += phdr->p_filesz;
++			if (phdr->p_filesz)
++				mdt_measure_extent(&payload, (const void __iomem *)ptr,
++						   phdr->p_filesz);
++		}
++
+ 		if (phdr->p_memsz > phdr->p_filesz)
+ 			memset(ptr + phdr->p_filesz, 0, phdr->p_memsz - phdr->p_filesz);
+ 	}
+ 
+ 	if (reloc_base)
+ 		*reloc_base = mem_reloc;
++
++	if (measurement) {
++		if (ret || !measurement->loadable_segments) {
++			memset(measurement, 0, sizeof(*measurement));
++		} else {
++			sha256_final(&payload, measurement->payload_digest);
++			measurement->valid = true;
++		}
++	}
+ 
+ 	return ret;
+ }
+@@ -494,16 +543,50 @@
+ 		  phys_addr_t mem_phys, size_t mem_size,
+ 		  phys_addr_t *reloc_base)
+ {
++	return qcom_mdt_load_measured(dev, fw, firmware, pas_id, mem_region,
++				      mem_phys, mem_size, reloc_base, NULL);
++}
++EXPORT_SYMBOL_GPL(qcom_mdt_load);
++
++/**
++ * qcom_mdt_load_measured() - load and measure the original file extents
++ * @dev:	device handle to associate resources with
++ * @fw:		firmware object with validated MDT headers
++ * @firmware:	name used to request the original split segments
++ * @pas_id:	PAS identifier
++ * @mem_region:	original I/O-mapped firmware destination when measuring
++ * @mem_phys:	physical address of the destination
++ * @mem_size:	size of the destination
++ * @reloc_base:	adjusted physical base after relocation, if requested
++ * @measurement:	optional image receipt, cleared before load
++ *
++ * The receipt identifies the original MDT and copied file extents, not
++ * the later executing memory or a cryptographic attestation. Payload bytes
++ * are hashed in program-header order before their zero-fill tails. The
++ * MDT digest binds their boundaries and load geometry. Call in process
++ * context.
++ *
++ * Return: 0 on successful load, negative errno on failure.
++ */
++int qcom_mdt_load_measured(struct device *dev, const struct firmware *fw,
++			  const char *firmware, int pas_id, void *mem_region,
++			  phys_addr_t mem_phys, size_t mem_size,
++			  phys_addr_t *reloc_base,
++			  struct qcom_mdt_measurement *measurement)
++{
+ 	int ret;
++
++	if (measurement)
++		memset(measurement, 0, sizeof(*measurement));
+ 
+ 	ret = qcom_mdt_pas_init(dev, fw, firmware, pas_id, mem_phys, NULL);
+ 	if (ret)
+ 		return ret;
+ 
+ 	return __qcom_mdt_load(dev, fw, firmware, mem_region, mem_phys,
+-			       mem_size, reloc_base);
+-}
+-EXPORT_SYMBOL_GPL(qcom_mdt_load);
++			       mem_size, reloc_base, measurement);
++}
++EXPORT_SYMBOL_GPL(qcom_mdt_load_measured);
+ 
+ /**
+  * qcom_mdt_load_no_init() - load the firmware which header is loaded as fw
+@@ -522,7 +605,7 @@
+ 			  size_t mem_size, phys_addr_t *reloc_base)
+ {
+ 	return __qcom_mdt_load(dev, fw, firmware, mem_region, mem_phys,
+-			       mem_size, reloc_base);
++			       mem_size, reloc_base, NULL);
+ }
+ EXPORT_SYMBOL_GPL(qcom_mdt_load_no_init);
+ 
+diff --git a/include/linux/soc/qcom/mdt_loader.h b/include/linux/soc/qcom/mdt_loader.h
+--- a/include/linux/soc/qcom/mdt_loader.h
++++ b/include/linux/soc/qcom/mdt_loader.h
+@@ -2,6 +2,7 @@
+ #ifndef __QCOM_MDT_LOADER_H__
+ #define __QCOM_MDT_LOADER_H__
+ 
++#include <crypto/sha2.h>
+ #include <linux/types.h>
+ 
+ #define QCOM_MDT_TYPE_MASK	(7 << 24)
+@@ -11,6 +12,19 @@
+ struct device;
+ struct firmware;
+ struct qcom_scm_pas_metadata;
++
++/*
++ * Receipt of the original MDT object and all loadable file extents, in
++ * program-header order. The MDT digest binds the segment geometry;
++ * the payload digest of a single-segment image is that segment's digest.
++ */
++struct qcom_mdt_measurement {
++	u64 file_bytes;
++	u32 loadable_segments;
++	u8 metadata_digest[SHA256_DIGEST_SIZE];
++	u8 payload_digest[SHA256_DIGEST_SIZE];
++	bool valid;
++};
+ 
+ #if IS_ENABLED(CONFIG_QCOM_MDT_LOADER)
+ 
+@@ -23,6 +37,12 @@
+ 		  const char *fw_name, int pas_id, void *mem_region,
+ 		  phys_addr_t mem_phys, size_t mem_size,
+ 		  phys_addr_t *reloc_base);
++
++int qcom_mdt_load_measured(struct device *dev, const struct firmware *fw,
++			  const char *fw_name, int pas_id, void *mem_region,
++			  phys_addr_t mem_phys, size_t mem_size,
++			  phys_addr_t *reloc_base,
++			  struct qcom_mdt_measurement *measurement);
+ 
+ int qcom_mdt_load_no_init(struct device *dev, const struct firmware *fw,
+ 			  const char *fw_name, void *mem_region,
+@@ -58,6 +78,16 @@
+ 	return -ENODEV;
+ }
+ 
++static inline int qcom_mdt_load_measured(struct device *dev,
++					const struct firmware *fw,
++					const char *fw_name, int pas_id,
++					void *mem_region, phys_addr_t mem_phys,
++					size_t mem_size, phys_addr_t *reloc_base,
++					struct qcom_mdt_measurement *measurement)
++{
++	return -ENODEV;
++}
++
+ static inline int qcom_mdt_load_no_init(struct device *dev,
+ 					const struct firmware *fw,
+ 					const char *fw_name, void *mem_region,
+diff --git a/drivers/remoteproc/qcom_q6v5_mpd.c b/drivers/remoteproc/qcom_q6v5_mpd.c
+--- a/drivers/remoteproc/qcom_q6v5_mpd.c
++++ b/drivers/remoteproc/qcom_q6v5_mpd.c
+@@ -18,6 +18,7 @@
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
+ #include <linux/reset.h>
++#include <linux/remoteproc/qcom_rproc.h>
+ #include <linux/soc/qcom/mdt_loader.h>
+ #include <linux/soc/qcom/smem.h>
+ #include <linux/soc/qcom/smem_state.h>
+@@ -91,6 +92,8 @@
+ struct userpd {
+ 	u8 pd_asid;
+ 	u32 parent_generation;
++	u32 loaded_parent_generation;
++	struct qcom_mdt_measurement loaded_image;
+ 	struct device *dev;
+ 	struct qcom_rproc_ssr ssr_subdev;
+ 	struct qcom_q6v5 q6;
+@@ -185,18 +188,22 @@
+ 	ret = qcom_scm_pas_auth_and_reset(pasid);
+ 	if (ret) {
+ 		dev_err(upd->dev, "failed to power up pd\n");
++		upd->loaded_image.valid = false;
+ 		return ret;
+ 	}
+ 
+ 	if (upd->q6.spawn_bit) {
+ 		ret = q6_wcss_spawn_pd(rproc);
+-		if (ret)
++		if (ret) {
++			upd->loaded_image.valid = false;
+ 			return ret;
+-	}
+-
+-	if (!ret)
+-		WRITE_ONCE(upd->parent_generation,
+-			   atomic_read(&wcss->generation));
++		}
++	}
++
++	WRITE_ONCE(upd->parent_generation, atomic_read(&wcss->generation));
++	if (upd->loaded_parent_generation != READ_ONCE(upd->parent_generation) ||
++	    READ_ONCE(parent->state) != RPROC_RUNNING)
++		upd->loaded_image.valid = false;
+ 
+ 	return ret;
+ }
+@@ -251,6 +258,8 @@
+ 	u32 pasid = (upd->pd_asid << 8) | UPD_SWID;
+ 	int ret, parent_ret;
+ 
++	upd->loaded_image.valid = false;
++
+ 	/*
+ 	 * After root failure, child rproc can still report RUNNING even
+ 	 * though the firmware that would acknowledge the stop is gone.
+@@ -627,15 +636,68 @@
+ 	u32 pasid = (upd->pd_asid << 8) | UPD_SWID;
+ 	int ret;
+ 
++	memset(&upd->loaded_image, 0, sizeof(upd->loaded_image));
+ 	ret = rproc_boot(rpd_rproc);
+ 	if (ret)
+ 		return ret;
+ 
+-	return qcom_mdt_load(upd->dev, fw, rproc->firmware,
+-			     pasid, wcss->mem_region,
+-			     wcss->mem_phys, wcss->mem_size,
+-			     NULL);
+-}
++	upd->loaded_parent_generation = atomic_read(&wcss->generation);
++	ret = qcom_mdt_load_measured(upd->dev, fw, rproc->firmware,
++				      pasid, wcss->mem_region,
++				      wcss->mem_phys, wcss->mem_size,
++				      NULL, &upd->loaded_image);
++	if (ret || READ_ONCE(rpd_rproc->state) != RPROC_RUNNING ||
++	    upd->loaded_parent_generation != atomic_read(&wcss->generation))
++		upd->loaded_image.valid = false;
++
++	return ret;
++}
++
++/**
++ * qcom_mpd_userpd_measurement_locked() - original running UserPD image
++ * @child:	original child rproc, with its lock held
++ * @root:	original parent rproc, with its lock held
++ * @measurement:	output receipt, cleared on every failure
++ *
++ * The caller pins the original pair and holds both remoteproc locks in the
++ * established child-before-root order. A successful load alone does not
++ * qualify a failed or superseded boot. A root restart invalidates every
++ * child's prior measurement even if its remoteproc state is stale.
++ *
++ * Return: 0 for a current loaded-image measurement, -ENODATA when no
++ * current receipt exists, or -EINVAL for a different processor pair.
++ */
++int qcom_mpd_userpd_measurement_locked(struct rproc *child, struct rproc *root,
++				      struct qcom_mdt_measurement *measurement)
++{
++	struct q6_wcss *wcss;
++	struct userpd *upd;
++
++	if (!measurement)
++		return -EINVAL;
++	memset(measurement, 0, sizeof(*measurement));
++	if (!child || !root || child == root ||
++	    child->ops->load != wcss_pd_load || root->ops->load != q6_wcss_load)
++		return -EINVAL;
++
++	lockdep_assert_held(&child->lock);
++	lockdep_assert_held(&root->lock);
++	upd = child->priv;
++	wcss = root->priv;
++	if (dev_get_drvdata(upd->dev->parent) != root)
++		return -EINVAL;
++
++	if (child->state != RPROC_RUNNING || root->state != RPROC_RUNNING ||
++	    atomic_read(&child->power) <= 0 || atomic_read(&root->power) <= 0 ||
++	    READ_ONCE(upd->parent_generation) != atomic_read(&wcss->generation) ||
++	    upd->loaded_parent_generation != READ_ONCE(upd->parent_generation) ||
++	    !upd->loaded_image.valid)
++		return -ENODATA;
++
++	*measurement = upd->loaded_image;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(qcom_mpd_userpd_measurement_locked);
+ 
+ static unsigned long q6_wcss_panic(struct rproc *rproc)
+ {
+diff --git a/include/linux/remoteproc/qcom_rproc.h b/include/linux/remoteproc/qcom_rproc.h
+--- a/include/linux/remoteproc/qcom_rproc.h
++++ b/include/linux/remoteproc/qcom_rproc.h
+@@ -1,7 +1,23 @@
+ #ifndef __QCOM_RPROC_H__
+ #define __QCOM_RPROC_H__
+ 
++#include <linux/errno.h>
++
+ struct notifier_block;
++struct rproc;
++struct qcom_mdt_measurement;
++
++#if IS_REACHABLE(CONFIG_QCOM_Q6V5_MPD)
++int qcom_mpd_userpd_measurement_locked(struct rproc *child, struct rproc *root,
++				      struct qcom_mdt_measurement *measurement);
++#else
++static inline int
++qcom_mpd_userpd_measurement_locked(struct rproc *child, struct rproc *root,
++				  struct qcom_mdt_measurement *measurement)
++{
++	return -ENODEV;
++}
++#endif
+ 
+ /**
+  * enum qcom_ssr_notify_type - Startup/Shutdown events related to a remoteproc
