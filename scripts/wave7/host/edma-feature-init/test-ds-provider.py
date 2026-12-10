@@ -15,10 +15,17 @@ public = (ppe.parents[4] / 'include/linux/soc/qcom/ppe_ds.h').read_text()
 header = (ppe / 'edma_ds.h').read_text()
 definitions = public[public.index('struct qcom_ppe_ds_lease;'):public.index('/*\n * Acquire exactly')]
 definitions += header[header.index('#define EDMA_DS_MAX_NODES'):header.index('struct edma_context;')]
-for file, names in [('edma_rx.h', ['edma_rxfill_desc', 'edma_rxdesc_sec']), ('edma_tx.h', ['edma_txcmpl_desc', 'edma_txdesc_sec'])]:
+for file, names in [('edma_rx.h', ['edma_rxfill_desc', 'edma_rxdesc_sec', 'edma_rxdesc_pri']), ('edma_tx.h', ['edma_txcmpl_desc', 'edma_txdesc_sec', 'edma_txdesc_pri'])]:
     source = (ppe / file).read_text()
     for name in names:
         definitions += '\n' + re.search(r'^struct ' + name + r' \{.*?^\};', source, re.M | re.S)[0]
+# Use the actual register ABI, not a second hand-written register table.
+registers = (ppe / 'ppe_regs.h').read_text()
+for line in registers.splitlines():
+    if re.match(r'^#define (EDMA_BASE_OFFSET|EDMA_REG_(?:RXFILL|TXCMPL|RXDESC|TXDESC|RX_MOD_TIMER|TX_MOD_TIMER|RX_INT_CTRL|TX_INT_CTRL|TX_INT_MASK)[A-Z0-9_]*(?:\(|\s)|EDMA_(?:TXCMPL_RETMODE_OPAQUE|TX_MOD_TIMER|RX_MOD_TIMER_INIT|RX_NE_INT_EN|TX_NE_INT_EN)\s|PPE_RING_Q_MAP_TBL_[A-Z_]+\s)', line):
+        definitions += '\n' + line
+api = (ppe / 'ppe_api.h').read_text()
+definitions += '\n' + re.search(r'^#define PPE_QUEUE_ID_MAX[ \t]+.*$', api, re.M)[0]
 source = (ppe / 'edma_ds.c').read_text()
 implementation = source[source.index('static DEFINE_MUTEX(edma_ds_provider_lock);'):]
 fixture = Path(__file__).with_name('ds-provider-fixture.c').read_text()
