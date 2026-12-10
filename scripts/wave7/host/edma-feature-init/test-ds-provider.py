@@ -23,11 +23,14 @@ for file, names in [('edma_rx.h', ['edma_rxfill_desc', 'edma_rxdesc_sec', 'edma_
 # Use the actual register ABI, not a second hand-written register table.
 registers = (ppe / 'ppe_regs.h').read_text()
 for line in registers.splitlines():
-    if re.match(r'^#define (EDMA_BASE_OFFSET|EDMA_REG_(?:RXFILL|TXCMPL|RXDESC|TXDESC|RX_MOD_TIMER|TX_MOD_TIMER|RX_INT_CTRL|TX_INT_CTRL|TX_INT_MASK)[A-Z0-9_]*(?:\(|\s)|EDMA_(?:TXCMPL_RETMODE_OPAQUE|TX_MOD_TIMER|RX_MOD_TIMER_INIT|RX_NE_INT_EN|TX_NE_INT_EN)\s|PPE_RING_Q_MAP_TBL_[A-Z_]+\s)', line):
+    if re.match(r'^#define (EDMA_BASE_OFFSET|EDMA_REG_(?:RXFILL|TXCMPL|RXDESC|TXDESC|RX_MOD_TIMER|TX_MOD_TIMER|RX_INT_CTRL|TX_INT_CTRL|TX_INT_MASK)[A-Z0-9_]*(?:\(|\s)|EDMA_(?:TXCMPL_RETMODE_OPAQUE|TX_MOD_TIMER|RX_MOD_TIMER_INIT|RX_NE_INT_EN|TX_NE_INT_EN)\s|PPE_RING_Q_MAP_TBL_[A-Z_]+\s|PPE_UCAST_(?:QUEUE|PRIORITY|HASH)_MAP_TBL_[A-Z_]+\s)', line):
         definitions += '\n' + line
 definitions += '\n' + re.search(r'^#define EDMA_TXCMPL_MORE_BIT_MASK[ \t]+.*$', (ppe / 'edma_tx.h').read_text(), re.M)[0]
 api = (ppe / 'ppe_api.h').read_text()
-definitions += '\n' + re.search(r'^#define PPE_QUEUE_ID_MAX[ \t]+.*$', api, re.M)[0]
+for name in ['PPE_QUEUE_ID_MAX', 'PPE_QUEUE_INTERNAL_PRI_NUM', 'PPE_QUEUE_HASH_NUM']:
+    definitions += '\n' + re.search(r'^#define ' + name + r'[ \t]+.*$', api, re.M)[0]
+config = (ppe / 'ppe_config.h').read_text()
+definitions += '\n' + re.search(r'^#define PPE_QUEUE_BASE_CPU_CODE[ \t]+.*$', config, re.M)[0]
 source = (ppe / 'edma_ds.c').read_text()
 implementation = source[source.index('static DEFINE_MUTEX(edma_ds_provider_lock);'):]
 fixture = Path(__file__).with_name('ds-provider-fixture.c').read_text()
