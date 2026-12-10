@@ -340,7 +340,12 @@
 	wifi1: wifi {
 		compatible = "qcom,qcn6432-wifi";
 		msi-parent = <&v2m0>;
-
+		/* Stock live QCN6432 has a dedicated recovery IRQ, separate
+		 * from the GICv2m MSI allocation. Declaring it does not select
+		 * the firmware's recovery notification route.
+		 */
+		interrupts-extended = <&intc GIC_SPI 410 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "umac-reset";
 
 		memory-region = <&qcn6432_data>, <&q6_region>,
 				<&qcn6432_m3_dump>, <&mlo_mem>;
