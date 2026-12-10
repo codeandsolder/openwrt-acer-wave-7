@@ -191,6 +191,9 @@ jobs:
             target/linux/qualcommbe/ipq53xx/base-files/lib/functions/wave7-native-radio.sh
             target/linux/qualcommbe/ipq53xx/base-files/lib/preinit/05_wave7_firstboot_watchdog
             target/linux/qualcommbe/ipq53xx/base-files/lib/preinit/81_wave7_native_payload
+            package/base-files/files/etc/rc.common
+            package/base-files/files/lib/functions.sh
+            package/base-files/files/lib/functions/service.sh
             package/base-files/files/lib/functions/preinit.sh
             package/base-files/files/lib/preinit
             target/linux/qualcommbe/ipq53xx/base-files/etc/init.d/wave7-firstboot-failsafe
