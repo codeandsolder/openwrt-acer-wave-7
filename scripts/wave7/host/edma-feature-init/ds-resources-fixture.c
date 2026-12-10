@@ -13,17 +13,17 @@ typedef uint8_t u8;
 static unsigned cases;
 
 static struct edma_ring_info rings[] = {
-	[EDMA_DS_RXFILL] = {8, 4, 4},
-	[EDMA_DS_TXCMPL] = {24, 4, 12},
-	[EDMA_DS_RXDESC] = {16, 12, 4},
-	[EDMA_DS_TXDESC] = {24, 4, 12},
+	[QCOM_PPE_DS_RXFILL] = {8, 4, 4},
+	[QCOM_PPE_DS_TXCMPL] = {24, 4, 12},
+	[QCOM_PPE_DS_RXDESC] = {16, 12, 4},
+	[QCOM_PPE_DS_TXDESC] = {24, 4, 12},
 };
 
 static const struct edma_hw_info hw = {
-	.rxfill = &rings[EDMA_DS_RXFILL],
-	.txcmpl = &rings[EDMA_DS_TXCMPL],
-	.rx = &rings[EDMA_DS_RXDESC],
-	.tx = &rings[EDMA_DS_TXDESC],
+	.rxfill = &rings[QCOM_PPE_DS_RXFILL],
+	.txcmpl = &rings[QCOM_PPE_DS_TXCMPL],
+	.rx = &rings[QCOM_PPE_DS_RXDESC],
+	.tx = &rings[QCOM_PPE_DS_TXDESC],
 };
 
 static const struct edma_ds_layout valid = {
@@ -67,7 +67,7 @@ int main(void)
 	 * range, including the first unavailable ring and overflow values.
 	 */
 	l.count = 1;
-	for (unsigned r = 0; r < EDMA_DS_RING_COUNT; r++) {
+	for (unsigned r = 0; r < QCOM_PPE_DS_RING_COUNT; r++) {
 		for (u32 id = 0; id <= 64; id++) {
 			const struct edma_ring_info *info = &rings[r];
 
@@ -102,7 +102,7 @@ int main(void)
 	 * accept adjacent ranges regardless of ordering.
 	 */
 	l = valid;
-	for (unsigned r = 0; r < EDMA_DS_RING_COUNT; r++) {
+	for (unsigned r = 0; r < QCOM_PPE_DS_RING_COUNT; r++) {
 		l.nodes[1].rings[r] = l.nodes[0].rings[r];
 		check(&l, false);
 		l.nodes[1].rings[r] = 2;
@@ -129,11 +129,11 @@ int main(void)
 	check_irqs(&l, false);
 	l = valid;
 	l.count = 4;
-	l.nodes[2] = (struct edma_ds_node) {
+	l.nodes[2] = (struct qcom_ppe_ds_resources) {
 		.rings = {0, 0, 0, 0}, .queue_start = 48, .queue_count = 8,
 		.irqs = {151, 159, 127},
 	};
-	l.nodes[3] = (struct edma_ds_node) {
+	l.nodes[3] = (struct qcom_ppe_ds_resources) {
 		.rings = {3, 3, 3, 3}, .queue_start = 56, .queue_count = 8,
 		.irqs = {154, 162, 130},
 	};
@@ -143,14 +143,14 @@ int main(void)
 	 * all ordinary RX/TX completion/misc IRQs.
 	 */
 	for (unsigned i = 0; i < l.count; i++) {
-		for (unsigned r = 0; r < EDMA_DS_IRQ_COUNT; r++) {
+		for (unsigned r = 0; r < QCOM_PPE_DS_IRQ_COUNT; r++) {
 			u32 saved = l.nodes[i].irqs[r];
 
 			for (u32 irq = 0; irq <= 200; irq++) {
 				bool ok = irq != 0 && irq != intr.intr_misc;
 
 				for (unsigned j = 0; j < l.count; j++)
-					for (unsigned s = 0; s < EDMA_DS_IRQ_COUNT; s++)
+					for (unsigned s = 0; s < QCOM_PPE_DS_IRQ_COUNT; s++)
 						if (j != i || s != r)
 							ok &= irq != l.nodes[j].irqs[s];
 				for (unsigned j = 0; j < hw.rx->num_rings; j++)
