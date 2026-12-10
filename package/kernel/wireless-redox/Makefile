@@ -110,6 +110,8 @@ endef
 
 define KernelPackage/wireless-redox-ath12k-coldboot/install
 	$(call NativeRadioPolicy/Install,$(1),wireless_ath12k_coldboot_native)
+	$(INSTALL_DIR) $(1)/etc/sysctl.d
+	printf '%s\n' 'kernel.panic=0' > "$(1)/etc/sysctl.d/99-wave7-coldboot.conf"
 endef
 
 define Build/Prepare

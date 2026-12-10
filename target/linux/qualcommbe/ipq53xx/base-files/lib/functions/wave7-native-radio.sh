@@ -105,17 +105,51 @@ wave7_native_coldboot_sysfs_readonly() {
 	' "$1"
 }
 
-wave7_native_coldboot_admit() {
-	local marker="$1" cmdline="$2" sys="$3" panic_file="$4"
-	local ready="$5" hard_pid="$6" mountinfo="$7" attempt="$8" watchdog
+wave7_native_coldboot_unexposed() {
+	local marker="$1" cmdline="$2" sys="$3" ready="$4" hard_pid="$5" attempt="$6" watchdog
 	wave7_native_coldboot_valid "$marker" "$cmdline" || return 1
 	[ -f "$ready" ] && [ ! -L "$ready" ] || return 1
-	[ "$(cat "$panic_file")" = 0 ] || return 1
 	[ ! -e "$hard_pid" ] && [ ! -L "$hard_pid" ] || return 1
-	wave7_native_coldboot_sysfs_readonly "$mountinfo" || return 1
+	[ ! -e "$attempt" ] && [ ! -L "$attempt" ] || return 1
 	for watchdog in "$sys/class/watchdog/"watchdog*; do
 		[ ! -e "$watchdog" ] && [ ! -L "$watchdog" ] || return 1
 	done
+}
+
+# Network configuration runs asynchronously after the network init script.
+# Require the actual wired devices and configured management address, not
+# physical carrier (the image must also boot with the cable disconnected).
+wave7_native_coldboot_wired_ready() {
+	local sys="$1" addresses
+	[ -d "$sys/class/net/lan" ] && [ -d "$sys/class/net/br-lan" ] || return 1
+	addresses=$(ip -4 -o addr show dev br-lan scope global) || return 1
+	[ -n "$addresses" ]
+}
+
+# Late boot policy: perform the one-way sysfs seal only after the wired
+# providers are ready and before any possible diagnostic radio exposure.
+# Keep the independent admission check read-only and do not reserve an
+# attempt or load a module here.
+wave7_native_coldboot_seal() {
+	local marker="$1" cmdline="$2" sys="$3" panic_file="$4"
+	local ready="$5" hard_pid="$6" mountinfo="$7" attempt="$8"
+	wave7_native_coldboot_unexposed "$marker" "$cmdline" "$sys" "$ready" "$hard_pid" "$attempt" || return 1
+	wave7_native_coldboot_wired_ready "$sys" || return 1
+	wave7_native_radio_check "$sys" wireless_ath12k_coldboot_native offline separate || return 1
+	printf '0\n' > "$panic_file" || return 1
+	[ "$(cat "$panic_file")" = 0 ] || return 1
+	if ! wave7_native_coldboot_sysfs_readonly "$mountinfo"; then
+		mount -o remount,ro,nosuid,nodev,noexec "$sys" || return 1
+	fi
+	wave7_native_coldboot_sysfs_readonly "$mountinfo"
+}
+
+wave7_native_coldboot_admit() {
+	local marker="$1" cmdline="$2" sys="$3" panic_file="$4"
+	local ready="$5" hard_pid="$6" mountinfo="$7" attempt="$8"
+	wave7_native_coldboot_unexposed "$marker" "$cmdline" "$sys" "$ready" "$hard_pid" "$attempt" || return 1
+	[ "$(cat "$panic_file")" = 0 ] || return 1
+	wave7_native_coldboot_sysfs_readonly "$mountinfo" || return 1
 	mkdir "$attempt"
 }
 

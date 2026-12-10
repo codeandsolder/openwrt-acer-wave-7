@@ -23,7 +23,21 @@ start() {
 	local marker cmdline
 	marker=$(wave7_native_radio_marker) || return 1
 	cmdline=$(cat /proc/cmdline) || return 1
-	wave7_native_coldboot_intent "$marker" "$cmdline" && return 0
+	if wave7_native_coldboot_intent "$marker" "$cmdline"; then
+		# Never arm the ordinary panic/reboot watchdog for a diagnostic.
+		wave7_native_coldboot_valid "$marker" "$cmdline" || return 1
+		local remaining=30
+		while ! wave7_native_coldboot_wired_ready /sys; do
+			[ "$remaining" -gt 0 ] || return 1
+			remaining=$((remaining - 1))
+			sleep 1
+		done
+		wave7_native_coldboot_seal "$marker" "$cmdline" /sys \
+			/proc/sys/kernel/panic /tmp/wave7-native-preflight-ready \
+			/tmp/wave7-firstboot-hard-panic.pid /proc/self/mountinfo \
+			/tmp/wave7-coldboot-attempt
+		return $?
+	fi
 	[ -s /tmp/wave7-firstboot-hard-panic.pid ] && \
 		kill -0 "$(cat /tmp/wave7-firstboot-hard-panic.pid)" 2>/dev/null && return 0
 	(

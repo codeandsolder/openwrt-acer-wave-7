@@ -143,6 +143,13 @@ CONFIG_FRAME_WARN=2048
 CONFIG_WERROR=y
 CONFIG
 guard="$repo/scripts/wave7/verify-native-coldboot-image.sh"
+mkdir -p "$root/etc/sysctl.d" "$root/etc/rc.d"
+reject "$guard" "$work/profile" "$work/kernel" "$root"
+printf 'kernel.panic=3\n' > "$root/etc/sysctl.d/99-wave7-coldboot.conf"
+reject "$guard" "$work/profile" "$work/kernel" "$root"
+printf 'kernel.panic=0\n' > "$root/etc/sysctl.d/99-wave7-coldboot.conf"
+reject "$guard" "$work/profile" "$work/kernel" "$root"
+ln -s ../init.d/wave7-firstboot-failsafe "$root/etc/rc.d/S99wave7-firstboot-failsafe"
 "$guard" "$work/profile" "$work/kernel" "$root"
 reject "$repo/scripts/wave7/verify-native-radio-image.sh" "$root"
 for bad in MODULE_UNLOAD WATCHDOG QCOM_WDT MAGIC_SYSRQ KEXEC KEXEC_FILE KEXEC_CORE CRASH_DUMP OF_DYNAMIC OF_OVERLAY DEBUG_FS; do

@@ -39,9 +39,14 @@ the existing wave7_native_radio_start function and actual physical
 preflight. The diagnostic additionally checks the effective boot mode,
 the ready receipt, live panic timeout and absence of Linux watchdog
 devices/hard recovery timer; verifies all visible sysfs mounts and
-superblocks are read-only, with no debugfs or tracefs. The external
-harness must arrange this after offline preflight; no automatic remount.
-It atomically reserves
+superblocks are read-only, with no debugfs or tracefs. The diagnostic
+package overrides OpenWrt's default panic timeout with a late sysctl
+configuration. The enabled S99 firstboot service waits for the wired LAN
+and configured management bridge, verifies the unexposed radio state,
+reasserts panic=0 and remounts sysfs read-only. It does not reserve an
+attempt or start the module. An unsuccessful seal leaves the independent
+admission check closed. Stock and ordinary production keep their existing
+recovery policy. Admission atomically reserves
 /tmp/wave7-coldboot-attempt before the one insertion. Any exposed or
 uncertain attempt consumes that boot's reservation. Do not retry,
 unbind, unload, restart remoteproc, or reboot into another kernel.

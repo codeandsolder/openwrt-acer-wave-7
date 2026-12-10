@@ -26,6 +26,13 @@ fi
 "$here/verify-native-radio-image.sh" "$root" coldboot
 printf '%s\n' 'wireless_ath12k_coldboot_native separate' | cmp -s - "$root/etc/wave7/native-radio-policy" ||
     fail 'noncanonical diagnostic marker'
+panic_policy="$root/etc/sysctl.d/99-wave7-coldboot.conf"
+[ -f "$panic_policy" ] && [ ! -L "$panic_policy" ] &&
+    printf '%s\n' 'kernel.panic=0' | cmp -s - "$panic_policy" ||
+    fail 'missing or incorrect diagnostic panic policy'
+[ -L "$root/etc/rc.d/S99wave7-firstboot-failsafe" ] &&
+    [ "$(readlink "$root/etc/rc.d/S99wave7-firstboot-failsafe")" = ../init.d/wave7-firstboot-failsafe ] ||
+    fail 'late diagnostic boot policy is not enabled'
 set -- "$root/lib/modules/"*/wireless_ath12k_coldboot_native.ko
 [ "$#" -eq 1 ] && [ "$(modinfo -F name "$1")" = wireless_ath12k_coldboot_native ] ||
     fail 'incorrect diagnostic module identity'

@@ -66,6 +66,68 @@ make_proc() {
 make_proc 11 "$pd1"
 make_proc 3 "$pd2"
 make_proc 17 "$root"
+
+# Late diagnostic policy with real offline platform/remoteproc identities.
+# Only the network and mount syscalls are replaced; never touch host sysfs.
+(
+    diagnostic="$work/coldboot-policy"
+    mkdir "$diagnostic"
+    cold_marker="$diagnostic/native-radio-policy"
+    cmdline='root=/dev/ram0 rdinit=/init panic=0 wave7.coldboot=1 ubi.no_autoattach=1'
+    printf '%s\n' 'wireless_ath12k_coldboot_native separate' > "$cold_marker"
+    printf '3\n' > "$diagnostic/panic"
+    touch "$diagnostic/ready"
+    rw_mount='12 1 0:4 / /sys rw,nosuid,nodev - sysfs sysfs rw'
+    ro_mount='12 1 0:4 / /sys ro,nosuid,nodev,noexec - sysfs sysfs ro'
+    printf '%s\n' "$rw_mount" > "$diagnostic/mountinfo"
+    address=''
+    mount_result=success
+    ip() { printf '%s' "$address"; }
+    mount() {
+        case "$mount_result" in
+            failure) return 1 ;;
+            ineffective) return 0 ;;
+            success) printf '%s\n' "$ro_mount" > "$diagnostic/mountinfo" ;;
+            *) return 1 ;;
+        esac
+    }
+    seal() {
+        wave7_native_coldboot_seal "$cold_marker" "$cmdline" "$sys" "$diagnostic/panic" \
+            "$diagnostic/ready" "$diagnostic/hard-pid" "$diagnostic/mountinfo" "$diagnostic/attempt"
+    }
+    deny() { if seal; then echo 'unexpected diagnostic seal' >&2; exit 1; fi; }
+    # Wired devices and an assigned address must exist before any write.
+    deny
+    mkdir -p "$sys/class/net/lan" "$sys/class/net/br-lan"
+    deny
+    [ "$(cat "$diagnostic/panic")" = 3 ]
+    [ "$(cat "$diagnostic/mountinfo")" = "$rw_mount" ]
+    address='7: br-lan inet 192.168.76.1/24 scope global br-lan'
+    # Never prepare an image with an exposed radio or an active watchdog.
+    printf 'running\n' > "$sys/class/remoteproc/remoteproc11/state"
+    deny
+    printf 'offline\n' > "$sys/class/remoteproc/remoteproc11/state"
+    touch "$diagnostic/hard-pid"
+    deny
+    rm "$diagnostic/hard-pid"
+    [ "$(cat "$diagnostic/panic")" = 3 ]
+    mount_result=failure
+    deny
+    mount_result=ineffective
+    deny
+    [ "$(cat "$diagnostic/panic")" = 0 ]
+    [ "$(cat "$diagnostic/mountinfo")" = "$rw_mount" ]
+    # A successful seal does not reserve the independently supervised attempt.
+    mount_result=success
+    seal
+    [ "$(cat "$diagnostic/mountinfo")" = "$ro_mount" ]
+    [ ! -e "$diagnostic/attempt" ]
+    # A second service invocation after exposure must not alter runtime policy.
+    mkdir "$diagnostic/attempt"
+    printf '3\n' > "$diagnostic/panic"
+    deny
+    [ "$(cat "$diagnostic/panic")" = 3 ]
+)
 mkdir -p "$dt/unrelated"
 printf 'unrelated,processor\000' > "$dt/unrelated/compatible"
 make_proc 1 "$dt/unrelated"
