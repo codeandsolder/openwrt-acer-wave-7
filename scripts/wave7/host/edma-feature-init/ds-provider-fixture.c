@@ -500,6 +500,7 @@ int main(void)
 	assert(qcom_ppe_ds_group_hold(lease) == -ENODEV && !module_refs);
 	fail_module = false;
 	assert(qcom_ppe_ds_group_release(lease) == -EINVAL);
+	assert(qcom_ppe_ds_group_unprepare(lease) == -EINVAL);
 	assert(!qcom_ppe_ds_group_hold(lease) && module_refs == 1);
 	assert(qcom_ppe_ds_group_hold(lease) == -EBUSY && module_refs == 1);
 	reset_mmio(); reset_dma(); assert(!qcom_ppe_ds_prepare(lease, &counts, &out));
@@ -507,6 +508,17 @@ int main(void)
 	assert(!qcom_ppe_ds_register(lease, &group_indices));
 	unsigned group_writes = writes;
 	assert(qcom_ppe_ds_unprepare(lease) == -EBUSY && writes == group_writes && live == 4 && maps_live == 4);
+	/* Scoped retirement after a bilateral fence retains the group hold. */
+	fail_write = writes; write_reaches_device = false;
+	assert(qcom_ppe_ds_group_unprepare(lease) == -EIO && module_refs == 1 && live == 4 && maps_live == 4);
+	fail_write = -1;
+	assert(!qcom_ppe_ds_group_unprepare(lease) && module_refs == 1);
+	assert_mmio_restored(); assert(!live && !maps_live && !pages_live);
+	assert(qcom_ppe_ds_group_hold(lease) == -EBUSY);
+	assert(qcom_ppe_ds_unprepare(lease) == -EBUSY);
+	assert(devm_qcom_ppe_ds_get(&b, &supplier, 0) == ERR_PTR(-EBUSY));
+	reset_mmio(); reset_dma(); assert(!qcom_ppe_ds_prepare(lease, &counts, &out));
+	assert(!qcom_ppe_ds_register(lease, &group_indices));
 	fail_write = writes; write_reaches_device = false;
 	assert(qcom_ppe_ds_group_release(lease) == -EIO && module_refs == 1 && live == 4 && maps_live == 4);
 	assert(qcom_ppe_ds_unprepare(lease) == -EBUSY);
@@ -545,6 +557,7 @@ int main(void)
 	assert(live == 4 && maps_live == 4 && pages_live == 2 && !frees && !unmaps);
 	assert(writes == group_writes && !context.ds_owner[0]);
 	assert(qcom_ppe_ds_group_release(lease) == -ENODEV);
+	assert(qcom_ppe_ds_group_unprepare(lease) == -ENODEV);
 	assert(qcom_ppe_ds_prepare(lease, &counts, &out) == -ENODEV);
 	assert(qcom_ppe_ds_register(lease, &indices) == -ENODEV);
 	assert(qcom_ppe_ds_unprepare(lease) == -EBUSY);
@@ -559,6 +572,6 @@ int main(void)
 	assert(devm_qcom_ppe_ds_get(&b, &supplier, 1) == ERR_PTR(-EIO));
 	edma_ds_unpublish(&context);
 	assert(live == 4 && maps_live == 4 && pages_live == 2 && module_refs == 1);
-	puts("EDMA group retention: explicit release, failed release retry and permanent abandoned-domain quarantine passed");
+	puts("EDMA group retention: scoped restart, failed release retry and permanent abandoned-domain quarantine passed");
 	puts("EDMA provider: lease, geometry, DMA rollback, zeroing, teardown and reacquisition passed");
 }

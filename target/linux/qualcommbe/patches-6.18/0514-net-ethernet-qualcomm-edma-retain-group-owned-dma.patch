@@ -3,13 +3,13 @@ Subject: [PATCH] net: ethernet: qualcomm: retain group-owned direct-switch DMA
 Consumer devres teardown is not a two-engine DMA fence. Give the group
 explicit ownership before any publication, retain DMA resources and
 provider module on abandoned unbind, and close the original domain
-against reassignment even after supplier reprobe. Release only after
-the group has joined every original DMA owner and callback.
+against reassignment even after supplier reprobe. Scoped ring retirement
+retains the original group hold; full release joins every DMA owner.
 
 ---
 --- a/include/linux/soc/qcom/ppe_ds.h
 +++ b/include/linux/soc/qcom/ppe_ds.h
-@@ -77,6 +77,21 @@
+@@ -77,6 +77,26 @@
  struct qcom_ppe_ds_lease *
  devm_qcom_ppe_ds_get(struct device *consumer, struct device *supplier, u32 node);
  
@@ -26,12 +26,17 @@ the group has joined every original DMA owner and callback.
 + * and prohibit further DS admission even across supplier reprobe.
 + */
 +int qcom_ppe_ds_group_hold(struct qcom_ppe_ds_lease *lease);
++/* After a scoped bilateral producer fence and joined packet owners,
++ * restore and retire only this node's arrays. Keep the group hold,
++ * including the DMA domain used by the group's ordinary RX pools.
++ */
++int qcom_ppe_ds_group_unprepare(struct qcom_ppe_ds_lease *lease);
 +int qcom_ppe_ds_group_release(struct qcom_ppe_ds_lease *lease);
 +
  /* Immutable borrowed data, valid until managed lease teardown. */
  const struct qcom_ppe_ds_resources *
  qcom_ppe_ds_resources(const struct qcom_ppe_ds_lease *lease);
-@@ -120,6 +135,7 @@
+@@ -120,6 +140,7 @@
  int qcom_ppe_ds_publish_refill(struct qcom_ppe_ds_lease *lease, u32 count);
  
  /* Restore inactive registration and release never-exposed arrays.
@@ -135,7 +140,7 @@ the group has joined every original DMA owner and callback.
  	mutex_unlock(&lease->lock);
  	return ret;
  }
-@@ -969,51 +987,126 @@
+@@ -969,51 +987,144 @@
  	lease->prepared = false;
  }
  
@@ -194,6 +199,24 @@ the group has joined every original DMA owner and callback.
 +	return ret;
 +}
 +EXPORT_SYMBOL_GPL(qcom_ppe_ds_group_hold);
++
++/* Scoped restart retains the supplier hold and original node reservation.
++ * The caller has joined both producers, all callbacks and packet owners.
++ * Inactive registration is never a substitute for that external fence.
++ */
++int qcom_ppe_ds_group_unprepare(struct qcom_ppe_ds_lease *lease)
++{
++	int ret = -EINVAL;
++
++	mutex_lock(&lease->lock);
++	if (lease->detached)
++		ret = -ENODEV;
++	else if (lease->group_owned)
++		ret = edma_ds_unprepare_locked(lease);
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_group_unprepare);
 +
 +int qcom_ppe_ds_group_release(struct qcom_ppe_ds_lease *lease)
 +{
@@ -279,7 +302,7 @@ the group has joined every original DMA owner and callback.
  	struct edma_context *ctx;
  	const struct qcom_ppe_ds_resources *resources;
  	int ret;
-@@ -1021,9 +1114,14 @@
+@@ -1021,9 +1132,14 @@
  	if (!consumer || !supplier || consumer == supplier)
  		return ERR_PTR(-EINVAL);
  
@@ -296,7 +319,7 @@ the group has joined every original DMA owner and callback.
  	mutex_init(&lease->lock);
  
  	/* Never block on the supplier's device lock while holding the
-@@ -1057,7 +1155,7 @@
+@@ -1057,7 +1173,7 @@
  	}
  
  	resources = &ctx->ds_layout.nodes[node];
@@ -305,7 +328,7 @@ the group has joined every original DMA owner and callback.
  	lease->supplier = get_device(supplier);
  	lease->context = ctx;
  	lease->node = node;
-@@ -1068,7 +1166,8 @@
+@@ -1068,7 +1184,8 @@
  	/* Storage was allocated before installing the device link. The
  	 * final devres insertion cannot fail and no orphan link is needed.
  	 */
@@ -315,7 +338,7 @@ the group has joined every original DMA owner and callback.
  	return lease;
  
  unlock_provider:
-@@ -1076,7 +1175,8 @@
+@@ -1076,7 +1193,8 @@
  unlock_device:
  	device_unlock(supplier);
  free:
@@ -325,7 +348,7 @@ the group has joined every original DMA owner and callback.
  	return ERR_PTR(ret);
  }
  EXPORT_SYMBOL_GPL(devm_qcom_ppe_ds_get);
-@@ -1107,6 +1207,11 @@
+@@ -1107,6 +1225,11 @@
  		return -EINVAL;
  
  	mutex_lock(&lease->lock);
@@ -337,7 +360,7 @@ the group has joined every original DMA owner and callback.
  	if (lease->prepared) {
  		ret = -EBUSY;
  		goto out;
-@@ -1129,6 +1234,7 @@
+@@ -1129,6 +1252,7 @@
  		rings->shared[i] = shared[i].geometry;
  	lease->prepared = true;
  out:
