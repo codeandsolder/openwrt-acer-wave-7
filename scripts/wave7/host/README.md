@@ -215,3 +215,34 @@ Endpoint binding does not activate a forwarding rule, change
 ordinary Ethernet traffic, select a wireless link or establish a
 hardware producer fence. Flow policy and CPU fallback must still be
 qualified independently before forwarding through a WLAN VP.
+
+## MPPE indirect flow command ownership
+
+Patch 0521 implements the IPQ5332 indirect table command engine, using the
+stock Wave7 SSDK command and result banks. The lookup payload at 0x2006b0
+is distinct from the key staging bank at 0x200614. IPv4 3/5-tuple rows are
+five/six words, and both IPv6 forms are nine words. Protocol field zero
+selects a 3-tuple; nonzero selects a 5-tuple.
+
+The provider mutex serializes both banks. Insertion accepts only inactive
+rows. A live provider-bound software ticket identifies every possibly
+published command, independently of the wrapping four-bit hardware tag.
+Recover with the original request and ticket, never by resubmitting a
+possibly executed command. A consumed completion is journaled before
+reading the lookup payload. A foreign or multiple completion quarantines
+the engine. The caller must retain policy and dependency ownership while
+the outcome is unresolved, including on a definite hardware rejection.
+
+No probe-time register operation, valid-bit enable, bulk flush or exported
+raw command interface is introduced. This engine is a building block for
+the policy owner, not a Linux flowtable or CPU-fallback implementation.
+
+Run the actual applied-source command and fault-injection fixture:
+
+```sh
+uv run --offline --no-project python -B \
+  scripts/wave7/host/edma-feature-init/test-flow-engine.py \
+  "$KERNEL/drivers/net/ethernet/qualcomm/ppe" "$OUTPUT/ppe-flow-engine"
+```
+
+The fixture is also included in the default source regressions.
