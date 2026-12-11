@@ -193,6 +193,24 @@ For linked provider ABI admission, also require the unnamespaced
 GPL-only exports `qcom_ppe_ds_vp_bind_netdev` and
 `qcom_ppe_ds_resolve_netdev` when a native consumer uses them.
 
+For a Linux flowtable direction, `qcom_ppe_ds_resolve_flow_endpoints()`
+takes the original FLOW_CLS_REPLACE rule and flow block network
+namespace. It resolves the exact ingress ifindex using a tracked
+netdevice reference and the rule-owned egress redirect, with one
+provider lock for both endpoint sets. Both outputs remain untouched on
+failure, including when either capacity is too small. Count-only
+queries are supported independently on either side. The API does
+not acquire RTNL: doing so inside the flow block callback would
+invert the block lock against bind/unbind. It retains all MLD link
+candidates, does not interpret packet transformations, and does not
+grant forwarding authority. The caller must revalidate original
+identities and policy before any later hardware publication.
+
+The provider fixture also exercises namespace collisions, original
+redirect selection, both MLD directions, all-or-nothing capacity and
+reference lifetimes without RTNL. Require the GPL-only
+`qcom_ppe_ds_resolve_flow_endpoints` export when using this API.
+
 Endpoint binding does not activate a forwarding rule, change
 ordinary Ethernet traffic, select a wireless link or establish a
 hardware producer fence. Flow policy and CPU fallback must still be

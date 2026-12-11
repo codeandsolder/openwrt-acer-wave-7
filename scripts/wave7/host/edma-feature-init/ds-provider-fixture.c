@@ -47,9 +47,11 @@ struct device {
 };
 enum { NETREG_REGISTERED = 1, NETREG_UNREGISTERING };
 enum { ARPHRD_ETHER = 1, NETDEV_UNREGISTER = 2, NOTIFY_DONE = 0 };
+struct net;
 struct net_device {
 	struct device dev;
-	int reg_state, type;
+	int reg_state, type, ifindex;
+	struct net *net;
 	unsigned refs;
 };
 typedef bool netdevice_tracker;
@@ -60,6 +62,7 @@ struct netdev_notifier_info { struct net_device *dev; };
 static struct notifier_block *netdev_notifier;
 static bool rtnl_locked;
 #define ASSERT_RTNL() assert(rtnl_locked)
+#define READ_ONCE(x) (x)
 static struct net_device *netdev_notifier_info_to_dev(const struct netdev_notifier_info *info)
 {
 	return info->dev;
@@ -97,6 +100,51 @@ static void netdev_unregister(struct net_device *dev)
 	netdev_notifier->notifier_call(netdev_notifier, NETDEV_UNREGISTER, &info);
 	assert(!dev->refs);
 }
+/* Minimal flowtable callback and namespace environment. The provider
+ * implementation below is compiled unchanged from the kernel source.
+ */
+struct net { struct net_device *devices[4]; };
+static struct net *dev_net(const struct net_device *dev) { return dev->net; }
+static bool net_eq(const struct net *a, const struct net *b) { return a == b; }
+static struct net_device *netdev_get_by_index(struct net *net, int ifindex,
+					      netdevice_tracker *tracker, int gfp)
+{
+	assert(!rtnl_locked);
+	for (unsigned i = 0; i < ARRAY_SIZE(net->devices); i++) {
+		struct net_device *dev = net->devices[i];
+		if (dev && dev->ifindex == ifindex && dev->reg_state == NETREG_REGISTERED) {
+			dev->refs++;
+			*tracker = true;
+			return dev;
+		}
+	}
+	return NULL;
+}
+enum { FLOW_CLS_REPLACE, FLOW_CLS_DESTROY };
+enum { FLOW_DISSECTOR_KEY_META };
+enum { FLOW_ACTION_REDIRECT, FLOW_ACTION_REDIRECT_INGRESS, FLOW_ACTION_MIRRED,
+	FLOW_ACTION_MIRRED_INGRESS, FLOW_ACTION_DROP, FLOW_ACTION_TRAP,
+	FLOW_ACTION_GOTO, FLOW_ACTION_JUMP, FLOW_ACTION_MANGLE,
+	FLOW_ACTION_ACCEPT, FLOW_ACTION_CONTINUE };
+struct flow_dissector_key_meta { int ingress_ifindex; };
+struct flow_match_meta { const struct flow_dissector_key_meta *key, *mask; };
+struct flow_action_entry { int id; struct net_device *dev; };
+struct flow_action { int num_entries; struct flow_action_entry entries[4]; };
+struct flow_rule {
+	bool has_meta;
+	struct flow_dissector_key_meta key, mask;
+	struct flow_action action;
+};
+struct flow_cls_offload { int command; struct flow_rule *rule; };
+static struct flow_rule *flow_cls_offload_flow_rule(const struct flow_cls_offload *cls)
+{ return cls->rule; }
+static bool flow_rule_match_key(const struct flow_rule *rule, int key)
+{ assert(key == FLOW_DISSECTOR_KEY_META); return rule->has_meta; }
+static void flow_rule_match_meta(const struct flow_rule *rule, struct flow_match_meta *meta)
+{ meta->key = &rule->key; meta->mask = &rule->mask; }
+#define flow_action_for_each(i, act, actions) \
+	for ((i) = 0, (act) = (actions)->entries; (i) < (actions)->num_entries; (i)++, (act)++)
+
 struct resource { void (*release)(struct device *, void *); max_align_t data[]; };
 static bool fail_devres, fail_link, fail_alloc, fail_module;
 static unsigned module_refs, heap_leases;
@@ -962,6 +1010,135 @@ static void simultaneous_vp_queues(struct qcom_ppe_ds_lease *first,
 	puts("EDMA simultaneous nodes: independent VP queues and scoped retirement passed");
 }
 
+static void flow_endpoints(struct net_device *mld, struct device *foreign,
+			   const struct qcom_ppe_ds_endpoint *expected)
+{
+	struct net net = { .devices = { &physical, mld } };
+	struct net_device alias = { .reg_state = NETREG_REGISTERED, .ifindex = 12 };
+	struct net other = { .devices = { &alias } };
+	struct qcom_ppe_ds_endpoint in[3], out[3], untouched[3];
+	struct qcom_ppe_ds_endpoint_set ingress = { in, 3, 91 }, egress = { out, 3, 92 };
+	struct flow_rule rule = {
+		.has_meta = true, .key.ingress_ifindex = 12, .mask.ingress_ifindex = -1,
+		.action = { .num_entries = 2,
+			.entries = { { FLOW_ACTION_MANGLE, NULL }, { FLOW_ACTION_REDIRECT, mld } } },
+	};
+	struct flow_cls_offload cls = { FLOW_CLS_REPLACE, &rule };
+	unsigned original_refs = mld->refs;
+
+	assert(!rtnl_locked);
+	physical.net = mld->net = &net;
+	physical.ifindex = 12;
+	mld->ifindex = 13;
+	alias.net = &other;
+	memset(untouched, 0xbc, sizeof(untouched));
+	memcpy(in, untouched, sizeof(in));
+	memcpy(out, untouched, sizeof(out));
+#define RESOLVE() qcom_ppe_ds_resolve_flow_endpoints(&supplier, &net, &cls, &ingress, &egress)
+#define UNCHANGED() do { \
+	assert(ingress.count == 91 && egress.count == 92); \
+	assert(!memcmp(in, untouched, sizeof(in)) && !memcmp(out, untouched, sizeof(out))); \
+	assert(!physical.refs && mld->refs == original_refs && !alias.refs); \
+} while (0)
+	egress.capacity = 2;
+	assert(RESOLVE() == -ENOSPC);
+	UNCHANGED();
+	egress.capacity = 3;
+	ingress.capacity = 0;
+	assert(RESOLVE() == -ENOSPC);
+	UNCHANGED();
+	ingress.capacity = 3;
+	assert(qcom_ppe_ds_resolve_flow_endpoints(foreign, &net, &cls,
+						 &ingress, &egress) == -ENODEV);
+	UNCHANGED();
+	assert(qcom_ppe_ds_resolve_flow_endpoints(&supplier, &other, &cls,
+						 &ingress, &egress) == -ENODEV);
+	UNCHANGED();
+	rule.action.entries[1].dev = &alias;
+	assert(RESOLVE() == -ENODEV);
+	UNCHANGED();
+	/* A registered device in the correct namespace is not necessarily
+	 * a provider endpoint, even if its ifindex matches another netns.
+	 */
+	alias.net = &net;
+	alias.ifindex = 14;
+	net.devices[2] = &alias;
+	assert(RESOLVE() == -ENOENT);
+	UNCHANGED();
+	rule.key.ingress_ifindex = 14;
+	rule.action.entries[1].dev = mld;
+	assert(RESOLVE() == -ENOENT);
+	UNCHANGED();
+	rule.key.ingress_ifindex = 12;
+	rule.mask.ingress_ifindex = 0xff;
+	assert(RESOLVE() == -EOPNOTSUPP);
+	UNCHANGED();
+	rule.mask.ingress_ifindex = -1;
+	rule.action.num_entries = 1;
+	assert(RESOLVE() == -EOPNOTSUPP);
+	UNCHANGED();
+	rule.action.num_entries = 3;
+	rule.action.entries[2] = (struct flow_action_entry){ FLOW_ACTION_REDIRECT, &physical };
+	assert(RESOLVE() == -EOPNOTSUPP);
+	UNCHANGED();
+	const int ambiguous[] = { FLOW_ACTION_DROP, FLOW_ACTION_ACCEPT,
+		FLOW_ACTION_CONTINUE, FLOW_ACTION_MIRRED, FLOW_ACTION_REDIRECT_INGRESS,
+		FLOW_ACTION_MIRRED_INGRESS, FLOW_ACTION_TRAP, FLOW_ACTION_GOTO,
+		FLOW_ACTION_JUMP };
+	for (unsigned i = 0; i < ARRAY_SIZE(ambiguous); i++) {
+		rule.action.entries[2].id = ambiguous[i];
+		assert(RESOLVE() == -EOPNOTSUPP);
+		UNCHANGED();
+	}
+	rule.action.num_entries = 2;
+	rule.has_meta = false;
+	assert(RESOLVE() == -EOPNOTSUPP);
+	UNCHANGED();
+	rule.has_meta = true;
+	cls.command = FLOW_CLS_DESTROY;
+	assert(RESOLVE() == -EINVAL);
+	UNCHANGED();
+	cls.command = FLOW_CLS_REPLACE;
+	mld->reg_state = NETREG_UNREGISTERING;
+	assert(RESOLVE() == -ENODEV);
+	UNCHANGED();
+	mld->reg_state = NETREG_REGISTERED;
+	rule.key.ingress_ifindex = 19;
+	assert(RESOLVE() == -ENODEV);
+	UNCHANGED();
+	rule.key.ingress_ifindex = 12;
+	assert(qcom_ppe_ds_resolve_flow_endpoints(&supplier, &net, &cls,
+						 &ingress, &ingress) == -EINVAL);
+	UNCHANGED();
+	context.ds_error = -EIO;
+	assert(RESOLVE() == -EIO);
+	context.ds_error = 0;
+	UNCHANGED();
+	ingress.entries = egress.entries = NULL;
+	ingress.capacity = egress.capacity = 0;
+	assert(!RESOLVE() && ingress.count == 1 && egress.count == 3);
+	ingress = (struct qcom_ppe_ds_endpoint_set){ in, 3, 0 };
+	egress = (struct qcom_ppe_ds_endpoint_set){ out, 3, 0 };
+	assert(!RESOLVE() && ingress.count == 1 && egress.count == 3);
+	assert(in[0].port == 2 && !in[0].vp_serial);
+	for (unsigned i = 0; i < 3; i++)
+		assert(out[i].vp_serial == expected[i].vp_serial &&
+		       out[i].incarnation == expected[i].incarnation &&
+		       out[i].port == expected[i].port);
+	/* Reverse direction from the same logical MLD must retain all links. */
+	rule.key.ingress_ifindex = 13;
+	rule.action.entries[1].dev = &physical;
+	assert(!RESOLVE() && ingress.count == 3 && egress.count == 1);
+	for (unsigned i = 0; i < 3; i++)
+		assert(in[i].vp_serial == expected[i].vp_serial);
+	assert(out[0].port == 2 && !out[0].vp_serial);
+	assert(!physical.refs && mld->refs == original_refs && !alias.refs);
+	physical.net = mld->net = NULL;
+#undef RESOLVE
+#undef UNCHANGED
+	puts("EDMA flow endpoint projection: namespace, exact rule, paired capacity and all MLD links passed");
+}
+
 static void endpoint_bindings(struct qcom_ppe_ds_lease *lease,
 			      struct qcom_ppe_ds_lease *other,
 			      struct device *a, struct device *b,
@@ -1025,6 +1202,7 @@ static void endpoint_bindings(struct qcom_ppe_ds_lease *lease,
 		assert(matches == 1);
 	}
 	rtnl_locked = false;
+	flow_endpoints(&mld, foreign, observed);
 	assert(!qcom_ppe_ds_vp_release(lease, &local));
 	assert(!qcom_ppe_ds_vp_release(lease, &second));
 	assert(mld.refs == 1);
