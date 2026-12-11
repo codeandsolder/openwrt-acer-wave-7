@@ -51,6 +51,7 @@ struct cell {
 };
 struct regmap {
 	struct cell table[ROW_COUNT], hosts[ROW_COUNT];
+	u32 next_hops[768][4], public_ips[16];
 	u32 staging[4][10], data[2][10], completion[4];
 	unsigned staged[4], accesses, submissions, reads, writes;
 	unsigned delay, result_delay, force_count, host_index_base;
@@ -187,6 +188,19 @@ static const u32 result_regs[] = {
 	WRITE_RESULT, READ_RESULT, HOST_WRITE_RESULT, HOST_READ_RESULT
 };
 
+static u32 *direct_word(struct regmap *map, u32 reg)
+{
+	if (reg >= 0x2004d8 && reg < 0x2004d8 + 16 * 4)
+		return &map->public_ips[(reg - 0x2004d8) / 4];
+	if (reg >= 0x260000 && reg < 0x260000 + 768 * 32) {
+		unsigned offset = reg - 0x260000;
+
+		assert(offset % 32 < 16);
+		return &map->next_hops[offset / 32][offset % 32 / 4];
+	}
+	return NULL;
+}
+
 static int regmap_write(struct regmap *map, u32 reg, u32 value)
 {
 	bool fail = fault(map);
@@ -199,6 +213,11 @@ static int regmap_write(struct regmap *map, u32 reg, u32 value)
 	map->writes++;
 	if (fail && !map->fail_reaches_device)
 		return -EIO;
+	u32 *direct = direct_word(map, reg);
+	if (direct) {
+		*direct = value;
+		return fail ? -EIO : 0;
+	}
 	for (unsigned bank = 0; bank < 4; bank++) {
 		if (reg == command_regs[bank]) {
 			submit(map, bank, value);
@@ -225,6 +244,19 @@ static int regmap_read(struct regmap *map, u32 reg, u32 *value)
 	if (map->fail_reg_read && map->fail_reg == reg) {
 		map->fail_reg_read = false;
 		return -EIO;
+	}
+	u32 *direct = direct_word(map, reg);
+	if (direct) {
+		*value = *direct;
+		return 0;
+	}
+	if (reg >= 0x240000 && reg < 0x240000 + 2048 * 32) {
+		unsigned index = (reg - 0x240000) / 32;
+
+		assert(!(reg % 32));
+		*value = index < ROW_COUNT && map->table[index].used ?
+			 map->table[index].data[0] : 0;
+		return 0;
 	}
 	if (reg >= 0x220000 && reg < 0x220000 + 768 * 16) {
 		unsigned index = (reg - 0x220000) / 16;
@@ -286,6 +318,18 @@ static int regmap_bulk_read(struct regmap *map, u32 reg, u32 *data, unsigned cou
 			return ret;
 	}
 	return 0;
+}
+
+static int regmap_update_bits(struct regmap *map, u32 reg, u32 mask, u32 value)
+{
+	u32 observed;
+	int ret = regmap_read(map, reg, &observed);
+	if (ret)
+		return ret;
+	u32 desired = (observed & ~mask) | (value & mask);
+	if (desired == observed)
+		return 0;
+	return regmap_write(map, reg, desired);
 }
 
 #define regmap_read_poll_timeout(map, reg, value, condition, delay, timeout) \
@@ -355,6 +399,16 @@ static void reset(void)
 	while (ppe.flow_engine.hosts) {
 		struct ppe_host_entry *e = ppe.flow_engine.hosts;
 		ppe.flow_engine.hosts = e->next;
+		devm_kfree(&device, e);
+	}
+	while (ppe.flow_engine.indexed_refs) {
+		struct ppe_indexed_consumer *c = ppe.flow_engine.indexed_refs;
+		ppe.flow_engine.indexed_refs = c->next;
+		devm_kfree(&device, c);
+	}
+	while (ppe.flow_engine.indexed) {
+		struct ppe_indexed_entry *e = ppe.flow_engine.indexed;
+		ppe.flow_engine.indexed = e->next;
 		devm_kfree(&device, e);
 	}
 	assert(!device.allocations);
@@ -1179,8 +1233,11 @@ static void reset_generation(void)
 	puts("PPE reset generation: stale command and host receipts cannot alias a new provider");
 }
 
+/* INDEXED_OWNER_TESTS */
+
 int main(void)
 {
+	indexed_owner_tests();
 	reset_generation();
 	host_sharing_and_retirement();
 	host_recovery();
