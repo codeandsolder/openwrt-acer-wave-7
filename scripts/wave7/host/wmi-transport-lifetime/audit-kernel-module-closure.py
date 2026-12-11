@@ -41,20 +41,26 @@ GPL_LICENSES = {
 }
 
 
-def builtin_symbols(path):
+def symvers_exports(path, owner):
+    """Read one exact Kbuild owner's export policy, without normalizing paths."""
     symbols = {}
     for line in path.read_text().splitlines():
         # Namespace is an optional fifth tab-separated field.
         fields = line.split()
         require(4 <= len(fields) <= 5, 'invalid kernel symbol record')
-        if fields[2] == 'vmlinux':
-            require(fields[1] not in symbols, f'duplicate built-in export: {fields[1]}')
+        if fields[2] == owner:
+            require(fields[1] not in symbols, f'duplicate {owner} export: {fields[1]}')
             require(fields[3] in {'EXPORT_SYMBOL', 'EXPORT_SYMBOL_GPL'},
                     f'unknown export policy: {fields[3]}')
-            symbols[fields[1]] = ('vmlinux', fields[3] == 'EXPORT_SYMBOL_GPL',
+            symbols[fields[1]] = (fields[3] == 'EXPORT_SYMBOL_GPL',
                                   fields[4] if len(fields) == 5 else '')
-    require(symbols, 'no built-in kernel symbols')
     return symbols
+
+
+def builtin_symbols(path):
+    symbols = symvers_exports(path, 'vmlinux')
+    require(symbols, 'no built-in kernel symbols')
+    return {name: ('vmlinux', *policy) for name, policy in symbols.items()}
 
 
 def linked_builtin_symbols(path, image):
@@ -258,6 +264,72 @@ def module_exports(path):
             require(name and name not in exports, f'duplicate/empty module export {name}: {path}')
             exports[name] = (table['Name']['Name'] == '__ksymtab_gpl', namespace)
     return exports
+
+
+def kbuild_vermagic(kernel):
+    """Read the actual common object linked into every Kbuild module."""
+    path = kernel / '.module-common.o'
+    require(path.is_file() and not path.is_symlink(),
+            f'missing regular Kbuild common object: {path}')
+    elf, = json.loads(command('llvm-readobj', '--elf-output-style=JSON',
+                              '--sections', '--file-headers', path))
+    require(elf['ElfHeader']['Type'] == 'Relocatable (0x1)' and
+            elf['FileSummary']['Arch'] == 'aarch64',
+            f'not an ARM64 Kbuild common object: {path}')
+    sections = [item['Section'] for item in elf['Sections']
+                if item['Section']['Name']['Name'] == '.modinfo']
+    require(len(sections) == 1, f'missing or duplicate common .modinfo: {path}')
+    section, = sections
+    require(section['Type']['Name'] == 'SHT_PROGBITS' and
+            0 <= section['Offset'] <= path.stat().st_size and
+            0 < section['Size'] <= path.stat().st_size - section['Offset'],
+            f'invalid common .modinfo: {path}')
+    with path.open('rb') as f:
+        f.seek(section['Offset'])
+        data = f.read(section['Size'])
+    require(len(data) == section['Size'] and data.endswith(b'\0'),
+            f'truncated common .modinfo: {path}')
+    versions = [field.removeprefix(b'vermagic=').decode('ascii').strip()
+                for field in data.split(b'\0') if field.startswith(b'vermagic=')]
+    require(len(versions) == 1 and versions[0],
+            f'missing or duplicate common vermagic: {path}')
+    return versions[0]
+
+
+def verify_module_provider(symvers, kernel, owner, required_gpl=()):
+    """Compare the real unstripped Kbuild provider and its exact metadata."""
+    relative = Path(owner)
+    require(not relative.is_absolute() and '..' not in relative.parts
+            and relative.parts and relative.as_posix() == owner
+            and not owner.endswith('.ko') and owner != 'vmlinux',
+            f'invalid Kbuild module owner: {owner}')
+    path = kernel / (owner + '.ko')
+    require(path.is_file() and not path.is_symlink(),
+            f'missing regular Kbuild module: {path}')
+    name = command('modinfo', '-F', 'name', path).strip().replace('-', '_')
+    require(name == relative.name.replace('-', '_'), f'wrong module identity: {path}')
+    vermagic = command('modinfo', '-F', 'vermagic', path).strip()
+    release = (kernel / 'include/config/kernel.release').read_text().strip()
+    common_vermagic = kbuild_vermagic(kernel)
+    require(release and common_vermagic.split()[:1] == [release] and
+            vermagic == common_vermagic, f'vermagic: {path}')
+    require('modversions' not in vermagic.split(),
+            f'module CRC verification not supported for modversions: {path}')
+    expected = symvers_exports(symvers, owner)
+    actual = module_exports(path)
+    require(expected and actual == expected,
+            f'linked module exports differ from Module.symvers: {owner}; '
+            f'missing={sorted(expected.keys()-actual.keys())} '
+            f'extra={sorted(actual.keys()-expected.keys())} '
+            f'policy={sorted(k for k in actual.keys() & expected.keys() if actual[k] != expected[k])}')
+    required_gpl = set(required_gpl)
+    require(required_gpl <= actual.keys(),
+            f'missing required provider exports: {sorted(required_gpl-actual.keys())}')
+    require(all(actual[symbol] == (True, '') for symbol in required_gpl),
+            'required provider exports must be unnamespaced GPL-only')
+    return dict(provider=owner, provider_sha256=digest(path), vermagic=vermagic,
+                common_object_sha256=digest(kernel / '.module-common.o'),
+                all_exports=actual, qualified_gpl_exports=sorted(required_gpl))
 
 
 def namespace_allowed(namespace, name, imported):
