@@ -560,8 +560,109 @@ static void completion_faults(void)
 	unchanged_reply();
 }
 
+/* Golden words independently generated from the APPE+MPPE reference
+ * bitfield unions, corroborated by the stock Wave7 ARM packing code.
+ */
+static void encoding(void)
+{
+	static const u32 golden[4][9] = {
+		{0x94f891a4, 0xf0abcba5, 0xabcdeb6d, 0xbc92fc01, 0x468},
+		{0x34f991a4, 0xf6789abc, 0xabcdeb6d, 0x61234c01, 0x68bc9fed, 4},
+		{0x94f891a6, 0xf0abcba5, 0x68bc9b6d, 0x0002f004, 0x56789000,
+		 0xabcdef23, 0x789ab901, 0x10db8456, 0x200},
+		{0x74fa91a6, 0xf014babc, 0x68bc9b6d, 0x61234004, 0x56789fed,
+		 0xabcdef23, 0x789ab901, 0x10db8456, 0x200},
+	};
+	for (unsigned shape = 0; shape < 4; shape++) {
+		bool ipv6 = shape >= PPE_FLOW_IPV6_3TUPLE;
+		bool three = !(shape & 1);
+		struct ppe_flow_fields f = {
+			.shape = shape,
+			.protocol = three ? PPE_FLOW_OTHER : ipv6 ? PPE_FLOW_UDP : PPE_FLOW_TCP,
+			.forwarding = three ? PPE_FLOW_BRIDGE : ipv6 ? PPE_FLOW_ROUTE : PPE_FLOW_SNAT,
+			.host_index = 0x1234, .host_index_type = true,
+			.source_l3 = 0xa7, .source_l3_valid = true, .age = 2,
+			.ip_protocol = three ? 47 : 0,
+			.source_port = three ? 0 : 0x1234,
+			.destination_port = three ? 0 : 0xfed6,
+			.deaccelerate = true, .copy_cpu = true, .syn_toggle = true,
+			.priority = 27, .service_code = 0xb6,
+			.vpn = 0xc9, .pmtu = 0x2345, .pmtu_l3 = true,
+		};
+		struct ppe_flow_request req;
+
+		if (ipv6) {
+			f.address[0] = 0x20010db8;
+			f.address[1] = 0x456789ab;
+			f.address[2] = 0x901abcde;
+			f.address[3] = 0xf2356789;
+		} else {
+			f.address[0] = 0xc01abcde;
+		}
+		if (three) {
+			f.action.bridge.next_hop = 0xabc;
+			f.action.bridge.port = 0xa5;
+			f.action.bridge.next_hop_valid = true;
+			f.action.bridge.vlan_format_valid = true;
+			f.action.bridge.svlan = true;
+		} else if (ipv6) {
+			f.action.route.next_hop = 0xabc;
+			f.action.route.port = 0xa5;
+			f.action.route.port_valid = true;
+		} else {
+			f.action.nat.next_hop = 0xabc;
+			f.action.nat.translated_port = 0x6789;
+		}
+
+		assert(!ppe_flow_encode(&f, &req));
+		assert(req.shape == shape && req.operation == PPE_FLOW_INSERT);
+		assert(req.address == PPE_FLOW_BY_KEY && req.index == 0);
+		assert(!memcmp(req.row, golden[shape], sizeof(req.row)));
+
+		/* The original command path consumes precisely the encoded row. */
+		reset();
+		assert(!execute(&req));
+		assert(!reply.rejected);
+		assert(!memcmp(mmio.table[reply.index].data, golden[shape],
+			       sizeof(req.row)));
+	}
+
+	struct ppe_flow_fields f = {
+		.shape = PPE_FLOW_IPV4_5TUPLE,
+		.protocol = PPE_FLOW_UDPLITE,
+		.forwarding = PPE_FLOW_DNAT,
+		.action.nat = { .next_hop = 4095, .translated_port = 65535 },
+	};
+	struct ppe_flow_request req, before;
+	assert(!ppe_flow_encode(&f, &req));
+	assert(req.row[0] == 0x40030000 && req.row[1] == 0x0fffffff);
+	before = req;
+	f.host_index = 8192;
+	assert(ppe_flow_encode(&f, &req) == -ERANGE);
+	assert(!memcmp(&req, &before, sizeof(req)));
+	f.host_index = 0;
+	f.pmtu = 16384;
+	assert(ppe_flow_encode(&f, &req) == -ERANGE);
+	f.pmtu = 0;
+	f.shape = PPE_FLOW_IPV6_5TUPLE;
+	assert(ppe_flow_encode(&f, &req) == -EINVAL);
+	f.action.nat.translated_port = 0;
+	assert(!ppe_flow_encode(&f, &req));
+	assert(req.row[1] == 4095);
+	f.shape = PPE_FLOW_IPV4_3TUPLE;
+	assert(ppe_flow_encode(&f, &req) == -EINVAL);
+	f.protocol = PPE_FLOW_OTHER;
+	f.address[1] = 1;
+	assert(ppe_flow_encode(&f, &req) == -EINVAL);
+	f.address[1] = 0;
+	f.action.nat.next_hop = 4096;
+	assert(ppe_flow_encode(&f, &req) == -ERANGE);
+	puts("PPE flow encoder: stock golden rows and field range checks passed");
+}
+
 int main(void)
 {
+	encoding();
 	lifecycles();
 	invalid_requests();
 	wrap_and_wrong_format();
