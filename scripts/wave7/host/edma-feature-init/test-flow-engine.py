@@ -12,12 +12,14 @@ args.output.mkdir(parents=True, exist_ok=False)
 header = (args.ppe_source / "ppe_flow_engine.h").read_text()
 header += "\n" + (args.ppe_source / "ppe_flow_engine_private.h").read_text()
 source = "\n".join((args.ppe_source / name).read_text()
-                   for name in ("ppe_flow_engine.c", "ppe_host_owner.c", "ppe_indexed_owner.c"))
+                   for name in ("ppe_flow_engine.c", "ppe_host_owner.c", "ppe_indexed_owner.c", "ppe_flow_owner.c"))
 fixture = Path(__file__).with_name("flow-engine-fixture.c").read_text()
 fixture = fixture.replace("/* INDEXED_OWNER_TESTS */",
                           Path(__file__).with_name("indexed-owner-tests.c").read_text())
 fixture = fixture.replace("/* L3_OWNER_TESTS */",
                           Path(__file__).with_name("l3-owner-tests.c").read_text())
+fixture = fixture.replace("/* FLOW_OWNER_TESTS */",
+                          Path(__file__).with_name("flow-owner-tests.c").read_text())
 header = "\n".join(line for line in header.splitlines() if not line.startswith("#include "))
 source = "\n".join(line for line in source.splitlines() if not line.startswith("#include "))
 out = args.output / "fixture.c"

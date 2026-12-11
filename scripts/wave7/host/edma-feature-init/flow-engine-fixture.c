@@ -95,10 +95,15 @@ static bool fault(struct regmap *map)
 	return (int)map->accesses++ == map->fail_access;
 }
 
+static unsigned flow_span(u32 header)
+{
+	return header & 2 ? 2 : 1;
+}
+
 static unsigned key_index(const u32 *row)
 {
 	/* A model of collision/slot selection, not the driver's hash logic. */
-	return row[3] % ROW_COUNT;
+	return row[3] % ROW_COUNT / flow_span(row[0]) * flow_span(row[0]);
 }
 
 static unsigned host_span(u32 header)
@@ -115,13 +120,27 @@ static unsigned model_host_index(const u32 *row)
 	return row[1] % ROW_COUNT / span * span;
 }
 
-static bool host_overlap(const struct regmap *map, unsigned index, unsigned width)
+typedef unsigned (*span_fn)(u32 header);
+
+static bool cell_overlap(const struct cell *cells, span_fn span, unsigned index, unsigned width)
 {
 	for (unsigned i = 0; i < ROW_COUNT; i++)
-		if (map->hosts[i].used && i < index + width &&
-		    index < i + host_span(map->hosts[i].data[0]))
+		if (cells[i].used && i < index + width &&
+		    index < i + span(cells[i].data[0]))
 			return true;
 	return false;
+}
+
+static u32 cell_read(const struct cell *cells, span_fn span, unsigned row_words,
+		     unsigned index, unsigned word)
+{
+	for (unsigned i = 0; i < ROW_COUNT; i++) {
+		if (!cells[i].used || index < i || index >= i + span(cells[i].data[0]))
+			continue;
+		unsigned offset = (index - i) * row_words + word;
+		return offset < 10 ? cells[i].data[offset] : 0;
+	}
+	return 0;
 }
 
 static void submit(struct regmap *map, unsigned bank, u32 command)
@@ -149,11 +168,12 @@ static void submit(struct regmap *map, unsigned bank, u32 command)
 
 		if (op == 0) {
 			assert(!by_index);
-			rejected = host ? host_overlap(map, index - base, host_span(map->staging[bank][0])) : cell->used;
+			rejected = host ? cell_overlap(map->hosts, host_span, index - base, host_span(map->staging[bank][0])) :
+				cell_overlap(map->table, flow_span, index, flow_span(map->staging[bank][0]));
 			if (!rejected) {
 				cell->used = true;
 				memcpy(cell->data, map->staging[bank], sizeof(cell->data));
-				if (host && map->inserted_but_reject)
+				if (map->inserted_but_reject)
 					rejected = true;
 			}
 		} else if (op == 1) {
@@ -271,28 +291,14 @@ static int regmap_read(struct regmap *map, u32 reg, u32 *value)
 		return 0;
 	}
 	if (reg >= 0x240000 && reg < 0x240000 + 2048 * 32) {
-		unsigned index = (reg - 0x240000) / 32;
-
-		assert(!(reg % 32));
-		*value = index < ROW_COUNT && map->table[index].used ?
-			 map->table[index].data[0] : 0;
+		*value = cell_read(map->table, flow_span, 8,
+				   (reg - 0x240000) / 32, (reg % 32) / 4);
 		return 0;
 	}
 	if (reg >= 0x220000 && reg < 0x220000 + 768 * 16) {
-		unsigned index = (reg - 0x220000) / 16;
-		unsigned word = (reg % 16) / 4;
-
-		*value = 0;
 		assert(!map->host_index_base);
-		for (unsigned i = 0; i < ROW_COUNT; i++) {
-			if (!map->hosts[i].used || index < i ||
-			    index >= i + host_span(map->hosts[i].data[0]))
-				continue;
-			unsigned offset = (index - i) * 4 + word;
-			if (offset < 10)
-				*value = map->hosts[i].data[offset];
-			break;
-		}
+		*value = cell_read(map->hosts, host_span, 4,
+				   (reg - 0x220000) / 16, (reg % 16) / 4);
 		return 0;
 	}
 	for (unsigned bank = 0; bank < 4; bank++) {
@@ -375,8 +381,6 @@ static struct ppe_flow_ticket ticket;
 static int raw_execute(struct ppe_device *dev, const struct ppe_flow_request *req,
 		       struct ppe_flow_ticket *t, struct ppe_flow_reply *out)
 {
-	if (req->shape < PPE_HOST_IPV4 || req->shape > PPE_HOST_IPV6_MCAST)
-		return ppe_flow_engine_execute(dev, req, t, out);
 	int ret;
 
 	mutex_lock(&dev->flow_engine.lock);
@@ -392,12 +396,8 @@ static int execute(const struct ppe_flow_request *req)
 
 static int recover(const struct ppe_flow_request *req)
 {
-	if (req->shape < PPE_HOST_IPV4 || req->shape > PPE_HOST_IPV6_MCAST)
-		return ppe_flow_engine_recover(&ppe, req, &ticket, &reply);
-	mutex_lock(&ppe.flow_engine.lock);
-	int ret = ppe_flow_run_locked(&ppe, req, &ticket, &reply);
-	mutex_unlock(&ppe.flow_engine.lock);
-	return ret;
+	assert(ticket.serial);
+	return raw_execute(&ppe, req, &ticket, &reply);
 }
 
 static int competing(const struct ppe_flow_request *req)
@@ -411,6 +411,11 @@ static int competing(const struct ppe_flow_request *req)
 
 static void reset(void)
 {
+	while (ppe.flow_engine.flows) {
+		struct ppe_owned_flow *f = ppe.flow_engine.flows;
+		ppe.flow_engine.flows = f->next;
+		devm_kfree(&device, f);
+	}
 	while (ppe.flow_engine.host_refs) {
 		struct ppe_host_consumer *c = ppe.flow_engine.host_refs;
 		ppe.flow_engine.host_refs = c->next;
@@ -473,37 +478,38 @@ static void lifecycles(void)
 	for (unsigned shape = 0; shape < 4; shape++) {
 		reset();
 		struct ppe_flow_request req = flow(shape);
+		unsigned index = key_index(req.row);
 		mmio.delay = 2;
 		assert(!execute(&req));
-		assert(!reply.rejected && reply.index == 19);
-		assert(mmio.table[19].used && mmio.staged[0] == sizes[shape]);
+		assert(!reply.rejected && reply.index == index);
+		assert(mmio.table[index].used && mmio.staged[0] == sizes[shape]);
 		assert(mmio.staged[1] == 0 && mmio.last_command == 0x300);
-		assert(!memcmp(mmio.table[19].data, req.row, sizes[shape] * sizeof(u32)));
+		assert(!memcmp(mmio.table[index].data, req.row, sizes[shape] * sizeof(u32)));
 
 		/* Collision is a definite result, not a successful installation. */
 		assert(!execute(&req));
-		assert(reply.rejected && mmio.table[19].used);
+		assert(reply.rejected && mmio.table[index].used);
 		req.operation = PPE_FLOW_LOOKUP;
 		assert(!execute(&req));
-		assert(!reply.rejected && reply.index == 19);
+		assert(!reply.rejected && reply.index == index);
 		assert(mmio.staged[1] == sizes[shape]);
 		assert(!memcmp(reply.row, req.row, sizes[shape] * sizeof(u32)));
 		for (unsigned i = sizes[shape]; i < 10; i++)
 			assert(!reply.row[i]);
 
 		req.address = PPE_FLOW_BY_INDEX;
-		req.index = 19;
+		req.index = index;
 		assert(!execute(&req));
-		assert(!reply.rejected && reply.index == 19);
-		assert(mmio.last_command == (0x700 | (19U << 12) | (2U << 5) | 3));
+		assert(!reply.rejected && reply.index == index);
+		assert(mmio.last_command == (0x700 | (index << 12) | (2U << 5) | 3));
 		assert(mmio.staged[1] == sizes[shape]);
 
 		req.operation = PPE_FLOW_DELETE;
 		assert(!execute(&req));
-		assert(!reply.rejected && !mmio.table[19].used);
+		assert(!reply.rejected && !mmio.table[index].used);
 		assert(mmio.staged[0] == 2 * sizes[shape]);
 		assert(!execute(&req));
-		assert(reply.rejected && !mmio.table[19].used);
+		assert(reply.rejected && !mmio.table[index].used);
 		assert(ppe.flow_engine.state == PPE_FLOW_IDLE && !ticket.serial);
 	}
 	puts("PPE flow commands: four row formats, both addressing modes, collision, indexed retirement");
@@ -546,11 +552,11 @@ static void wrap_and_wrong_format(void)
 	assert(!execute(&req));
 	req.operation = PPE_FLOW_LOOKUP;
 	req.address = PPE_FLOW_BY_INDEX;
-	req.index = 19;
+	req.index = key_index(req.row);
 	for (unsigned i = 1; i < 50; i++) {
 		assert(!execute(&req));
 		assert((mmio.last_command & 15) == i % 16);
-		assert(!reply.rejected && reply.index == 19);
+		assert(!reply.rejected && reply.index == req.index);
 	}
 	req.shape = PPE_FLOW_IPV4_5TUPLE;
 	reply = unchanged;
@@ -564,7 +570,7 @@ static void wrap_and_wrong_format(void)
 static void publication_faults(struct ppe_flow_request req, bool host, unsigned width)
 {
 	unsigned total, initial = 8, command = initial + width;
-	struct cell *cell = host ? &mmio.hosts[model_host_index(req.row)] : &mmio.table[19];
+	struct cell *cell = host ? &mmio.hosts[model_host_index(req.row)] : &mmio.table[key_index(req.row)];
 
 	reset();
 	assert(!execute(&req));
@@ -617,7 +623,7 @@ static void publication_faults(struct ppe_flow_request req, bool host, unsigned 
 static void lookup_faults(struct ppe_flow_request req, bool host, unsigned width)
 {
 	unsigned total, baseline, initial = 8, command = initial + width;
-	unsigned index = host ? 0x1000 + model_host_index(req.row) : 19;
+	unsigned index = host ? 0x1000 + model_host_index(req.row) : key_index(req.row);
 	struct cell *cell = host ? &mmio.hosts[index - 0x1000] : &mmio.table[index];
 
 	reset();
@@ -688,7 +694,7 @@ static void late_and_stale_recovery(void)
 	assert(execute(&req) == -ETIMEDOUT);
 	assert(ticket.serial != stale.serial && !mmio.table[19].used);
 	accesses = mmio.accesses;
-	assert(ppe_flow_engine_recover(&ppe, &req, &stale, &reply) == -ESTALE);
+	assert(raw_execute(&ppe, &req, &stale, &reply) == -ESTALE);
 	assert(mmio.accesses == accesses);
 	unchanged_reply();
 	assert(!recover(&req) && !ticket.serial && !reply.rejected);
@@ -706,12 +712,12 @@ static void foreign_provider(void)
 	ppe_flow_engine_init(&other.flow_engine);
 	mmio.delay = 12;
 	assert(execute(&req) == -ETIMEDOUT);
-	assert(ppe_flow_engine_execute(&other, &req, &other_ticket, &reply) == -ETIMEDOUT);
+	assert(raw_execute(&other, &req, &other_ticket, &reply) == -ETIMEDOUT);
 	assert(ticket.serial == other_ticket.serial);
 	unsigned accesses = other_map.accesses;
-	assert(ppe_flow_engine_recover(&other, &req, &ticket, &reply) == -ESTALE);
+	assert(raw_execute(&other, &req, &ticket, &reply) == -ESTALE);
 	assert(other_map.accesses == accesses);
-	assert(!ppe_flow_engine_recover(&other, &req, &other_ticket, &reply));
+	assert(!raw_execute(&other, &req, &other_ticket, &reply));
 	assert(!other_ticket.owner && !other_ticket.serial);
 	assert(!recover(&req));
 	assert(!ticket.owner && !ticket.serial);
@@ -1202,7 +1208,10 @@ static void host_alignment_and_allocation(void)
 	u16 index;
 
 	assert(!ppe_host_encode(&f, &raw));
-	assert(ppe_flow_engine_execute(&ppe, &raw, &ticket, &reply) == -EINVAL);
+	struct ppe_flow_fields invalid = { .shape = raw.shape };
+	struct ppe_host_ref no_host = {};
+	struct ppe_owned_flow_ref no_flow = {};
+	assert(ppe_owned_flow_install(&ppe, &invalid, &no_host, NULL, NULL, &no_flow) == -EINVAL);
 	assert(!mmio.accesses);
 	fail_allocation = true;
 	assert(ppe_host_acquire(&ppe, &f, &a) == -ENOMEM);
@@ -1248,15 +1257,18 @@ static void reset_generation(void)
 	assert(execute(&req) == -ETIMEDOUT);
 	assert(prior.owner == ticket.owner && prior.serial == ticket.serial);
 	assert(prior.generation != ticket.generation);
-	assert(ppe_flow_engine_recover(&ppe, &req, &prior, &reply) == -ESTALE);
+	assert(raw_execute(&ppe, &req, &prior, &reply) == -ESTALE);
 	assert(!recover(&req));
 	puts("PPE reset generation: stale command and host receipts cannot alias a new provider");
 }
 
 /* INDEXED_OWNER_TESTS */
 
+/* FLOW_OWNER_TESTS */
+
 int main(void)
 {
+	flow_owner_tests();
 	indexed_owner_tests();
 	reset_generation();
 	host_sharing_and_retirement();
