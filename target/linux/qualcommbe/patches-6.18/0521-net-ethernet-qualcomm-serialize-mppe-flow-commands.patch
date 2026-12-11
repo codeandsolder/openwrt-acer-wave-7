@@ -1,0 +1,528 @@
+Subject: [PATCH] net: ethernet: qualcomm: serialize original MPPE flow commands
+
+Use one provider-owned transaction for both indirect command banks.
+Validate row format and address, correlate the original result, and retain
+uncertain publication for exact completion recovery rather than replay.
+Insert only inactive rows pending policy-owned admission.
+No hardware forwarding is admitted by this internal command engine.
+
+---
+diff --git a/drivers/net/ethernet/qualcomm/ppe/Makefile b/drivers/net/ethernet/qualcomm/ppe/Makefile
+--- a/drivers/net/ethernet/qualcomm/ppe/Makefile
++++ b/drivers/net/ethernet/qualcomm/ppe/Makefile
+@@ -4,7 +4,7 @@
+ #
+ 
+ obj-$(CONFIG_QCOM_PPE) += qcom-ppe.o
+-qcom-ppe-objs := ppe.o ppe_config.o ppe_debugfs.o ppe_port.o ppe_api.o
++qcom-ppe-objs := ppe.o ppe_config.o ppe_debugfs.o ppe_port.o ppe_api.o ppe_flow_engine.o
+ 
+ #EDMA
+ qcom-ppe-objs += edma.o edma_ds.o edma_cfg_rx.o edma_cfg_tx.o edma_debugfs.o edma_port.o edma_rx.o edma_tx.o edma_ethtool.o
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe.h b/drivers/net/ethernet/qualcomm/ppe/ppe.h
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe.h
+@@ -8,6 +8,8 @@
+ 
+ #include <linux/compiler.h>
+ #include <linux/interconnect.h>
++
++#include "ppe_flow_engine.h"
+ 
+ struct device;
+ struct regmap;
+@@ -39,6 +41,7 @@
+  * @num_ports: Number of PPE ports.
+  * @debugfs_root: Debugfs root entry.
+  * @ports: PPE MAC ports.
++ * @flow_engine: Original indirect flow command owner.
+  * @num_icc_paths: Number of interconnect paths.
+  * @icc_paths: Interconnect path array.
+  *
+@@ -54,6 +57,7 @@
+ 	unsigned int num_ports;
+ 	struct dentry *debugfs_root;
+ 	struct ppe_ports *ports;
++	struct ppe_flow_engine flow_engine;
+ 	unsigned int num_icc_paths;
+ 	struct icc_bulk_data icc_paths[] __counted_by(num_icc_paths);
+ };
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe.c b/drivers/net/ethernet/qualcomm/ppe/ppe.c
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe.c
+@@ -342,6 +342,7 @@
+ 	ppe_dev->clk_rate = data->ppe_rate;
+ 	ppe_dev->num_ports = data->num_ports;
+ 	ppe_dev->num_icc_paths = data->num_icc_paths;
++	ppe_flow_engine_init(&ppe_dev->flow_engine);
+ 
+ 	ret = ppe_clock_init_and_reset(ppe_dev, data);
+ 	if (ret)
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
+@@ -0,0 +1,110 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __PPE_FLOW_ENGINE_H__
++#define __PPE_FLOW_ENGINE_H__
++
++#include <linux/mutex.h>
++#include <linux/types.h>
++
++struct ppe_device;
++struct ppe_flow_engine;
++
++#define PPE_FLOW_ROW_WORDS	9
++
++enum ppe_flow_shape {
++	PPE_FLOW_IPV4_3TUPLE,
++	PPE_FLOW_IPV4_5TUPLE,
++	PPE_FLOW_IPV6_3TUPLE,
++	PPE_FLOW_IPV6_5TUPLE,
++};
++
++enum ppe_flow_operation {
++	PPE_FLOW_LOOKUP,
++	PPE_FLOW_INSERT,
++	PPE_FLOW_DELETE,
++};
++
++enum ppe_flow_address {
++	PPE_FLOW_BY_KEY,
++	PPE_FLOW_BY_INDEX,
++};
++
++/*
++ * Internal command engine only. The original Linux policy owner must
++ * supply the complete encoded row, retain every dependent resource and
++ * serialize policy changes through the actual hardware transaction.
++ * A hardware result alone is not a producer fence or route admission.
++ */
++struct ppe_flow_request {
++	enum ppe_flow_operation operation;
++	enum ppe_flow_address address;
++	enum ppe_flow_shape shape;
++	u16 index;
++	u32 row[PPE_FLOW_ROW_WORDS];
++};
++
++struct ppe_flow_reply {
++	u16 index;
++	bool rejected;
++	u32 row[PPE_FLOW_ROW_WORDS];
++};
++
++/* Non-repeating identity of one potentially issued command. */
++struct ppe_flow_ticket {
++	struct ppe_flow_engine *owner;
++	u64 serial;
++};
++
++enum ppe_flow_engine_state {
++	PPE_FLOW_IDLE,
++	PPE_FLOW_AWAITING,
++	PPE_FLOW_READBACK,
++	PPE_FLOW_QUARANTINED,
++};
++
++/*
++ * One owner for both indirect command banks. Retain the exact potentially
++ * published command and any consumed result. Only the original command's
++ * completion or physical reset can resolve ambiguous publication.
++ */
++struct ppe_flow_engine {
++	struct mutex lock; /* Serializes both command banks and pending identity. */
++	struct ppe_flow_request pending;
++	struct ppe_flow_reply observed;
++	enum ppe_flow_engine_state state;
++	u64 next_serial;
++	u64 pending_serial;
++	u8 next_id;
++	u8 pending_id;
++};
++
++void ppe_flow_engine_init(struct ppe_flow_engine *engine);
++
++/*
++ * Return zero only for an observed, matching hardware result (which can
++ * report rejection). Errors leave reply unchanged. Rejection does not
++ * distinguish absence, collision or other table errors. The policy
++ * owner must not discard original resources based on rejection alone.
++ * The caller supplies an empty ticket, retained with its exact original
++ * request. A potentially issued command assigns a nonzero ticket before
++ * the command write. A definitive completion clears it; uncertainty
++ * leaves it assigned. Never replace or drop an outstanding ticket.
++ * Tickets are scoped to the live provider lifetime. Insertions must be
++ * inactive; enabling requires a separate policy-owned transaction.
++ * No global flush, numeric port inference or raw exported userspace API.
++ */
++int ppe_flow_engine_execute(struct ppe_device *ppe,
++			    const struct ppe_flow_request *request,
++			    struct ppe_flow_ticket *ticket,
++			    struct ppe_flow_reply *reply);
++
++/*
++ * Resume observation of the original journaled request. Never reissue a
++ * command. The caller retains the original policy and resource ownership.
++ * A foreign/multiple result quarantines the engine until physical reset.
++ */
++int ppe_flow_engine_recover(struct ppe_device *ppe,
++			    const struct ppe_flow_request *original,
++			    struct ppe_flow_ticket *ticket,
++			    struct ppe_flow_reply *reply);
++
++#endif
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c
+@@ -0,0 +1,348 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Original APPE/MPPE indirect flow command ownership. */
++#include <linux/bitfield.h>
++#include <linux/errno.h>
++#include <linux/regmap.h>
++#include <linux/string.h>
++
++#include "ppe.h"
++#include "ppe_flow_engine.h"
++
++/*
++ * Wave7 stock qca-ssdk.ko: hppe_in_flow_tbl_{op,rd_op}_set,
++ * hppe_flow_{op,get}_common, and their result readers. The result data
++ * bank is separate from the lookup key staging bank.
++ */
++#define PPE_FLOW_OP			0x200528
++#define PPE_FLOW_OP_DATA		0x200550
++#define PPE_FLOW_OP_RESULT		0x2005c4
++#define PPE_FLOW_RD_OP			0x2005ec
++#define PPE_FLOW_RD_DATA		0x200614
++#define PPE_FLOW_RD_RESULT		0x200688
++#define PPE_FLOW_RD_RESULT_DATA		0x2006b0
++
++#define PPE_FLOW_CMD_ID			GENMASK(3, 0)
++#define PPE_FLOW_CMD_OP			GENMASK(7, 5)
++#define PPE_FLOW_CMD_HASH_BANKS		GENMASK(9, 8)
++#define PPE_FLOW_CMD_INDEX_MODE		BIT(10)
++#define PPE_FLOW_CMD_INDEX		GENMASK(23, 12)
++#define PPE_FLOW_CMD_BUSY		BIT(25)
++
++#define PPE_FLOW_RESULT_ID		GENMASK(3, 0)
++#define PPE_FLOW_RESULT_REJECTED	BIT(4)
++#define PPE_FLOW_RESULT_INDEX		GENMASK(16, 5)
++#define PPE_FLOW_RESULT_COUNT		GENMASK(20, 17)
++
++#define PPE_FLOW_ROW_VALID		BIT(0)
++#define PPE_FLOW_ROW_IPV6		BIT(1)
++#define PPE_FLOW_ROW_PROTOCOL		GENMASK(17, 16)
++#define PPE_FLOW_PROTOCOL_3TUPLE	0
++
++#define PPE_FLOW_HW_INSERT		0
++#define PPE_FLOW_HW_DELETE		1
++#define PPE_FLOW_HW_LOOKUP		2
++
++/* Bounded process-context wait; no spinlock is held. */
++#define PPE_FLOW_POLL_US		10
++#define PPE_FLOW_TIMEOUT_US		10000
++
++struct ppe_flow_bank {
++	u32 command;
++	u32 staging;
++	u32 result;
++};
++
++static const struct ppe_flow_bank write_bank = {
++	.command = PPE_FLOW_OP,
++	.staging = PPE_FLOW_OP_DATA,
++	.result = PPE_FLOW_OP_RESULT,
++};
++
++static const struct ppe_flow_bank read_bank = {
++	.command = PPE_FLOW_RD_OP,
++	.staging = PPE_FLOW_RD_DATA,
++	.result = PPE_FLOW_RD_RESULT,
++};
++
++void ppe_flow_engine_init(struct ppe_flow_engine *engine)
++{
++	mutex_init(&engine->lock);
++	engine->next_serial = 1;
++}
++
++/* Exact stock payload widths, including the APPE IPv4 PMTU extension. */
++static unsigned int ppe_flow_words(enum ppe_flow_shape shape)
++{
++	switch (shape) {
++	case PPE_FLOW_IPV4_3TUPLE:
++		return 5;
++	case PPE_FLOW_IPV4_5TUPLE:
++		return 6;
++	case PPE_FLOW_IPV6_3TUPLE:
++	case PPE_FLOW_IPV6_5TUPLE:
++		return 9;
++	default:
++		return 0;
++	}
++}
++
++static bool ppe_flow_shape_matches(enum ppe_flow_shape shape, u32 word)
++{
++	bool ipv6 = shape == PPE_FLOW_IPV6_3TUPLE || shape == PPE_FLOW_IPV6_5TUPLE;
++	bool three = shape == PPE_FLOW_IPV4_3TUPLE || shape == PPE_FLOW_IPV6_3TUPLE;
++
++	return !!(word & PPE_FLOW_ROW_IPV6) == ipv6 &&
++	       (FIELD_GET(PPE_FLOW_ROW_PROTOCOL, word) == PPE_FLOW_PROTOCOL_3TUPLE) == three;
++}
++
++/*
++ * Check both banks, because their commands share one flow table. A
++ * preexisting result might belong to an old hardware owner. Never drain
++ * and silently adopt it, or reuse its tag for a new command.
++ */
++static int ppe_flow_bank_idle(struct regmap *map, const struct ppe_flow_bank *bank)
++{
++	u32 value;
++	int ret;
++
++	ret = regmap_read(map, bank->command, &value);
++	if (ret)
++		return ret;
++	if (value & PPE_FLOW_CMD_BUSY)
++		return -EBUSY;
++
++	ret = regmap_read(map, bank->result, &value);
++	if (ret)
++		return ret;
++	if (value & PPE_FLOW_RESULT_COUNT)
++		return -EPROTO;
++
++	return 0;
++}
++
++static int ppe_flow_validate(const struct ppe_flow_request *request)
++{
++	if (!ppe_flow_words(request->shape) ||
++	    request->operation > PPE_FLOW_DELETE ||
++	    request->operation < PPE_FLOW_LOOKUP ||
++	    request->address > PPE_FLOW_BY_INDEX ||
++	    request->address < PPE_FLOW_BY_KEY)
++		return -EINVAL;
++
++	if (request->address == PPE_FLOW_BY_INDEX) {
++		/* Stock insertion stages the row in hash mode only. */
++		if (request->operation == PPE_FLOW_INSERT ||
++		    request->index > FIELD_MAX(PPE_FLOW_CMD_INDEX))
++			return -EINVAL;
++	} else if (request->index ||
++		   !ppe_flow_shape_matches(request->shape, request->row[0])) {
++		return -EINVAL;
++	}
++
++	if (request->operation == PPE_FLOW_INSERT &&
++	    request->row[0] & PPE_FLOW_ROW_VALID)
++		return -EINVAL;
++
++	return 0;
++}
++
++static u32 ppe_flow_command(const struct ppe_flow_request *request, u8 id)
++{
++	u32 op, command;
++
++	switch (request->operation) {
++	case PPE_FLOW_INSERT:
++		op = PPE_FLOW_HW_INSERT;
++		break;
++	case PPE_FLOW_DELETE:
++		op = PPE_FLOW_HW_DELETE;
++		break;
++	default:
++		op = PPE_FLOW_HW_LOOKUP;
++		break;
++	}
++
++	command = FIELD_PREP(PPE_FLOW_CMD_ID, id) |
++		  FIELD_PREP(PPE_FLOW_CMD_OP, op) | PPE_FLOW_CMD_HASH_BANKS;
++	if (request->address == PPE_FLOW_BY_INDEX)
++		command |= PPE_FLOW_CMD_INDEX_MODE |
++			   FIELD_PREP(PPE_FLOW_CMD_INDEX, request->index);
++
++	return command;
++}
++
++static bool ppe_flow_same_request(const struct ppe_flow_request *a,
++				  const struct ppe_flow_request *b)
++{
++	return a->operation == b->operation && a->address == b->address &&
++	       a->shape == b->shape && a->index == b->index &&
++	       !memcmp(a->row, b->row, sizeof(a->row));
++}
++
++static int ppe_flow_observe_locked(struct ppe_device *ppe,
++				   struct ppe_flow_reply *reply)
++{
++	struct ppe_flow_engine *engine = &ppe->flow_engine;
++	const struct ppe_flow_request *request = &engine->pending;
++	struct regmap *map = ppe->regmap;
++	const struct ppe_flow_bank *bank;
++	u32 result;
++	int ret;
++
++	bank = request->operation == PPE_FLOW_LOOKUP ? &read_bank : &write_bank;
++	if (engine->state == PPE_FLOW_AWAITING) {
++		ret = regmap_read_poll_timeout(map, bank->result, result,
++					       result & PPE_FLOW_RESULT_COUNT,
++					       PPE_FLOW_POLL_US, PPE_FLOW_TIMEOUT_US);
++		if (ret)
++			return ret;
++		if (FIELD_GET(PPE_FLOW_RESULT_COUNT, result) != 1 ||
++		    FIELD_GET(PPE_FLOW_RESULT_ID, result) != engine->pending_id)
++			goto foreign;
++
++		engine->observed = (struct ppe_flow_reply) {
++			.index = FIELD_GET(PPE_FLOW_RESULT_INDEX, result),
++			.rejected = !!(result & PPE_FLOW_RESULT_REJECTED),
++		};
++		if (!engine->observed.rejected &&
++		    request->address == PPE_FLOW_BY_INDEX &&
++		    engine->observed.index != request->index)
++			goto foreign;
++
++		/* The result register may have popped the completion.
++		 * Preserve it before reading the separate data bank.
++		 */
++		engine->state = PPE_FLOW_READBACK;
++	}
++
++	if (!engine->observed.rejected && request->operation == PPE_FLOW_LOOKUP) {
++		ret = regmap_bulk_read(map, PPE_FLOW_RD_RESULT_DATA,
++				       engine->observed.row,
++				       ppe_flow_words(request->shape));
++		if (ret)
++			return ret;
++		if (!ppe_flow_shape_matches(request->shape, engine->observed.row[0])) {
++			/* The lookup completed, but this is another format. */
++			engine->state = PPE_FLOW_IDLE;
++			return -EPROTOTYPE;
++		}
++	}
++
++	*reply = engine->observed;
++	engine->state = PPE_FLOW_IDLE;
++	return 0;
++
++foreign:
++	engine->state = PPE_FLOW_QUARANTINED;
++	return -EPROTO;
++}
++
++static int ppe_flow_execute_locked(struct ppe_device *ppe,
++				   const struct ppe_flow_request *request,
++				   struct ppe_flow_ticket *ticket,
++				   struct ppe_flow_reply *reply)
++{
++	struct ppe_flow_engine *engine = &ppe->flow_engine;
++	struct regmap *map = ppe->regmap;
++	const struct ppe_flow_bank *bank;
++	unsigned int words = ppe_flow_words(request->shape);
++	u32 command;
++	int ret;
++
++	if (engine->state == PPE_FLOW_QUARANTINED)
++		return -EIO;
++	if (engine->state != PPE_FLOW_IDLE)
++		return -EBUSY;
++	if (!engine->next_serial)
++		return -EOVERFLOW;
++
++	ret = ppe_flow_bank_idle(map, &write_bank);
++	if (!ret)
++		ret = ppe_flow_bank_idle(map, &read_bank);
++	if (ret) {
++		/* No known original command owns this possible result. */
++		engine->state = PPE_FLOW_QUARANTINED;
++		return ret;
++	}
++
++	bank = request->operation == PPE_FLOW_LOOKUP ? &read_bank : &write_bank;
++	if (request->address == PPE_FLOW_BY_KEY) {
++		/* Staging is not table publication. Retry overwrites all
++		 * words of the same selected row format before issuing.
++		 */
++		ret = regmap_bulk_write(map, bank->staging, request->row, words);
++		if (ret)
++			return ret;
++	}
++
++	engine->pending = *request;
++	engine->pending_serial = engine->next_serial++;
++	ticket->owner = engine;
++	ticket->serial = engine->pending_serial;
++	engine->pending_id = engine->next_id;
++	engine->next_id = (engine->next_id + 1) & FIELD_MAX(PPE_FLOW_CMD_ID);
++	command = ppe_flow_command(request, engine->pending_id);
++	/* A failed write may have reached the hardware. Journal first. */
++	engine->state = PPE_FLOW_AWAITING;
++	ret = regmap_write(map, bank->command, command);
++	if (ret)
++		return ret;
++
++	return ppe_flow_observe_locked(ppe, reply);
++}
++
++int ppe_flow_engine_execute(struct ppe_device *ppe,
++			    const struct ppe_flow_request *request,
++			    struct ppe_flow_ticket *ticket,
++			    struct ppe_flow_reply *reply)
++{
++	int ret;
++
++	if (!ppe || !request || !ticket || ticket->owner || ticket->serial || !reply)
++		return -EINVAL;
++	/* This command layout is corroborated by the actual Wave7 MPPE
++	 * stock object. Do not select it by assuming all PPEs match.
++	 */
++	if (ppe->type != IPQ5332_PPE)
++		return -EOPNOTSUPP;
++	ret = ppe_flow_validate(request);
++	if (ret)
++		return ret;
++
++	mutex_lock(&ppe->flow_engine.lock);
++	ret = ppe_flow_execute_locked(ppe, request, ticket, reply);
++	if (ppe->flow_engine.state == PPE_FLOW_IDLE)
++		*ticket = (struct ppe_flow_ticket) {};
++	mutex_unlock(&ppe->flow_engine.lock);
++	return ret;
++}
++
++int ppe_flow_engine_recover(struct ppe_device *ppe,
++			    const struct ppe_flow_request *original,
++			    struct ppe_flow_ticket *ticket,
++			    struct ppe_flow_reply *reply)
++{
++	struct ppe_flow_engine *engine;
++	int ret;
++
++	if (!ppe || !original || !ticket || !ticket->serial || !reply)
++		return -EINVAL;
++	if (ppe->type != IPQ5332_PPE)
++		return -EOPNOTSUPP;
++
++	engine = &ppe->flow_engine;
++	mutex_lock(&engine->lock);
++	if (engine->state == PPE_FLOW_QUARANTINED) {
++		ret = -EIO;
++	} else if (ticket->owner != engine || engine->state == PPE_FLOW_IDLE ||
++		 ticket->serial != engine->pending_serial ||
++		 !ppe_flow_same_request(original, &engine->pending)) {
++		ret = -ESTALE;
++	} else {
++		ret = ppe_flow_observe_locked(ppe, reply);
++		if (engine->state == PPE_FLOW_IDLE)
++			*ticket = (struct ppe_flow_ticket) {};
++	}
++	mutex_unlock(&engine->lock);
++	return ret;
++}

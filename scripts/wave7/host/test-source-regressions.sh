@@ -17,7 +17,7 @@ ppe="$kernel/drivers/net/ethernet/qualcomm/ppe"
 rtl="$kernel/drivers/net/dsa/realtek/rtl8365mb_main.c"
 wifi="$root/wmi-transport-lifetime"
 [[ -f "$ppe/edma.c" && -f "$rtl" && -f "$ath/wifi7/dp_tx.c" && -f "$backports/net/mac80211/tx.c" && -x "$ucode" ]]
-tests=(packet-steering edma-ds edma-ds-provider dma-no-bounce edma-rx edma-tx rtl-policy rtl-recovery
+tests=(packet-steering edma-ds edma-ds-provider ppe-flow-engine dma-no-bounce edma-rx edma-tx rtl-policy rtl-recovery
        tx-aql-ownership tx-completion-batching tx-retirement-batch monitor-refill
        tx-scatter-gather tx-tso wmi-service-capabilities)
 if (( $# == 0 )); then set -- "${tests[@]}"; fi
@@ -46,6 +46,7 @@ run_test() {
         packet-steering) args=("$wifi/test-packet-steering.py" "$ucode" "$output/$name");;
         edma-ds) args=("$root/edma-feature-init/test-ds-resources.py" "$ppe" "$output/$name");;
         edma-ds-provider) args=("$root/edma-feature-init/test-ds-provider.py" "$ppe" "$output/$name");;
+        ppe-flow-engine) args=("$root/edma-feature-init/test-flow-engine.py" "$ppe" "$output/$name");;
         dma-no-bounce) args=("$root/edma-feature-init/test-dma-no-bounce.py" "$kernel" "$output/$name");;
         edma-rx) args=("$root/edma-feature-init/test-rx-ownership.py" "$ppe" "$output/$name");;
         edma-tx) args=("$root/edma-tx-ownership/test-ownership.py" "$kernel" "$output/$name");;
