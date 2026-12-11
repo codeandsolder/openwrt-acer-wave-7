@@ -265,3 +265,22 @@ bit without asserting physical table capacity. No second hardware command
 owner is introduced; pending publication in either table excludes all new
 commands until the original result is joined. Host dependencies still
 require an exact retained-resource owner, not simply a successful insert.
+
+Patch 0524 adds the original host dependency owner. The stock MPPE
+capacity is 768 base host slots, with widths/alignment 1, 2, 2 and 4 for
+IPv4, IPv6, IPv4 multicast and IPv6 multicast respectively. The owner
+verifies the direct table is empty before its first allocation after
+the provider reset; it neither flushes nor adopts foreign rows. One
+exact host key can be shared only if all documented row fields agree,
+and every new reference is verified by an indexed hardware readback.
+Original reference serials and reset generations prevent stale reuse.
+A rejected insertion is followed by a read-only scan of possible key
+positions; absence releases the provisional reservation, while possible
+unexpected publication preserves the original reference. Final release
+verifies and deletes the original row, with the original transaction
+journal used for delayed results and interrupted readbacks. Raw host
+commands are private to this owner.
+
+Host references must be retained by the future flow policy owner until
+the corresponding flow and producer effects have retired. These patches
+do not enable forwarding or establish a physical DMA fence.

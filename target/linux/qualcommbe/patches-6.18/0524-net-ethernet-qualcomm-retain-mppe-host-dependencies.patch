@@ -1,0 +1,993 @@
+Subject: [PATCH] net: ethernet: qualcomm: retain original MPPE host dependencies
+
+Verify exclusive host inventory after reset, share only exact rows,
+retain original consumer references and verify before last deletion.
+Recover ambiguous publication through the original command journal.
+Reject raw host commands outside the dependency owner.
+
+---
+diff --git a/drivers/net/ethernet/qualcomm/ppe/Makefile b/drivers/net/ethernet/qualcomm/ppe/Makefile
+--- a/drivers/net/ethernet/qualcomm/ppe/Makefile
++++ b/drivers/net/ethernet/qualcomm/ppe/Makefile
+@@ -4,7 +4,7 @@
+ #
+ 
+ obj-$(CONFIG_QCOM_PPE) += qcom-ppe.o
+-qcom-ppe-objs := ppe.o ppe_config.o ppe_debugfs.o ppe_port.o ppe_api.o ppe_flow_engine.o
++qcom-ppe-objs := ppe.o ppe_config.o ppe_debugfs.o ppe_port.o ppe_api.o ppe_flow_engine.o ppe_host_owner.o
+ 
+ #EDMA
+ qcom-ppe-objs += edma.o edma_ds.o edma_cfg_rx.o edma_cfg_tx.o edma_debugfs.o edma_port.o edma_rx.o edma_tx.o edma_ethtool.o
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe.c b/drivers/net/ethernet/qualcomm/ppe/ppe.c
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe.c
+@@ -342,11 +342,12 @@
+ 	ppe_dev->clk_rate = data->ppe_rate;
+ 	ppe_dev->num_ports = data->num_ports;
+ 	ppe_dev->num_icc_paths = data->num_icc_paths;
++
++	ret = ppe_clock_init_and_reset(ppe_dev, data);
++	if (ret)
++		return dev_err_probe(dev, ret, "PPE clock config failed\n");
++
+ 	ppe_flow_engine_init(&ppe_dev->flow_engine);
+-
+-	ret = ppe_clock_init_and_reset(ppe_dev, data);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "PPE clock config failed\n");
+ 
+ 	ret = ppe_hw_config(ppe_dev);
+ 	if (ret)
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
+@@ -144,7 +144,27 @@
+ /* Non-repeating identity of one potentially issued command. */
+ struct ppe_flow_ticket {
+ 	struct ppe_flow_engine *owner;
++	u64 generation;
+ 	u64 serial;
++};
++
++struct ppe_host_entry;
++struct ppe_host_consumer;
++
++/* One original consumer of a verified host row, not a bare index. */
++struct ppe_host_ref {
++	struct ppe_flow_engine *owner;
++	u64 generation;
++	u64 serial;
++};
++
++enum ppe_host_stage {
++	PPE_HOST_INSERTING,
++	PPE_HOST_REJECT_CHECK,
++	PPE_HOST_VERIFYING,
++	PPE_HOST_SHARING,
++	PPE_HOST_RETIRE_CHECK,
++	PPE_HOST_DELETING,
+ };
+ 
+ enum ppe_flow_engine_state {
+@@ -164,13 +184,45 @@
+ 	struct ppe_flow_request pending;
+ 	struct ppe_flow_reply observed;
+ 	enum ppe_flow_engine_state state;
++	u64 generation;
+ 	u64 next_serial;
+ 	u64 pending_serial;
+ 	u8 next_id;
+ 	u8 pending_id;
+-};
+-
++	struct ppe_host_entry *hosts;
++	struct ppe_host_consumer *host_refs;
++	struct ppe_host_consumer *host_pending;
++	struct ppe_flow_ticket host_ticket;
++	enum ppe_host_stage host_stage;
++	u64 next_host_serial;
++	unsigned int host_slots;
++	bool host_qualified;
++	bool host_quarantined;
++};
++
++/* Initialize once after the provider's successful physical PPE reset. */
+ void ppe_flow_engine_init(struct ppe_flow_engine *engine);
++
++/*
++ * Acquire one dependency from the original provider. The caller retains
++ * its other resources and the returned reference, including on failure
++ * if a nonzero reference is returned. Resume that exact operation.
++ * Host refs are valid only within the original provider lifetime.
++ */
++int ppe_host_acquire(struct ppe_device *ppe, const struct ppe_host_fields *fields,
++		     struct ppe_host_ref *ref);
++int ppe_host_resume(struct ppe_device *ppe, struct ppe_host_ref *ref);
++
++/* Index projection is valid while the original reference is retained. */
++int ppe_host_index(struct ppe_device *ppe, const struct ppe_host_ref *ref,
++		   u16 *index);
++
++/*
++ * Retire only after the caller has joined all original flow and producer
++ * effects. The last consumer verifies the row and deletes it; ambiguous
++ * operations retain the exact reference until recovery or physical reset.
++ */
++int ppe_host_release(struct ppe_device *ppe, struct ppe_host_ref *ref);
+ 
+ /*
+  * Return zero only for an observed, matching hardware result (which can
+@@ -183,8 +235,7 @@
+  * leaves it assigned. Never replace or drop an outstanding ticket.
+  * Tickets are scoped to the live provider lifetime. Flow insertions must
+  * be inactive; enabling requires a separate policy-owned transaction.
+- * Host rows are dependencies and may be valid. The policy owner must
+- * retain and verify their exact contents before attaching a flow.
++ * Host commands are private to the original host dependency owner.
+  * No global flush, numeric port inference or raw exported userspace API.
+  */
+ int ppe_flow_engine_execute(struct ppe_device *ppe,
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c
+@@ -8,6 +8,7 @@
+ 
+ #include "ppe.h"
+ #include "ppe_flow_engine.h"
++#include "ppe_flow_engine_private.h"
+ 
+ /*
+  * Wave7 stock qca-ssdk.ko: hppe_in_flow_tbl_{op,rd_op}_set,
+@@ -99,14 +100,23 @@
+ 	return (result >> table->count_shift) & 0xf;
+ }
+ 
++/* Internal receipts cannot alias a different reset at the same address. */
++static DEFINE_MUTEX(ppe_flow_generation_lock);
++static u64 ppe_flow_generation;
++
+ void ppe_flow_engine_init(struct ppe_flow_engine *engine)
+ {
+ 	mutex_init(&engine->lock);
++	mutex_lock(&ppe_flow_generation_lock);
++	if (ppe_flow_generation != U64_MAX)
++		engine->generation = ++ppe_flow_generation;
++	mutex_unlock(&ppe_flow_generation_lock);
+ 	engine->next_serial = 1;
++	engine->next_host_serial = 1;
+ }
+ 
+ /* Exact stock payload widths, including the APPE IPv4 PMTU extension. */
+-static unsigned int ppe_flow_words(enum ppe_flow_shape shape)
++unsigned int ppe_flow_row_words(enum ppe_flow_shape shape)
+ {
+ 	switch (shape) {
+ 	case PPE_FLOW_IPV4_3TUPLE:
+@@ -128,7 +138,7 @@
+ 	}
+ }
+ 
+-static bool ppe_flow_shape_matches(enum ppe_flow_shape shape, u32 word)
++bool ppe_flow_row_matches(enum ppe_flow_shape shape, u32 word)
+ {
+ 	bool ipv6 = shape == PPE_FLOW_IPV6_3TUPLE || shape == PPE_FLOW_IPV6_5TUPLE;
+ 	bool three = shape == PPE_FLOW_IPV4_3TUPLE || shape == PPE_FLOW_IPV6_3TUPLE;
+@@ -180,7 +190,7 @@
+ {
+ 	const struct ppe_flow_table *table = ppe_flow_table(request->shape);
+ 
+-	if (!ppe_flow_words(request->shape) ||
++	if (!ppe_flow_row_words(request->shape) ||
+ 	    request->operation > PPE_FLOW_DELETE ||
+ 	    request->operation < PPE_FLOW_LOOKUP ||
+ 	    request->address > PPE_FLOW_BY_INDEX ||
+@@ -193,7 +203,7 @@
+ 		    request->index > table->index_mask)
+ 			return -EINVAL;
+ 	} else if (request->index ||
+-		   !ppe_flow_shape_matches(request->shape, request->row[0])) {
++		   !ppe_flow_row_matches(request->shape, request->row[0])) {
+ 		return -EINVAL;
+ 	}
+ 
+@@ -278,10 +288,10 @@
+ 	if (!engine->observed.rejected && request->operation == PPE_FLOW_LOOKUP) {
+ 		ret = regmap_bulk_read(map, bank->readback,
+ 				       engine->observed.row,
+-				       ppe_flow_words(request->shape));
++				       ppe_flow_row_words(request->shape));
+ 		if (ret)
+ 			return ret;
+-		if (!ppe_flow_shape_matches(request->shape, engine->observed.row[0])) {
++		if (!ppe_flow_row_matches(request->shape, engine->observed.row[0])) {
+ 			/* The lookup completed, but this is another format. */
+ 			engine->state = PPE_FLOW_IDLE;
+ 			return -EPROTOTYPE;
+@@ -306,7 +316,7 @@
+ 	struct regmap *map = ppe->regmap;
+ 	const struct ppe_flow_table *table = ppe_flow_table(request->shape);
+ 	const struct ppe_flow_bank *bank;
+-	unsigned int words = ppe_flow_words(request->shape);
++	unsigned int words = ppe_flow_row_words(request->shape);
+ 	u32 command;
+ 	int ret;
+ 
+@@ -314,7 +324,7 @@
+ 		return -EIO;
+ 	if (engine->state != PPE_FLOW_IDLE)
+ 		return -EBUSY;
+-	if (!engine->next_serial)
++	if (!engine->generation || !engine->next_serial)
+ 		return -EOVERFLOW;
+ 
+ 	ret = ppe_flow_bank_idle(map, &flow_table, &flow_table.write);
+@@ -343,6 +353,7 @@
+ 	engine->pending = *request;
+ 	engine->pending_serial = engine->next_serial++;
+ 	ticket->owner = engine;
++	ticket->generation = engine->generation;
+ 	ticket->serial = engine->pending_serial;
+ 	engine->pending_id = engine->next_id;
+ 	engine->next_id = (engine->next_id + 1) & FIELD_MAX(PPE_FLOW_CMD_ID);
+@@ -356,6 +367,37 @@
+ 	return ppe_flow_observe_locked(ppe, reply);
+ }
+ 
++int ppe_flow_run_locked(struct ppe_device *ppe,
++			const struct ppe_flow_request *request,
++			struct ppe_flow_ticket *ticket,
++			struct ppe_flow_reply *reply)
++{
++	struct ppe_flow_engine *engine = &ppe->flow_engine;
++	int ret;
++
++	lockdep_assert_held(&engine->lock);
++	ret = ppe_flow_validate(request);
++	if (ret)
++		return ret;
++
++	if (!ticket->serial) {
++		ret = ppe_flow_execute_locked(ppe, request, ticket, reply);
++	} else {
++		if (ticket->owner != engine || ticket->generation != engine->generation ||
++		    engine->state == PPE_FLOW_IDLE ||
++		    ticket->serial != engine->pending_serial ||
++		    !ppe_flow_same_request(request, &engine->pending))
++			return -ESTALE;
++		if (engine->state == PPE_FLOW_QUARANTINED)
++			return -EIO;
++		ret = ppe_flow_observe_locked(ppe, reply);
++	}
++
++	if (engine->state == PPE_FLOW_IDLE)
++		*ticket = (struct ppe_flow_ticket) {};
++	return ret;
++}
++
+ int ppe_flow_engine_execute(struct ppe_device *ppe,
+ 			    const struct ppe_flow_request *request,
+ 			    struct ppe_flow_ticket *ticket,
+@@ -363,21 +405,19 @@
+ {
+ 	int ret;
+ 
+-	if (!ppe || !request || !ticket || ticket->owner || ticket->serial || !reply)
+-		return -EINVAL;
+-	/* This command layout is corroborated by the actual Wave7 MPPE
+-	 * stock object. Do not select it by assuming all PPEs match.
+-	 */
++	if (!ppe || !request || !ticket || ticket->owner ||
++	    ticket->generation || ticket->serial || !reply)
++		return -EINVAL;
+ 	if (ppe->type != IPQ5332_PPE)
+ 		return -EOPNOTSUPP;
++	if (ppe_flow_table(request->shape) != &flow_table)
++		return -EINVAL;
+ 	ret = ppe_flow_validate(request);
+ 	if (ret)
+ 		return ret;
+ 
+ 	mutex_lock(&ppe->flow_engine.lock);
+-	ret = ppe_flow_execute_locked(ppe, request, ticket, reply);
+-	if (ppe->flow_engine.state == PPE_FLOW_IDLE)
+-		*ticket = (struct ppe_flow_ticket) {};
++	ret = ppe_flow_run_locked(ppe, request, ticket, reply);
+ 	mutex_unlock(&ppe->flow_engine.lock);
+ 	return ret;
+ }
+@@ -394,20 +434,12 @@
+ 		return -EINVAL;
+ 	if (ppe->type != IPQ5332_PPE)
+ 		return -EOPNOTSUPP;
++	if (ppe_flow_table(original->shape) != &flow_table)
++		return -EINVAL;
+ 
+ 	engine = &ppe->flow_engine;
+ 	mutex_lock(&engine->lock);
+-	if (engine->state == PPE_FLOW_QUARANTINED) {
+-		ret = -EIO;
+-	} else if (ticket->owner != engine || engine->state == PPE_FLOW_IDLE ||
+-		 ticket->serial != engine->pending_serial ||
+-		 !ppe_flow_same_request(original, &engine->pending)) {
+-		ret = -ESTALE;
+-	} else {
+-		ret = ppe_flow_observe_locked(ppe, reply);
+-		if (engine->state == PPE_FLOW_IDLE)
+-			*ticket = (struct ppe_flow_ticket) {};
+-	}
++	ret = ppe_flow_run_locked(ppe, original, ticket, reply);
+ 	mutex_unlock(&engine->lock);
+ 	return ret;
+ }
+@@ -476,7 +508,7 @@
+ 	u32 metadata;
+ 	int ret;
+ 
+-	if (!f || !request || !ppe_flow_words(f->shape) ||
++	if (!f || !request || !ppe_flow_row_words(f->shape) ||
+ 	    ppe_flow_table(f->shape) != &flow_table)
+ 		return -EINVAL;
+ 	ipv6 = f->shape == PPE_FLOW_IPV6_3TUPLE ||
+@@ -541,84 +573,3 @@
+ 	*request = encoded;
+ 	return 0;
+ }
+-
+-/* Encode whole address words starting at a possibly unaligned bit. */
+-static void ppe_host_address(u32 *row, unsigned int bit,
+-			     const u32 *address, unsigned int words)
+-{
+-	unsigned int index = bit / 32;
+-	unsigned int shift = bit % 32;
+-
+-	while (words) {
+-		u32 word = address[--words];
+-
+-		row[index++] |= word << shift;
+-		if (shift)
+-			row[index] |= word >> (32 - shift);
+-	}
+-}
+-
+-int ppe_host_encode(const struct ppe_host_fields *f,
+-		    struct ppe_flow_request *request)
+-{
+-	struct ppe_flow_request encoded = {
+-		.operation = PPE_FLOW_INSERT,
+-		.address = PPE_FLOW_BY_KEY,
+-	};
+-	unsigned int type, words, i;
+-	bool multicast, ipv6;
+-
+-	if (!f || !request)
+-		return -EINVAL;
+-
+-	switch (f->shape) {
+-	case PPE_HOST_IPV4:
+-		type = 0;
+-		break;
+-	case PPE_HOST_IPV4_MCAST:
+-		type = 1;
+-		break;
+-	case PPE_HOST_IPV6:
+-		type = 2;
+-		break;
+-	case PPE_HOST_IPV6_MCAST:
+-		type = 3;
+-		break;
+-	default:
+-		return -EINVAL;
+-	}
+-	ipv6 = type & 2;
+-	multicast = type & 1;
+-	words = ipv6 ? 4 : 1;
+-
+-	if (f->destination_info > 0x3fff || f->forwarding_command > 3 ||
+-	    f->vsi > 0x3f)
+-		return -ERANGE;
+-
+-	for (i = words; i < ARRAY_SIZE(f->address); i++)
+-		if (f->address[i] || f->source[i])
+-			return -EINVAL;
+-	if (!multicast) {
+-		if (f->vsi)
+-			return -EINVAL;
+-		for (i = 0; i < words; i++)
+-			if (f->source[i])
+-				return -EINVAL;
+-	}
+-
+-	encoded.shape = f->shape;
+-	encoded.row[0] = (u32)f->valid | type << 1 |
+-			 (u32)f->forwarding_command << 3 |
+-			 (u32)f->syn_toggle << 5 |
+-			 (u32)f->destination_info << 6 | (u32)f->lan_wan << 20;
+-	if (multicast) {
+-		encoded.row[0] |= (u32)f->vsi << 21;
+-		ppe_host_address(encoded.row, ipv6 ? 44 : 86, f->source, words);
+-		ppe_host_address(encoded.row, ipv6 ? 172 : 118, f->address, words);
+-	} else {
+-		ppe_host_address(encoded.row, ipv6 ? 22 : 32, f->address, words);
+-	}
+-
+-	*request = encoded;
+-	return 0;
+-}
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine_private.h b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine_private.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine_private.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __PPE_FLOW_ENGINE_PRIVATE_H__
++#define __PPE_FLOW_ENGINE_PRIVATE_H__
++
++#include "ppe_flow_engine.h"
++
++unsigned int ppe_flow_row_words(enum ppe_flow_shape shape);
++bool ppe_flow_row_matches(enum ppe_flow_shape shape, u32 word);
++
++/* Private common primitive. The original engine mutex must be held. */
++int ppe_flow_run_locked(struct ppe_device *ppe,
++			const struct ppe_flow_request *request,
++			struct ppe_flow_ticket *ticket,
++			struct ppe_flow_reply *reply);
++
++#endif
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_host_owner.c b/drivers/net/ethernet/qualcomm/ppe/ppe_host_owner.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_host_owner.c
+@@ -0,0 +1,552 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Original MPPE host table and consumer lifetimes. */
++#include <linux/bitfield.h>
++#include <linux/device.h>
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/regmap.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++#include "ppe.h"
++#include "ppe_flow_engine.h"
++#include "ppe_flow_engine_private.h"
++
++/* Encode whole address words starting at a possibly unaligned bit. */
++static void ppe_host_address(u32 *row, unsigned int bit,
++			     const u32 *address, unsigned int words)
++{
++	unsigned int index = bit / 32;
++	unsigned int shift = bit % 32;
++
++	while (words) {
++		u32 word = address[--words];
++
++		row[index++] |= word << shift;
++		if (shift)
++			row[index] |= word >> (32 - shift);
++	}
++}
++
++int ppe_host_encode(const struct ppe_host_fields *f,
++		    struct ppe_flow_request *request)
++{
++	struct ppe_flow_request encoded = {
++		.operation = PPE_FLOW_INSERT,
++		.address = PPE_FLOW_BY_KEY,
++	};
++	unsigned int type, words, i;
++	bool multicast, ipv6;
++
++	if (!f || !request)
++		return -EINVAL;
++
++	switch (f->shape) {
++	case PPE_HOST_IPV4:
++		type = 0;
++		break;
++	case PPE_HOST_IPV4_MCAST:
++		type = 1;
++		break;
++	case PPE_HOST_IPV6:
++		type = 2;
++		break;
++	case PPE_HOST_IPV6_MCAST:
++		type = 3;
++		break;
++	default:
++		return -EINVAL;
++	}
++	ipv6 = type & 2;
++	multicast = type & 1;
++	words = ipv6 ? 4 : 1;
++
++	if (f->destination_info > 0x3fff || f->forwarding_command > 3 ||
++	    f->vsi > 0x3f)
++		return -ERANGE;
++
++	for (i = words; i < ARRAY_SIZE(f->address); i++)
++		if (f->address[i] || f->source[i])
++			return -EINVAL;
++	if (!multicast) {
++		if (f->vsi)
++			return -EINVAL;
++		for (i = 0; i < words; i++)
++			if (f->source[i])
++				return -EINVAL;
++	}
++
++	encoded.shape = f->shape;
++	encoded.row[0] = (u32)f->valid | type << 1 |
++			 (u32)f->forwarding_command << 3 |
++			 (u32)f->syn_toggle << 5 |
++			 (u32)f->destination_info << 6 | (u32)f->lan_wan << 20;
++	if (multicast) {
++		encoded.row[0] |= (u32)f->vsi << 21;
++		ppe_host_address(encoded.row, ipv6 ? 44 : 86, f->source, words);
++		ppe_host_address(encoded.row, ipv6 ? 172 : 118, f->address, words);
++	} else {
++		ppe_host_address(encoded.row, ipv6 ? 22 : 32, f->address, words);
++	}
++
++	*request = encoded;
++	return 0;
++}
++
++/*
++ * MPPE capacity: stock adpt_ppe_capacity_get returns 768 host slots,
++ * hppe_host_tbl_get addresses 0x220000 + 16 * index. A successful provider
++ * reset precedes initialization. Verify the table is unowned before
++ * allowing the first insertion; do not flush or adopt a foreign row.
++ */
++#define PPE_HOST_SLOTS		768
++#define PPE_HOST_DIRECT		0x220000
++#define PPE_HOST_STRIDE		16
++
++struct ppe_host_entry {
++	struct ppe_host_entry *next;
++	struct ppe_flow_request row;
++	unsigned int refs;
++	u16 index;
++};
++
++struct ppe_host_consumer {
++	struct ppe_host_consumer *next;
++	struct ppe_host_entry *entry;
++	u64 serial;
++	bool active;
++};
++
++/* Stock adpt_hppe_ip_host_next aligns the wider keys to 2/4 base slots. */
++static unsigned int ppe_host_slots(enum ppe_flow_shape shape)
++{
++	switch (shape) {
++	case PPE_HOST_IPV4:
++		return 1;
++	case PPE_HOST_IPV6:
++	case PPE_HOST_IPV4_MCAST:
++		return 2;
++	case PPE_HOST_IPV6_MCAST:
++		return 4;
++	default:
++		return 0;
++	}
++}
++
++static int ppe_host_qualify_locked(struct ppe_device *ppe)
++{
++	struct ppe_flow_engine *engine = &ppe->flow_engine;
++	unsigned int i;
++	u32 value;
++	int ret;
++
++	if (engine->host_qualified)
++		return 0;
++	if (engine->state != PPE_FLOW_IDLE)
++		return -EBUSY;
++
++	for (i = 0; i < PPE_HOST_SLOTS; i++) {
++		ret = regmap_read(ppe->regmap, PPE_HOST_DIRECT + i * PPE_HOST_STRIDE,
++				  &value);
++		if (ret)
++			return ret;
++		if (value & BIT(0)) {
++			engine->host_quarantined = true;
++			return -EEXIST;
++		}
++	}
++	engine->host_qualified = true;
++	return 0;
++}
++
++/* Compare only documented fields; hardware reserved readback is not a key. */
++static const u32 host_masks[][PPE_FLOW_ROW_WORDS] = {
++	[PPE_HOST_IPV4 - PPE_HOST_IPV4] = {
++		GENMASK(20, 0), U32_MAX },
++	[PPE_HOST_IPV6 - PPE_HOST_IPV4] = {
++		GENMASK(31, 22) | GENMASK(20, 0), U32_MAX, U32_MAX,
++		  U32_MAX, GENMASK(21, 0) },
++	[PPE_HOST_IPV4_MCAST - PPE_HOST_IPV4] = {
++		GENMASK(26, 0), 0, GENMASK(31, 22), U32_MAX, GENMASK(21, 0) },
++	[PPE_HOST_IPV6_MCAST - PPE_HOST_IPV4] = {
++		GENMASK(26, 0), GENMASK(31, 12), U32_MAX, U32_MAX, U32_MAX,
++		  U32_MAX, U32_MAX, U32_MAX, U32_MAX, GENMASK(11, 0) },
++};
++
++static bool ppe_host_row_equal(const struct ppe_flow_request *row,
++			       const u32 *observed)
++{
++	const u32 *mask = host_masks[row->shape - PPE_HOST_IPV4];
++	unsigned int i;
++
++	for (i = 0; i < PPE_FLOW_ROW_WORDS; i++)
++		if ((row->row[i] ^ observed[i]) & mask[i])
++			return false;
++	return true;
++}
++
++static bool ppe_host_key_equal(const struct ppe_flow_request *row,
++			       const u32 *observed)
++{
++	const u32 *mask = host_masks[row->shape - PPE_HOST_IPV4];
++	u32 first_mask = GENMASK(2, 1);
++	unsigned int i;
++
++	if (row->shape == PPE_HOST_IPV6)
++		first_mask |= GENMASK(31, 22);
++	else if (row->shape == PPE_HOST_IPV4_MCAST || row->shape == PPE_HOST_IPV6_MCAST)
++		first_mask |= GENMASK(26, 21);
++
++	if ((row->row[0] ^ observed[0]) & first_mask)
++		return false;
++	for (i = 1; i < PPE_FLOW_ROW_WORDS; i++)
++		if ((row->row[i] ^ observed[i]) & mask[i])
++			return false;
++	return true;
++}
++
++/*
++ * A rejected insertion is not proof of absence. Inspect every possible
++ * base index for this shape without changing the table. An aligned
++ * continuation can resemble another header; a possible matching row
++ * therefore prevents releasing the provisional dependency.
++ */
++static int ppe_host_absent_locked(struct ppe_device *ppe,
++				  const struct ppe_flow_request *row)
++{
++	unsigned int slots = ppe_host_slots(row->shape);
++	unsigned int words = row->shape == PPE_HOST_IPV4 ? 2 : ppe_flow_row_words(row->shape);
++	unsigned int i;
++	u32 observed[PPE_FLOW_ROW_WORDS] = {};
++	int ret;
++
++	for (i = 0; i < PPE_HOST_SLOTS; i += slots) {
++		u32 address = PPE_HOST_DIRECT + i * PPE_HOST_STRIDE;
++
++		ret = regmap_read(ppe->regmap, address, &observed[0]);
++		if (ret)
++			return ret;
++		if (!(observed[0] & BIT(0)) ||
++		    !ppe_flow_row_matches(row->shape, observed[0]))
++			continue;
++		ret = regmap_bulk_read(ppe->regmap, address + 4, observed + 1, words - 1);
++		if (ret)
++			return ret;
++		if (ppe_host_key_equal(row, observed))
++			return -EEXIST;
++	}
++	return 0;
++}
++
++static struct ppe_host_consumer *ppe_host_find_ref(struct ppe_flow_engine *engine,
++						   const struct ppe_host_ref *ref)
++{
++	struct ppe_host_consumer *consumer;
++
++	if (ref->owner != engine || ref->generation != engine->generation || !ref->serial)
++		return NULL;
++	for (consumer = engine->host_refs; consumer; consumer = consumer->next)
++		if (consumer->serial == ref->serial)
++			return consumer;
++	return NULL;
++}
++
++static void ppe_host_free_ref(struct ppe_device *ppe,
++			      struct ppe_host_consumer *consumer,
++			      struct ppe_host_ref *ref)
++{
++	struct ppe_host_consumer **link = &ppe->flow_engine.host_refs;
++
++	while (*link != consumer)
++		link = &(*link)->next;
++	*link = consumer->next;
++	devm_kfree(ppe->dev, consumer);
++	*ref = (struct ppe_host_ref) {};
++}
++
++static void ppe_host_free_entry(struct ppe_device *ppe,
++				struct ppe_host_entry *entry)
++{
++	struct ppe_flow_engine *engine = &ppe->flow_engine;
++	struct ppe_host_entry **link = &engine->hosts;
++
++	while (*link != entry)
++		link = &(*link)->next;
++	*link = entry->next;
++	engine->host_slots -= ppe_host_slots(entry->row.shape);
++	devm_kfree(ppe->dev, entry);
++}
++
++static bool ppe_host_index_available(struct ppe_flow_engine *engine,
++				     const struct ppe_host_entry *original,
++				     u16 index)
++{
++	unsigned int slots = ppe_host_slots(original->row.shape);
++	struct ppe_host_entry *entry;
++
++	if (index % slots || index + slots > PPE_HOST_SLOTS)
++		return false;
++	for (entry = engine->hosts; entry; entry = entry->next)
++		if (entry != original && entry->refs &&
++		    index < entry->index + ppe_host_slots(entry->row.shape) &&
++		    entry->index < index + slots)
++			return false;
++	return true;
++}
++
++static void ppe_host_drop_pending(struct ppe_device *ppe, struct ppe_host_ref *ref)
++{
++	struct ppe_flow_engine *engine = &ppe->flow_engine;
++	struct ppe_host_consumer *consumer = engine->host_pending;
++	struct ppe_host_entry *entry = consumer->entry;
++
++	engine->host_pending = NULL;
++	ppe_host_free_ref(ppe, consumer, ref);
++	ppe_host_free_entry(ppe, entry);
++}
++
++/*
++ * Only the original pending consumer drives this sequence. The shared
++ * hardware journal retains the exact command across uncertain MMIO.
++ */
++static int ppe_host_progress_locked(struct ppe_device *ppe, struct ppe_host_ref *ref)
++{
++	struct ppe_flow_engine *engine = &ppe->flow_engine;
++	struct ppe_host_consumer *consumer = engine->host_pending;
++	struct ppe_host_entry *entry = consumer->entry;
++	struct ppe_flow_request command;
++	struct ppe_flow_reply result;
++	int ret;
++
++	if (engine->host_quarantined)
++		return -EIO;
++
++	for (;;) {
++		if (engine->host_stage == PPE_HOST_REJECT_CHECK) {
++			ret = ppe_host_absent_locked(ppe, &entry->row);
++			if (ret == -EEXIST)
++				goto uncertain;
++			if (ret)
++				return ret;
++			ppe_host_drop_pending(ppe, ref);
++			return -EREMOTEIO;
++		}
++
++		command = entry->row;
++		if (engine->host_stage != PPE_HOST_INSERTING) {
++			command.address = PPE_FLOW_BY_INDEX;
++			command.index = entry->index;
++			command.operation = engine->host_stage == PPE_HOST_DELETING ?
++					    PPE_FLOW_DELETE : PPE_FLOW_LOOKUP;
++		}
++		ret = ppe_flow_run_locked(ppe, &command, &engine->host_ticket, &result);
++		if (ret) {
++			if (ret == -EPROTOTYPE || engine->state == PPE_FLOW_QUARANTINED) {
++				engine->host_quarantined = true;
++				return ret;
++			}
++			/* No insertion was issued: drop only the provisional
++			 * host allocation. Never release a published row.
++			 */
++			if (engine->host_stage == PPE_HOST_INSERTING &&
++			    !engine->host_ticket.serial &&
++			    engine->state == PPE_FLOW_IDLE)
++				ppe_host_drop_pending(ppe, ref);
++			return ret;
++		}
++		if (result.rejected) {
++			if (engine->host_stage != PPE_HOST_INSERTING)
++				goto uncertain;
++			engine->host_stage = PPE_HOST_REJECT_CHECK;
++			continue;
++		}
++
++		switch (engine->host_stage) {
++		case PPE_HOST_INSERTING:
++			if (!ppe_host_index_available(engine, entry, result.index))
++				goto uncertain;
++			entry->index = result.index;
++			engine->host_stage = PPE_HOST_VERIFYING;
++			break;
++		case PPE_HOST_VERIFYING:
++		case PPE_HOST_SHARING:
++			if (!ppe_host_row_equal(&entry->row, result.row))
++				goto uncertain;
++			entry->refs++;
++			consumer->active = true;
++			engine->host_pending = NULL;
++			return 0;
++		case PPE_HOST_RETIRE_CHECK:
++			if (!ppe_host_row_equal(&entry->row, result.row))
++				goto uncertain;
++			engine->host_stage = PPE_HOST_DELETING;
++			break;
++		case PPE_HOST_DELETING:
++			ppe_host_drop_pending(ppe, ref);
++			return 0;
++		default:
++			goto uncertain;
++		}
++	}
++
++uncertain:
++	engine->host_quarantined = true;
++	return -EPROTO;
++}
++
++static int ppe_host_acquire_locked(struct ppe_device *ppe,
++				   const struct ppe_flow_request *row,
++				   struct ppe_host_ref *ref)
++{
++	struct ppe_flow_engine *engine = &ppe->flow_engine;
++	struct ppe_host_consumer *consumer;
++	struct ppe_host_entry *entry;
++	int ret;
++
++	if (engine->host_quarantined || engine->state == PPE_FLOW_QUARANTINED)
++		return -EIO;
++	if (engine->host_pending || engine->state != PPE_FLOW_IDLE)
++		return -EBUSY;
++	if (!engine->generation || !engine->next_host_serial)
++		return -EOVERFLOW;
++	ret = ppe_host_qualify_locked(ppe);
++	if (ret)
++		return ret;
++
++	for (entry = engine->hosts; entry; entry = entry->next)
++		if (entry->row.shape == row->shape &&
++		    ppe_host_key_equal(&entry->row, row->row))
++			break;
++
++	if (entry && !ppe_host_row_equal(&entry->row, row->row))
++		return -EEXIST;
++	if (entry && entry->refs == UINT_MAX)
++		return -EOVERFLOW;
++	if (!entry && ppe_host_slots(row->shape) > PPE_HOST_SLOTS - engine->host_slots)
++		return -ENOSPC;
++
++	consumer = devm_kzalloc(ppe->dev, sizeof(*consumer), GFP_KERNEL);
++	if (!consumer)
++		return -ENOMEM;
++
++	if (!entry) {
++		entry = devm_kzalloc(ppe->dev, sizeof(*entry), GFP_KERNEL);
++		if (!entry) {
++			devm_kfree(ppe->dev, consumer);
++			return -ENOMEM;
++		}
++		entry->row = *row;
++		entry->next = engine->hosts;
++		engine->hosts = entry;
++		engine->host_slots += ppe_host_slots(row->shape);
++		engine->host_stage = PPE_HOST_INSERTING;
++	} else {
++		engine->host_stage = PPE_HOST_SHARING;
++	}
++
++	consumer->entry = entry;
++	consumer->serial = engine->next_host_serial++;
++	consumer->next = engine->host_refs;
++	engine->host_refs = consumer;
++	engine->host_pending = consumer;
++	ref->owner = engine;
++	ref->generation = engine->generation;
++	ref->serial = consumer->serial;
++	return ppe_host_progress_locked(ppe, ref);
++}
++
++int ppe_host_acquire(struct ppe_device *ppe, const struct ppe_host_fields *fields,
++		     struct ppe_host_ref *ref)
++{
++	struct ppe_flow_request row;
++	int ret;
++
++	if (!ppe || !fields || !fields->valid || !ref || ref->owner ||
++	    ref->generation || ref->serial)
++		return -EINVAL;
++	if (ppe->type != IPQ5332_PPE)
++		return -EOPNOTSUPP;
++	ret = ppe_host_encode(fields, &row);
++	if (ret)
++		return ret;
++
++	mutex_lock(&ppe->flow_engine.lock);
++	ret = ppe_host_acquire_locked(ppe, &row, ref);
++	mutex_unlock(&ppe->flow_engine.lock);
++	return ret;
++}
++
++int ppe_host_resume(struct ppe_device *ppe, struct ppe_host_ref *ref)
++{
++	struct ppe_flow_engine *engine;
++	struct ppe_host_consumer *consumer;
++	int ret;
++
++	if (!ppe || !ref)
++		return -EINVAL;
++
++	engine = &ppe->flow_engine;
++	mutex_lock(&engine->lock);
++	consumer = ppe_host_find_ref(engine, ref);
++	if (!consumer || engine->host_pending != consumer)
++		ret = -ESTALE;
++	else
++		ret = ppe_host_progress_locked(ppe, ref);
++	mutex_unlock(&engine->lock);
++	return ret;
++}
++
++int ppe_host_index(struct ppe_device *ppe, const struct ppe_host_ref *ref,
++		   u16 *index)
++{
++	struct ppe_flow_engine *engine;
++	struct ppe_host_consumer *consumer;
++	int ret = 0;
++
++	if (!ppe || !ref || !index)
++		return -EINVAL;
++
++	engine = &ppe->flow_engine;
++	mutex_lock(&engine->lock);
++	consumer = ppe_host_find_ref(engine, ref);
++	if (!consumer || !consumer->active)
++		ret = -ESTALE;
++	else if (engine->host_quarantined || engine->state == PPE_FLOW_QUARANTINED)
++		ret = -EIO;
++	else if (engine->host_pending)
++		ret = -EBUSY;
++	else
++		*index = consumer->entry->index;
++	mutex_unlock(&engine->lock);
++	return ret;
++}
++
++int ppe_host_release(struct ppe_device *ppe, struct ppe_host_ref *ref)
++{
++	struct ppe_flow_engine *engine;
++	struct ppe_host_consumer *consumer;
++	int ret = 0;
++
++	if (!ppe || !ref)
++		return -EINVAL;
++
++	engine = &ppe->flow_engine;
++	mutex_lock(&engine->lock);
++	consumer = ppe_host_find_ref(engine, ref);
++	if (!consumer || !consumer->active) {
++		ret = -ESTALE;
++	} else if (engine->host_quarantined || engine->state == PPE_FLOW_QUARANTINED) {
++		ret = -EIO;
++	} else if (engine->host_pending || engine->state != PPE_FLOW_IDLE) {
++		ret = -EBUSY;
++	} else if (consumer->entry->refs > 1) {
++		consumer->entry->refs--;
++		ppe_host_free_ref(ppe, consumer, ref);
++	} else {
++		engine->host_pending = consumer;
++		engine->host_stage = PPE_HOST_RETIRE_CHECK;
++		ret = ppe_host_progress_locked(ppe, ref);
++	}
++	mutex_unlock(&engine->lock);
++	return ret;
++}
