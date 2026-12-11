@@ -39,7 +39,64 @@ struct mutex { bool held; };
 static void mutex_init(struct mutex *m) { m->held = false; }
 static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
-struct device { bool locked, bound; unsigned refs; void *resource; };
+struct device {
+	bool locked, bound;
+	unsigned refs;
+	void *resource;
+	struct device *parent;
+};
+enum { NETREG_REGISTERED = 1, NETREG_UNREGISTERING };
+enum { ARPHRD_ETHER = 1, NETDEV_UNREGISTER = 2, NOTIFY_DONE = 0 };
+struct net_device {
+	struct device dev;
+	int reg_state, type;
+	unsigned refs;
+};
+typedef bool netdevice_tracker;
+struct notifier_block {
+	int (*notifier_call)(struct notifier_block *, unsigned long, void *);
+};
+struct netdev_notifier_info { struct net_device *dev; };
+static struct notifier_block *netdev_notifier;
+static bool rtnl_locked;
+#define ASSERT_RTNL() assert(rtnl_locked)
+static struct net_device *netdev_notifier_info_to_dev(const struct netdev_notifier_info *info)
+{
+	return info->dev;
+}
+static int register_netdevice_notifier(struct notifier_block *nb)
+{
+	assert(!netdev_notifier);
+	netdev_notifier = nb;
+	return 0;
+}
+static int unregister_netdevice_notifier(struct notifier_block *nb)
+{
+	assert(netdev_notifier == nb);
+	netdev_notifier = NULL;
+	return 0;
+}
+static void netdev_hold(struct net_device *dev, netdevice_tracker *tracker, int gfp)
+{
+	assert(rtnl_locked && !*tracker && dev->reg_state == NETREG_REGISTERED);
+	*tracker = true;
+	dev->refs++;
+}
+static void netdev_put(struct net_device *dev, netdevice_tracker *tracker)
+{
+	assert(*tracker && dev->refs);
+	*tracker = false;
+	dev->refs--;
+}
+static void netdev_unregister(struct net_device *dev)
+{
+	struct netdev_notifier_info info = { dev };
+
+	assert(rtnl_locked && netdev_notifier);
+	dev->reg_state = NETREG_UNREGISTERING;
+	netdev_notifier->notifier_call(netdev_notifier, NETDEV_UNREGISTER, &info);
+	assert(!dev->refs);
+}
 struct resource { void (*release)(struct device *, void *); max_align_t data[]; };
 static bool fail_devres, fail_link, fail_alloc, fail_module;
 static unsigned module_refs, heap_leases;
@@ -114,8 +171,11 @@ static int regmap_update_bits(struct regmap *map, u32 reg, u32 mask, u32 value)
 static u32 *reg(u32 offset) { return &mmio.words[(EDMA_BASE_OFFSET + offset) / 4]; }
 static u32 *ppe_reg(u32 address) { return &mmio.words[address / 4]; }
 struct ppe_device { struct device *dev; struct regmap *regmap; unsigned num_ports; };
+struct edma_hw_info { u32 max_ports; };
 struct edma_context {
 	struct ppe_device *ppe_dev;
+	const struct edma_hw_info *hw_info;
+	struct net_device **netdev_arr;
 	struct edma_ds_layout ds_layout;
 	int ds_error;
 	u64 ds_generation;
@@ -124,7 +184,13 @@ struct edma_context {
 };
 static struct device supplier = { .bound = true };
 static struct ppe_device ppe = { &supplier, &mmio, 4 };
-static struct edma_context context = { .ppe_dev = &ppe, .ds_layout = { .count = 2, .nodes = {
+static struct net_device physical = {
+	.dev.parent = &supplier, .reg_state = NETREG_REGISTERED, .type = ARPHRD_ETHER,
+};
+static struct net_device *netdev_arr[] = { NULL, &physical, NULL };
+static const struct edma_hw_info hw_info = { .max_ports = ARRAY_SIZE(netdev_arr) };
+static struct edma_context context = { .ppe_dev = &ppe, .hw_info = &hw_info,
+	.netdev_arr = netdev_arr, .ds_layout = { .count = 2, .nodes = {
 	{ .rings = {1,2,3,4}, .queue_start = 32, .queue_count = 8, .irqs = {11,12,13} },
 	{ .rings = {5,6,7,8}, .queue_start = 40, .queue_count = 8, .irqs = {21,22,23} }
 }} };
@@ -896,12 +962,115 @@ static void simultaneous_vp_queues(struct qcom_ppe_ds_lease *first,
 	puts("EDMA simultaneous nodes: independent VP queues and scoped retirement passed");
 }
 
+static void endpoint_bindings(struct qcom_ppe_ds_lease *lease,
+			      struct qcom_ppe_ds_lease *other,
+			      struct device *a, struct device *b,
+			      struct device *foreign)
+{
+	struct net_device mld = {
+		.dev.parent = a, .reg_state = NETREG_REGISTERED, .type = ARPHRD_ETHER,
+	};
+	struct net_device replacement = {
+		.dev.parent = b, .reg_state = NETREG_REGISTERED, .type = ARPHRD_ETHER,
+	};
+	struct qcom_ppe_ds_endpoint observed[3], untouched[3];
+	struct qcom_ppe_ds_vp local, second, partner, next;
+	unsigned old_writes = writes, old_reads = reads;
+
+	assert(!qcom_ppe_ds_group_hold(lease));
+	assert(!qcom_ppe_ds_group_hold(other));
+	assert(!qcom_ppe_ds_vp_reserve(lease, 7, 100, &local));
+	assert(!qcom_ppe_ds_vp_reserve(lease, 8, 101, &second));
+	assert(!qcom_ppe_ds_vp_reserve(other, 7, 102, &partner));
+	rtnl_locked = true;
+	memset(untouched, 0xab, sizeof(untouched));
+	memcpy(observed, untouched, sizeof(observed));
+	assert(qcom_ppe_ds_resolve_netdev(foreign, &physical, observed, 3) == -ENODEV);
+	assert(qcom_ppe_ds_resolve_netdev(&supplier, &mld, observed, 3) == -ENOENT);
+	assert(!memcmp(observed, untouched, sizeof(observed)));
+	assert(qcom_ppe_ds_resolve_netdev(&supplier, &physical, NULL, 0) == 1);
+	assert(qcom_ppe_ds_resolve_netdev(&supplier, &physical, observed, 1) == 1);
+	assert(observed[0].generation == qcom_ppe_ds_generation(lease));
+	assert(observed[0].port == 2 && !observed[0].vp_serial && !observed[0].incarnation);
+	assert(observed[0].node == U32_MAX && observed[0].netdev_owner_node == U32_MAX);
+	assert(qcom_ppe_ds_vp_bind_netdev(lease, &local, other, &mld) == -EINVAL);
+	assert(qcom_ppe_ds_vp_bind_netdev(lease, &local, lease, &physical) == -EINVAL);
+	assert(qcom_ppe_ds_vp_bind_netdev(other, &local, lease, &mld) == -ESTALE);
+	assert(!mld.refs);
+	assert(!qcom_ppe_ds_vp_bind_netdev(lease, &local, lease, &mld));
+	assert(qcom_ppe_ds_vp_bind_netdev(lease, &local, lease, &mld) == -EALREADY);
+	assert(!qcom_ppe_ds_vp_bind_netdev(lease, &second, lease, &mld));
+	assert(!qcom_ppe_ds_vp_bind_netdev(other, &partner, lease, &mld));
+	assert(mld.refs == 3);
+	assert(qcom_ppe_ds_resolve_netdev(&supplier, &mld, NULL, 0) == 3);
+	memcpy(observed, untouched, sizeof(observed));
+	assert(qcom_ppe_ds_resolve_netdev(&supplier, &mld, observed, 2) == -ENOSPC);
+	assert(!memcmp(observed, untouched, sizeof(observed)));
+	assert(qcom_ppe_ds_resolve_netdev(&supplier, &mld, observed, 3) == 3);
+	const struct qcom_ppe_ds_vp *originals[] = { &local, &second, &partner };
+	for (unsigned i = 0; i < ARRAY_SIZE(originals); i++) {
+		unsigned matches = 0;
+		const struct qcom_ppe_ds_vp *vp = originals[i];
+
+		for (unsigned j = 0; j < ARRAY_SIZE(observed); j++) {
+			if (observed[j].vp_serial != vp->serial)
+				continue;
+			matches++;
+			assert(observed[j].generation == qcom_ppe_ds_generation(lease));
+			assert(observed[j].incarnation == vp->incarnation);
+			assert(observed[j].node == (i == 2 ? 1 : 0));
+			assert(observed[j].netdev_owner_node == 0);
+			assert(observed[j].port == vp->port && observed[j].vdev == vp->vdev);
+		}
+		assert(matches == 1);
+	}
+	rtnl_locked = false;
+	assert(!qcom_ppe_ds_vp_release(lease, &local));
+	assert(!qcom_ppe_ds_vp_release(lease, &second));
+	assert(mld.refs == 1);
+	/* A partner still depends on the original MLD netdevice owner, not
+	 * just on a numeric port. Group release must not retire that owner.
+	 */
+	assert(qcom_ppe_ds_group_release(lease) == -EBUSY);
+	rtnl_locked = true;
+	netdev_unregister(&mld);
+	assert(qcom_ppe_ds_resolve_netdev(&supplier, &mld, observed, 3) == -EINVAL);
+	/* Even a new registration at the same address cannot revive a
+	 * withdrawn original token. The hardware VP still needs retirement.
+	 */
+	mld.reg_state = NETREG_REGISTERED;
+	assert(qcom_ppe_ds_resolve_netdev(&supplier, &mld, observed, 3) == -ENOENT);
+	assert(qcom_ppe_ds_vp_bind_netdev(other, &partner, lease, &mld) == -ESTALE);
+	assert(!mld.refs);
+	rtnl_locked = false;
+	assert(!qcom_ppe_ds_group_release(lease));
+	assert(qcom_ppe_ds_group_release(other) == -EBUSY);
+	assert(!qcom_ppe_ds_vp_release(other, &partner));
+	assert(!qcom_ppe_ds_vp_reserve(other, 7, 103, &next));
+	assert(next.serial != partner.serial);
+	rtnl_locked = true;
+	assert(qcom_ppe_ds_vp_bind_netdev(other, &partner, other, &replacement) == -ESTALE);
+	assert(!qcom_ppe_ds_vp_bind_netdev(other, &next, other, &replacement));
+	assert(replacement.refs == 1);
+	assert(qcom_ppe_ds_resolve_netdev(&supplier, &replacement, observed, 3) == 1);
+	assert(observed[0].vp_serial == next.serial && observed[0].incarnation == 103);
+	assert(observed[0].node == 1 && observed[0].netdev_owner_node == 1);
+	rtnl_locked = false;
+	assert(!qcom_ppe_ds_vp_release(other, &next));
+	assert(!replacement.refs);
+	assert(!qcom_ppe_ds_group_release(other));
+	assert(!module_refs);
+	assert(reads == old_reads && writes == old_writes);
+	puts("EDMA original Linux endpoint identities: physical ports, multi-link MLD, parent lifetime and unregister passed");
+}
+
 int main(void)
 {
 	struct device a = {0}, b = {0}, foreign = { .bound = true };
 	const struct qcom_ppe_ds_counts counts = { 1024, 512, 256, 128 };
 	struct qcom_ppe_ds_rings out;
 	assert(devm_qcom_ppe_ds_get(&a, &supplier, 0) == ERR_PTR(-ENODEV));
+	assert(!edma_ds_netdev_init());
 	edma_ds_publish(&context);
 	assert(devm_qcom_ppe_ds_get(&a, &foreign, 0) == ERR_PTR(-ENODEV));
 	assert(devm_qcom_ppe_ds_get(&a, &supplier, 2) == ERR_PTR(-ENODEV));
@@ -992,6 +1161,7 @@ int main(void)
 	shared_cursor_exchange(lease, &counts);
 	vp_reservations(lease, other);
 	simultaneous_vp_queues(lease, other, &counts);
+	endpoint_bindings(lease, other, &a, &b, &foreign);
 	/* Group hold joins original provider and DMA lifetime before exposure. */
 	fail_module = true;
 	assert(qcom_ppe_ds_group_hold(lease) == -ENODEV && !module_refs);
@@ -1050,8 +1220,18 @@ int main(void)
 	assert(!qcom_ppe_ds_group_hold(other));
 	reset_mmio(); reset_dma(); assert(!qcom_ppe_ds_prepare(lease, &counts, &out));
 	assert(!qcom_ppe_ds_register(lease, &indices));
+	struct net_device abandoned_mld = {
+		.dev.parent = &a, .reg_state = NETREG_REGISTERED, .type = ARPHRD_ETHER,
+	};
+	struct qcom_ppe_ds_vp abandoned_vp;
+	assert(!qcom_ppe_ds_vp_reserve(other, 9, 401, &abandoned_vp));
+	rtnl_locked = true;
+	assert(!qcom_ppe_ds_vp_bind_netdev(other, &abandoned_vp, lease, &abandoned_mld));
+	assert(abandoned_mld.refs == 1);
+	rtnl_locked = false;
 	group_writes = writes;
 	unbind(&a);
+	assert(!abandoned_mld.refs);
 	assert(!a.resource && a.refs == 1 && supplier.refs == 2 && module_refs == 2);
 	assert(live == 4 && maps_live == 4 && pages_live == 2 && !frees && !unmaps);
 	assert(writes == group_writes && !context.ds_owner[0]);
@@ -1062,6 +1242,8 @@ int main(void)
 	assert(qcom_ppe_ds_unprepare(lease) == -EBUSY);
 	assert(qcom_ppe_ds_prepare(other, &counts, &out) == -ENODEV);
 	assert(devm_qcom_ppe_ds_get(&a, &supplier, 0) == ERR_PTR(-EIO));
+	assert(qcom_ppe_ds_group_release(other) == -EBUSY);
+	assert(!qcom_ppe_ds_vp_release(other, &abandoned_vp));
 	assert(!qcom_ppe_ds_group_release(other));
 	unbind(&b); assert(module_refs == 1 && supplier.refs == 1 && heap_leases == 1);
 	edma_ds_unpublish(&context); assert(!edma_ds_provider);
@@ -1071,6 +1253,7 @@ int main(void)
 	assert(devm_qcom_ppe_ds_get(&b, &supplier, 1) == ERR_PTR(-EIO));
 	assert(qcom_ppe_ds_generation(lease) == second_generation);
 	edma_ds_unpublish(&context);
+	edma_ds_netdev_exit();
 	assert(live == 4 && maps_live == 4 && pages_live == 2 && module_refs == 1);
 	puts("EDMA group retention: scoped restart, failed release retry and permanent abandoned-domain quarantine passed");
 	puts("EDMA provider: lease, geometry, DMA rollback, zeroing, teardown and reacquisition passed");

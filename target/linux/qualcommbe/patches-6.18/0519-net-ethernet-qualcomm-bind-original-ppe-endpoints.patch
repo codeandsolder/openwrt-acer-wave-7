@@ -1,0 +1,483 @@
+Subject: net: ethernet: qualcomm: bind original Linux netdevices to PPE endpoints
+
+Resolve physical and reserved external ports through one supplier
+inventory. Retain the registered netdevice and its original owning lease,
+including multi-link netdevices spanning several node leases. Unregister
+withdraws bindings without retiring their DMA or queue ownership. No
+forwarding is enabled by an endpoint observation.
+
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
+@@ -7,6 +7,9 @@
+ #include <linux/module.h>
+ #include <linux/mm.h>
+ #include <linux/mutex.h>
++#include <linux/if_arp.h>
++#include <linux/netdevice.h>
++#include <linux/rtnetlink.h>
+ #include <linux/slab.h>
+ #include <linux/soc/qcom/ppe_ds.h>
+ #include <linux/irq.h>
+@@ -355,6 +358,13 @@
+ 	u32 old[EDMA_DS_SOURCE_PROFILES];
+ 	u32 dirty;
+ 	bool ready;
++	/* All bindings share the provider lock. Unregister leaves a
++	 * tombstone; a new netdevice requires a new original VP token.
++	 */
++	struct net_device *netdev;
++	struct qcom_ppe_ds_lease *netdev_owner;
++	netdevice_tracker netdev_tracker;
++	bool netdev_bound;
+ };
+ 
+ struct qcom_ppe_ds_lease {
+@@ -389,6 +399,98 @@
+ 	struct edma_ds_vp_slot vps[EDMA_DS_VPS_PER_NODE];
+ };
+ 
++/* Only the software endpoint binding is withdrawn here. The original VP
++ * token, journal and group DMA remain until their actual retirement.
++ * In particular, unregister is not a hardware producer fence.
++ */
++static void edma_ds_vp_withdraw_netdev(struct edma_ds_vp_slot *slot)
++{
++	if (!slot->netdev)
++		return;
++	netdev_put(slot->netdev, &slot->netdev_tracker);
++	slot->netdev = NULL;
++	slot->netdev_owner = NULL;
++}
++
++/* Both the VP lease and the original netdevice-owning lease must survive
++ * until their binding is withdrawn. All scans share the provider lock.
++ */
++static bool edma_ds_netdev_dependents_locked(struct qcom_ppe_ds_lease *lease)
++{
++	struct edma_context *ctx = lease->context;
++	u32 i, j;
++
++	for (i = 0; i < EDMA_DS_MAX_NODES; i++) {
++		struct qcom_ppe_ds_lease *owner = ctx->ds_owner[i];
++
++		if (!owner)
++			continue;
++		for (j = 0; j < ARRAY_SIZE(owner->vps); j++)
++			if (owner->vps[j].netdev_owner == lease)
++				return true;
++	}
++	return false;
++}
++
++static void edma_ds_netdev_abandon_locked(struct qcom_ppe_ds_lease *lease)
++{
++	struct edma_context *ctx = lease->context;
++	u32 i, j;
++
++	for (i = 0; i < EDMA_DS_MAX_NODES; i++) {
++		struct qcom_ppe_ds_lease *owner = ctx->ds_owner[i];
++
++		if (!owner)
++			continue;
++		for (j = 0; j < ARRAY_SIZE(owner->vps); j++) {
++			struct edma_ds_vp_slot *slot = &owner->vps[j];
++
++			if (owner == lease || slot->netdev_owner == lease)
++				edma_ds_vp_withdraw_netdev(slot);
++		}
++	}
++}
++
++static int edma_ds_netdev_event(struct notifier_block *nb,
++				unsigned long event, void *ptr)
++{
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++	struct edma_context *ctx;
++	u32 i, j;
++
++	if (event != NETDEV_UNREGISTER)
++		return NOTIFY_DONE;
++	mutex_lock(&edma_ds_provider_lock);
++	ctx = edma_ds_provider;
++	if (ctx) {
++		for (i = 0; i < EDMA_DS_MAX_NODES; i++) {
++			struct qcom_ppe_ds_lease *owner = ctx->ds_owner[i];
++
++			if (!owner)
++				continue;
++			for (j = 0; j < ARRAY_SIZE(owner->vps); j++)
++				if (owner->vps[j].netdev == dev)
++					edma_ds_vp_withdraw_netdev(&owner->vps[j]);
++		}
++	}
++	mutex_unlock(&edma_ds_provider_lock);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block edma_ds_netdev_nb = {
++	.notifier_call = edma_ds_netdev_event,
++};
++
++int edma_ds_netdev_init(void)
++{
++	return register_netdevice_notifier(&edma_ds_netdev_nb);
++}
++
++void edma_ds_netdev_exit(void)
++{
++	unregister_netdevice_notifier(&edma_ds_netdev_nb);
++}
++
+ void edma_ds_publish(struct edma_context *ctx)
+ {
+ 	mutex_lock(&edma_ds_provider_lock);
+@@ -1577,6 +1679,144 @@
+ 	       vp->port >= EDMA_DS_VP_FIRST && vp->port < EDMA_DS_VP_COUNT;
+ }
+ 
++/* Called with RTNL and the provider lock held. Physical ports and every
++ * original leased node share one namespace. Neither arbitrary ifindexes
++ * nor a netdevice's private driver data establish hardware identity.
++ */
++static u32 edma_ds_endpoints_locked(struct edma_context *ctx,
++				    const struct net_device *dev,
++				    struct qcom_ppe_ds_endpoint *endpoints)
++{
++	u32 i, j, count = 0;
++
++	for (i = 0; i < ctx->hw_info->max_ports; i++) {
++		if (ctx->netdev_arr[i] != dev)
++			continue;
++		if (endpoints)
++			endpoints[0] = (struct qcom_ppe_ds_endpoint) {
++				.generation = ctx->ds_generation,
++				.node = U32_MAX,
++				.netdev_owner_node = U32_MAX,
++				.port = i + 1,
++			};
++		return 1;
++	}
++	for (i = 0; i < EDMA_DS_MAX_NODES; i++) {
++		struct qcom_ppe_ds_lease *owner = ctx->ds_owner[i];
++
++		if (!owner)
++			continue;
++		for (j = 0; j < ARRAY_SIZE(owner->vps); j++) {
++			const struct edma_ds_vp_slot *slot = &owner->vps[j];
++
++			if (slot->netdev != dev)
++				continue;
++			if (endpoints)
++				endpoints[count] = (struct qcom_ppe_ds_endpoint) {
++					.generation = ctx->ds_generation,
++					.vp_serial = slot->token.serial,
++					.incarnation = slot->token.incarnation,
++					.node = owner->node,
++					.netdev_owner_node = slot->netdev_owner->node,
++					.vdev = slot->token.vdev,
++					.port = slot->token.port,
++				};
++			count++;
++		}
++	}
++	return count;
++}
++
++int qcom_ppe_ds_resolve_netdev(struct device *supplier,
++			       const struct net_device *dev,
++			       struct qcom_ppe_ds_endpoint *endpoints,
++			       u32 capacity)
++{
++	struct edma_context *ctx;
++	u32 count;
++	int ret = -ENODEV;
++
++	ASSERT_RTNL();
++	if (!supplier || !dev || (!endpoints && capacity) ||
++	    dev->reg_state != NETREG_REGISTERED)
++		return -EINVAL;
++	mutex_lock(&edma_ds_provider_lock);
++	ctx = edma_ds_provider;
++	if (!ctx || ctx->ppe_dev->dev != supplier || edma_ds_group_abandoned)
++		goto out;
++	if (ctx->ds_error) {
++		ret = ctx->ds_error;
++		goto out;
++	}
++	count = edma_ds_endpoints_locked(ctx, dev, NULL);
++	if (!count) {
++		ret = -ENOENT;
++		goto out;
++	}
++	if (endpoints) {
++		if (count > capacity) {
++			ret = -ENOSPC;
++			goto out;
++		}
++		edma_ds_endpoints_locked(ctx, dev, endpoints);
++	}
++	ret = count;
++out:
++	mutex_unlock(&edma_ds_provider_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_resolve_netdev);
++
++int qcom_ppe_ds_vp_bind_netdev(struct qcom_ppe_ds_lease *lease,
++			       const struct qcom_ppe_ds_vp *vp,
++			       struct qcom_ppe_ds_lease *netdevice_owner,
++			       struct net_device *dev)
++{
++	struct edma_ds_vp_slot *slot;
++	struct edma_context *ctx;
++	int ret;
++
++	ASSERT_RTNL();
++	if (!lease || !edma_ds_vp_valid(vp) || !netdevice_owner || !dev ||
++	    dev->reg_state != NETREG_REGISTERED || dev->type != ARPHRD_ETHER ||
++	    dev->dev.parent != netdevice_owner->consumer)
++		return -EINVAL;
++	mutex_lock(&lease->lock);
++	mutex_lock(&edma_ds_provider_lock);
++	ctx = lease->context;
++	if (!ctx || lease->detached || edma_ds_group_abandoned ||
++	    ctx != edma_ds_provider || netdevice_owner->detached ||
++	    netdevice_owner->context != ctx ||
++	    ctx->ds_owner[netdevice_owner->node] != netdevice_owner) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (!lease->group_owned || !netdevice_owner->group_owned ||
++	    lease->stopping || (lease->exposed && !lease->running)) {
++		ret = -EBUSY;
++		goto out;
++	}
++	slot = edma_ds_vp_lookup(lease, vp);
++	if (!slot) {
++		ret = -ESTALE;
++		goto out;
++	}
++	if (slot->netdev_bound) {
++		ret = slot->netdev == dev ? -EALREADY : -ESTALE;
++		goto out;
++	}
++	netdev_hold(dev, &slot->netdev_tracker, GFP_KERNEL);
++	slot->netdev = dev;
++	slot->netdev_owner = netdevice_owner;
++	slot->netdev_bound = true;
++	ret = 0;
++out:
++	mutex_unlock(&edma_ds_provider_lock);
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_vp_bind_netdev);
++
+ static int edma_ds_vp_restore(struct qcom_ppe_ds_lease *lease,
+ 			      struct edma_ds_vp_slot *slot)
+ {
+@@ -1689,8 +1929,10 @@
+ 		goto out;
+ 	}
+ 	ret = edma_ds_vp_restore(lease, slot);
+-	if (!ret)
++	if (!ret) {
++		edma_ds_vp_withdraw_netdev(slot);
+ 		*slot = (struct edma_ds_vp_slot) {};
++	}
+ out:
+ 	mutex_unlock(&edma_ds_provider_lock);
+ 	mutex_unlock(&lease->lock);
+@@ -1699,7 +1941,8 @@
+ EXPORT_SYMBOL_GPL(qcom_ppe_ds_vp_release);
+ 
+ /* The caller holds the lease lock; only this path can retire arrays. */
+-static int edma_ds_unprepare_locked(struct qcom_ppe_ds_lease *lease)
++static int edma_ds_unprepare_locked(struct qcom_ppe_ds_lease *lease,
++				    bool release_group)
+ {
+ 	u32 i;
+ 	int ret;
+@@ -1707,6 +1950,10 @@
+ 	if (lease->detached)
+ 		return -ENODEV;
+ 	mutex_lock(&edma_ds_provider_lock);
++	if (release_group && edma_ds_netdev_dependents_locked(lease)) {
++		ret = -EBUSY;
++		goto out;
++	}
+ 	for (i = 0; i < ARRAY_SIZE(lease->vps); i++) {
+ 		if (lease->vps[i].token.serial) {
+ 			ret = -EBUSY;
+@@ -1733,6 +1980,8 @@
+ 		lease->running = false;
+ 		lease->stopping = false;
+ 		lease->retirement_cursors = false;
++		if (release_group)
++			lease->group_owned = false;
+ 	}
+ out:
+ 	mutex_unlock(&edma_ds_provider_lock);
+@@ -1746,7 +1995,7 @@
+ 	int ret;
+ 
+ 	mutex_lock(&lease->lock);
+-	ret = lease->group_owned ? -EBUSY : edma_ds_unprepare_locked(lease);
++	ret = lease->group_owned ? -EBUSY : edma_ds_unprepare_locked(lease, false);
+ 	mutex_unlock(&lease->lock);
+ 	return ret;
+ }
+@@ -1789,7 +2038,7 @@
+ 	if (lease->detached)
+ 		ret = -ENODEV;
+ 	else if (lease->group_owned)
+-		ret = edma_ds_unprepare_locked(lease);
++		ret = edma_ds_unprepare_locked(lease, false);
+ 	mutex_unlock(&lease->lock);
+ 	return ret;
+ }
+@@ -1806,11 +2055,9 @@
+ 	}
+ 	if (!lease->group_owned)
+ 		goto out;
+-	ret = edma_ds_unprepare_locked(lease);
+-	if (!ret) {
+-		lease->group_owned = false;
++	ret = edma_ds_unprepare_locked(lease, true);
++	if (!ret)
+ 		module_put(THIS_MODULE);
+-	}
+ out:
+ 	mutex_unlock(&lease->lock);
+ 	return ret;
+@@ -1831,6 +2078,7 @@
+ 		mutex_lock(&edma_ds_provider_lock);
+ 		edma_ds_group_abandoned = true;
+ 		if (!WARN_ON(edma_ds_provider != lease->context)) {
++			edma_ds_netdev_abandon_locked(lease);
+ 			lease->context->ds_poisoned[lease->node] = true;
+ 			WARN_ON(!edma_ds_release_node(lease->context, lease->node, lease));
+ 		}
+@@ -1841,7 +2089,7 @@
+ 		mutex_unlock(&lease->lock);
+ 		return;
+ 	}
+-	ret = edma_ds_unprepare_locked(lease);
++	ret = edma_ds_unprepare_locked(lease, false);
+ 	/* Only never-exposed arrays reach this path. A failed inactive
+ 	 * restoration forbids reuse of the node until supplier reprobe.
+ 	 */
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_ds.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_ds.h
+@@ -26,6 +26,8 @@
+ 			  const struct edma_intr_info *intr);
+ int edma_ds_resources_init(struct edma_context *ctx);
+ int edma_ds_resources_show(struct seq_file *m, void *unused);
++int edma_ds_netdev_init(void);
++void edma_ds_netdev_exit(void);
+ void edma_ds_publish(struct edma_context *ctx);
+ void edma_ds_unpublish(struct edma_context *ctx);
+ 
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe.c
+@@ -423,7 +423,27 @@
+ 	.probe	= qcom_ppe_probe,
+ 	.remove = qcom_ppe_remove,
+ };
+-module_platform_driver(qcom_ppe_driver);
++
++static int __init qcom_ppe_init(void)
++{
++	int ret;
++
++	ret = edma_ds_netdev_init();
++	if (ret)
++		return ret;
++	ret = platform_driver_register(&qcom_ppe_driver);
++	if (ret)
++		edma_ds_netdev_exit();
++	return ret;
++}
++module_init(qcom_ppe_init);
++
++static void __exit qcom_ppe_exit(void)
++{
++	platform_driver_unregister(&qcom_ppe_driver);
++	edma_ds_netdev_exit();
++}
++module_exit(qcom_ppe_exit);
+ 
+ MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("Qualcomm Technologies, Inc. IPQ PPE driver");
+--- a/include/linux/soc/qcom/ppe_ds.h
++++ b/include/linux/soc/qcom/ppe_ds.h
+@@ -5,6 +5,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/types.h>
+ 
++struct net_device;
+ struct qcom_ppe_ds_lease;
+ 
+ /* Exact resource names from the EDMA provider's validated node inventory. */
+@@ -77,6 +78,23 @@
+ struct qcom_ppe_ds_vp {
+ 	u64 serial;
+ 	u64 incarnation;
++	u32 vdev;
++	u32 port;
++};
++
++/*
++ * Original Linux endpoint on this provider. The generation identifies the
++ * supplier binding. A zero VP serial identifies an original physical
++ * port (both node fields are U32_MAX). Otherwise the VP identity fields
++ * name the retained reservation and the original netdevice-owning node.
++ * This is a topology observation, never a forwarding authorization.
++ */
++struct qcom_ppe_ds_endpoint {
++	u64 generation;
++	u64 vp_serial;
++	u64 incarnation;
++	u32 node;
++	u32 netdev_owner_node;
+ 	u32 vdev;
+ 	u32 port;
+ };
+@@ -203,6 +221,36 @@
+ int qcom_ppe_ds_vp_reserve(struct qcom_ppe_ds_lease *lease, u32 vdev,
+ 			   u64 incarnation, struct qcom_ppe_ds_vp *vp);
+ /*
++ * Bind the original inactive VP to its registered Ethernet netdevice.
++ * The caller holds RTNL and the original WLAN group/VIF serialization.
++ * The netdevice_owner is the actual original node lease whose consumer
++ * owns dev's parent (possibly the same lease). Both leases must belong to
++ * the same supplier and retain group holds. A group netdevice may have
++ * several original link VPs; no numeric ifindex or probe order is used.
++ * Unregister withdraws bindings permanently without releasing their VP,
++ * DMA or queue ownership. No packet path or forwarding is enabled.
++ */
++int qcom_ppe_ds_vp_bind_netdev(struct qcom_ppe_ds_lease *lease,
++			       const struct qcom_ppe_ds_vp *vp,
++			       struct qcom_ppe_ds_lease *netdevice_owner,
++			       struct net_device *dev);
++
++/*
++ * Resolve every original hardware endpoint of a registered netdevice
++ * in this supplier, under RTNL. Return the number of endpoints (> 0),
++ * or a negative errno. A NULL output with capacity zero queries the
++ * count. Insufficient capacity leaves the output untouched. The result
++ * can contain multiple VP link identities for one logical MLD netdevice;
++ * the actual upper association must select a qualified link. A returned
++ * snapshot is not a pin of the supplier, netdevice or hardware policy;
++ * any later publication must revalidate under its own original locks.
++ */
++int qcom_ppe_ds_resolve_netdev(struct device *supplier,
++			       const struct net_device *dev,
++			       struct qcom_ppe_ds_endpoint *endpoints,
++			       u32 capacity);
++
++/*
+  * Prepare the original VP's unicast destination queue mapping using
+  * the registered node's exclusive queue profile. The exact route must
+  * be closed in both directions before calling, and remain closed until
