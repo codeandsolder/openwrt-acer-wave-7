@@ -158,3 +158,42 @@ exact Kbuild owner, and its vermagic with the actual linked common
 module object. The JSON receipt includes their SHA-256 identities.
 This is the kernel/provider admission step, not an installed-package
 closure or hardware acceptance test.
+
+## PPE Linux endpoint identity
+
+The direct-switch provider owns the physical-port and external VP
+namespace. With RTNL and the original WLAN group/VIF serialization
+held, bind each reserved VP to the registered netdevice using
+`qcom_ppe_ds_vp_bind_netdev()`. Its explicit netdevice-owner lease
+must belong to the same original provider and group, and its consumer
+must be the netdevice's parent. Partner links of an MLD can bind to
+the same netdevice through that original owner.
+
+`qcom_ppe_ds_resolve_netdev()` enumerates all matching original
+endpoints, including physical ports, rather than choosing an arbitrary
+link. Its generation, node, VDEV, incarnation and VP serial identify
+the original allocation; the snapshot is not a forwarding permission
+or a reference that remains valid after unlocking. An undersized
+output buffer is left untouched. Unregister withdraws the software
+binding, not the DMA or hardware ownership, and an old VP token cannot
+be rebound. The original owner cannot release its group while another
+node retains a binding to it.
+
+Exercise the actual provider implementation against the host fixture:
+
+```sh
+uv run --offline --no-project python -B \
+  scripts/wave7/host/edma-feature-init/test-ds-provider.py \
+  "$KERNEL_DIR/drivers/net/ethernet/qualcomm/ppe" "$TEST_OUTPUT"
+```
+
+This includes cross-node MLD ownership, enumeration and capacity,
+unregister, stale tokens, retained partner references and abandonment.
+For linked provider ABI admission, also require the unnamespaced
+GPL-only exports `qcom_ppe_ds_vp_bind_netdev` and
+`qcom_ppe_ds_resolve_netdev` when a native consumer uses them.
+
+Endpoint binding does not activate a forwarding rule, change
+ordinary Ethernet traffic, select a wireless link or establish a
+hardware producer fence. Flow policy and CPU fallback must still be
+qualified independently before forwarding through a WLAN VP.
