@@ -1,0 +1,704 @@
+Subject: [PATCH] net: ethernet: qualcomm: own MPPE direct indexed dependencies
+
+Share exact next-hop and public IPv4 rows under the original provider
+mutex. Journal prior masked values and recover interrupted writes
+without overwriting foreign rows. Keep original public-IP dependencies
+pinned until all referencing next-hop effects retire.
+
+---
+diff --git a/drivers/net/ethernet/qualcomm/ppe/Makefile b/drivers/net/ethernet/qualcomm/ppe/Makefile
+--- a/drivers/net/ethernet/qualcomm/ppe/Makefile
++++ b/drivers/net/ethernet/qualcomm/ppe/Makefile
+@@ -4,7 +4,7 @@
+ #
+ 
+ obj-$(CONFIG_QCOM_PPE) += qcom-ppe.o
+-qcom-ppe-objs := ppe.o ppe_config.o ppe_debugfs.o ppe_port.o ppe_api.o ppe_flow_engine.o ppe_host_owner.o
++qcom-ppe-objs := ppe.o ppe_config.o ppe_debugfs.o ppe_port.o ppe_api.o ppe_flow_engine.o ppe_host_owner.o ppe_indexed_owner.o
+ 
+ #EDMA
+ qcom-ppe-objs += edma.o edma_ds.o edma_cfg_rx.o edma_cfg_tx.o edma_debugfs.o edma_port.o edma_rx.o edma_tx.o edma_ethtool.o
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
+@@ -167,6 +167,38 @@
+ 	PPE_HOST_DELETING,
+ };
+ 
++enum ppe_indexed_kind {
++	PPE_INDEXED_PUBLIC_IPV4,
++	PPE_INDEXED_NEXTHOP,
++};
++
++struct ppe_indexed_entry;
++struct ppe_indexed_consumer;
++
++struct ppe_indexed_ref {
++	struct ppe_flow_engine *owner;
++	u64 generation;
++	u64 serial;
++};
++
++enum ppe_nexthop_destination {
++	PPE_NEXTHOP_VSI,
++	PPE_NEXTHOP_PORT,
++};
++
++struct ppe_nexthop_fields {
++	enum ppe_nexthop_destination type;
++	u8 destination;
++	u8 post_l3_if;
++	bool ip_to_me;
++	bool stag_format;
++	u16 svid;
++	bool ctag_format;
++	u16 cvid;
++	u8 mac[6];
++	u32 dnat_ipv4;
++};
++
+ enum ppe_flow_engine_state {
+ 	PPE_FLOW_IDLE,
+ 	PPE_FLOW_AWAITING,
+@@ -198,6 +230,11 @@
+ 	unsigned int host_slots;
+ 	bool host_qualified;
+ 	bool host_quarantined;
++	struct ppe_indexed_entry *indexed;
++	struct ppe_indexed_consumer *indexed_refs;
++	u64 next_indexed_serial;
++	bool indexed_qualified;
++	bool indexed_quarantined;
+ };
+ 
+ /* Initialize once after the provider's successful physical PPE reset. */
+@@ -223,6 +260,26 @@
+  * operations retain the exact reference until recovery or physical reset.
+  */
+ int ppe_host_release(struct ppe_device *ppe, struct ppe_host_ref *ref);
++
++/*
++ * Direct indexed dependencies share the provider reset and mutex.
++ * Retain the returned reference on failure if nonzero; resume the exact
++ * original install/restore. A next hop with a public IPv4 dependency
++ * pins the original entry until its final verified restoration.
++ *
++ * The caller also retains its original endpoint and L3-interface
++ * resources. These internal APIs do not admit or activate flows.
++ */
++int ppe_public_ipv4_acquire(struct ppe_device *ppe, u32 address,
++			    struct ppe_indexed_ref *ref);
++int ppe_nexthop_acquire(struct ppe_device *ppe, const struct ppe_nexthop_fields *fields,
++			const struct ppe_indexed_ref *public_ipv4,
++			struct ppe_indexed_ref *ref);
++int ppe_indexed_resume(struct ppe_device *ppe, struct ppe_indexed_ref *ref);
++int ppe_indexed_index(struct ppe_device *ppe, const struct ppe_indexed_ref *ref,
++		      enum ppe_indexed_kind kind, u16 *index);
++/* Release only after all original users and producer effects retire. */
++int ppe_indexed_release(struct ppe_device *ppe, struct ppe_indexed_ref *ref);
+ 
+ /*
+  * Return zero only for an observed, matching hardware result (which can
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c
+@@ -113,6 +113,7 @@
+ 	mutex_unlock(&ppe_flow_generation_lock);
+ 	engine->next_serial = 1;
+ 	engine->next_host_serial = 1;
++	engine->next_indexed_serial = 1;
+ }
+ 
+ /* Exact stock payload widths, including the APPE IPv4 PMTU extension. */
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_indexed_owner.c b/drivers/net/ethernet/qualcomm/ppe/ppe_indexed_owner.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_indexed_owner.c
+@@ -0,0 +1,587 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Original MPPE direct-indexed forwarding dependencies. */
++#include <linux/bitfield.h>
++#include <linux/device.h>
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/regmap.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++#include "ppe.h"
++#include "ppe_flow_engine.h"
++
++#define PPE_INDEXED_WORDS	4
++
++/* Stock adpt_ppe_capacity_get and hppe_in_*_tbl_{get,set}. */
++#define PPE_FLOW_DIRECT		0x240000
++#define PPE_FLOW_SLOTS		2048
++#define PPE_FLOW_STRIDE		32
++
++struct ppe_indexed_bank {
++	enum ppe_indexed_kind kind;
++	u32 base;
++	u16 capacity;
++	u8 stride;
++	u8 words;
++};
++
++static const struct ppe_indexed_bank public_bank = {
++	.kind = PPE_INDEXED_PUBLIC_IPV4,
++	.base = 0x2004d8,
++	.capacity = 16,
++	.stride = 4,
++	.words = 1,
++};
++
++static const struct ppe_indexed_bank nexthop_bank = {
++	.kind = PPE_INDEXED_NEXTHOP,
++	.base = 0x260000,
++	.capacity = 768,
++	.stride = 32,
++	.words = 4,
++};
++
++struct ppe_indexed_row {
++	u32 value[PPE_INDEXED_WORDS];
++	u32 mask[PPE_INDEXED_WORDS];
++};
++
++enum ppe_indexed_stage {
++	PPE_INDEXED_INSTALL,
++	PPE_INDEXED_ACTIVE,
++	PPE_INDEXED_RESTORE,
++	PPE_INDEXED_QUARANTINED,
++};
++
++struct ppe_indexed_entry {
++	struct ppe_indexed_entry *next;
++	const struct ppe_indexed_bank *bank;
++	struct ppe_indexed_entry *dependency;
++	struct ppe_indexed_consumer *pending;
++	struct ppe_indexed_row row;
++	u32 before[PPE_INDEXED_WORDS];
++	u32 target[PPE_INDEXED_WORDS];
++	u32 owned[PPE_INDEXED_WORDS];
++	unsigned int refs;
++	unsigned int pins;
++	u16 index;
++	enum ppe_indexed_stage stage;
++};
++
++struct ppe_indexed_consumer {
++	struct ppe_indexed_consumer *next;
++	struct ppe_indexed_entry *entry;
++	u64 serial;
++	bool active;
++};
++
++/* The actual stock layout has type 0=VSI and type 1=port. */
++static int ppe_nexthop_encode(const struct ppe_nexthop_fields *f, u16 public_index,
++			      struct ppe_indexed_row *row)
++{
++	struct ppe_indexed_row encoded = {
++		.mask = { U32_MAX, U32_MAX, U32_MAX, U32_MAX },
++	};
++
++	if (f->type != PPE_NEXTHOP_VSI && f->type != PPE_NEXTHOP_PORT)
++		return -EINVAL;
++	if ((f->type == PPE_NEXTHOP_VSI && f->destination > 63) ||
++	    f->svid > 4095 || f->cvid > 4095 || public_index > 15)
++		return -ERANGE;
++
++	if (f->type == PPE_NEXTHOP_VSI)
++		encoded.mask[0] &= ~GENMASK(8, 7);
++	encoded.value[0] = f->type | (u32)f->destination << 1 |
++			   (u32)f->post_l3_if << 9 | (u32)f->ip_to_me << 17 |
++			   (u32)f->stag_format << 18 | (u32)f->svid << 19 |
++			   (u32)f->ctag_format << 31;
++	encoded.value[1] = f->cvid | (u32)public_index << 12 |
++			   (u32)f->mac[4] << 24 | (u32)f->mac[5] << 16;
++	encoded.value[2] = (u32)f->mac[0] << 24 | (u32)f->mac[1] << 16 |
++			   (u32)f->mac[2] << 8 | f->mac[3];
++	encoded.value[3] = f->dnat_ipv4;
++
++	*row = encoded;
++	return 0;
++}
++
++/*
++ * No direct row has a valid bit of its own. The original provider owns
++ * the banks after reset; verify no preexisting active flow can reference
++ * them before first allocation. No global clear or foreign adoption.
++ */
++static int ppe_indexed_qualify_locked(struct ppe_device *ppe)
++{
++	struct ppe_flow_engine *engine = &ppe->flow_engine;
++	unsigned int i;
++	u32 value;
++	int ret;
++
++	if (engine->indexed_qualified)
++		return 0;
++	if (engine->state != PPE_FLOW_IDLE)
++		return -EBUSY;
++
++	for (i = 0; i < PPE_FLOW_SLOTS; i++) {
++		ret = regmap_read(ppe->regmap, PPE_FLOW_DIRECT + i * PPE_FLOW_STRIDE,
++				  &value);
++		if (ret)
++			return ret;
++		if (value & BIT(0)) {
++			engine->indexed_quarantined = true;
++			return -EEXIST;
++		}
++	}
++	engine->indexed_qualified = true;
++	return 0;
++}
++
++static u32 ppe_indexed_address(const struct ppe_indexed_entry *entry)
++{
++	return entry->bank->base + entry->index * entry->bank->stride;
++}
++
++static int ppe_indexed_read(struct ppe_device *ppe,
++			    const struct ppe_indexed_entry *entry, u32 *words)
++{
++	return regmap_bulk_read(ppe->regmap, ppe_indexed_address(entry),
++				words, entry->bank->words);
++}
++
++static bool ppe_indexed_match(const struct ppe_indexed_entry *entry,
++			      const u32 *observed, const u32 *target)
++{
++	unsigned int i;
++
++	for (i = 0; i < entry->bank->words; i++)
++		if ((observed[i] ^ target[i]) & entry->owned[i])
++			return false;
++	return true;
++}
++
++static int ppe_indexed_verify(struct ppe_device *ppe, struct ppe_indexed_entry *entry)
++{
++	u32 observed[PPE_INDEXED_WORDS];
++	int ret;
++
++	if (entry->stage != PPE_INDEXED_ACTIVE)
++		return entry->stage == PPE_INDEXED_QUARANTINED ? -EIO : -EBUSY;
++	ret = ppe_indexed_read(ppe, entry, observed);
++	if (ret)
++		return ret;
++	if (!ppe_indexed_match(entry, observed, entry->target)) {
++		entry->stage = PPE_INDEXED_QUARANTINED;
++		return -EPROTO;
++	}
++	return 0;
++}
++
++/*
++ * Direct table words are idempotent while no producer references this
++ * entry. An interrupted write can be joined by inspecting each word:
++ * accept only its exact original or intended owned bits. A foreign
++ * value is never overwritten. Preserve all unowned fields.
++ */
++static int ppe_indexed_transition(struct ppe_device *ppe, struct ppe_indexed_entry *entry,
++				  const u32 *from, const u32 *to)
++{
++	u32 observed[PPE_INDEXED_WORDS];
++	unsigned int i;
++	int ret;
++
++	ret = ppe_indexed_read(ppe, entry, observed);
++	if (ret)
++		return ret;
++	for (i = 0; i < entry->bank->words; i++) {
++		u32 mask = entry->owned[i];
++
++		if (((observed[i] ^ from[i]) & mask) &&
++		    ((observed[i] ^ to[i]) & mask))
++			goto foreign;
++	}
++
++	for (i = 0; i < entry->bank->words; i++) {
++		if (!((observed[i] ^ to[i]) & entry->owned[i]))
++			continue;
++		ret = regmap_update_bits(ppe->regmap, ppe_indexed_address(entry) + i * 4,
++					 entry->owned[i], to[i]);
++		if (ret)
++			return ret;
++	}
++
++	ret = ppe_indexed_read(ppe, entry, observed);
++	if (ret)
++		return ret;
++	for (i = 0; i < entry->bank->words; i++) {
++		u32 mask = entry->owned[i];
++
++		if (((observed[i] ^ from[i]) & mask) &&
++		    ((observed[i] ^ to[i]) & mask))
++			goto foreign;
++	}
++	return ppe_indexed_match(entry, observed, to) ? 0 : -EAGAIN;
++
++foreign:
++	entry->stage = PPE_INDEXED_QUARANTINED;
++	return -EPROTO;
++}
++
++static struct ppe_indexed_consumer *
++ppe_indexed_find_ref(struct ppe_flow_engine *engine, const struct ppe_indexed_ref *ref)
++{
++	struct ppe_indexed_consumer *consumer;
++
++	if (ref->owner != engine || ref->generation != engine->generation || !ref->serial)
++		return NULL;
++	for (consumer = engine->indexed_refs; consumer; consumer = consumer->next)
++		if (consumer->serial == ref->serial)
++			return consumer;
++	return NULL;
++}
++
++static void ppe_indexed_free_ref(struct ppe_device *ppe,
++				 struct ppe_indexed_consumer *consumer,
++				 struct ppe_indexed_ref *ref)
++{
++	struct ppe_indexed_consumer **link = &ppe->flow_engine.indexed_refs;
++
++	while (*link != consumer)
++		link = &(*link)->next;
++	*link = consumer->next;
++	devm_kfree(ppe->dev, consumer);
++	*ref = (struct ppe_indexed_ref) {};
++}
++
++static void ppe_indexed_free_entry(struct ppe_device *ppe, struct ppe_indexed_entry *entry)
++{
++	struct ppe_indexed_entry **link = &ppe->flow_engine.indexed;
++
++	while (*link != entry)
++		link = &(*link)->next;
++	*link = entry->next;
++	if (entry->dependency)
++		entry->dependency->pins--;
++	devm_kfree(ppe->dev, entry);
++}
++
++static int ppe_indexed_progress(struct ppe_device *ppe, struct ppe_indexed_consumer *consumer,
++				struct ppe_indexed_ref *ref)
++{
++	struct ppe_indexed_entry *entry = consumer->entry;
++	int ret;
++
++	switch (entry->stage) {
++	case PPE_INDEXED_INSTALL:
++		if (entry->dependency) {
++			ret = ppe_indexed_verify(ppe, entry->dependency);
++			if (ret)
++				return ret;
++		}
++		ret = ppe_indexed_transition(ppe, entry, entry->before, entry->target);
++		if (ret)
++			return ret;
++		entry->refs = 1;
++		consumer->active = true;
++		entry->pending = NULL;
++		entry->stage = PPE_INDEXED_ACTIVE;
++		return 0;
++	case PPE_INDEXED_RESTORE:
++		ret = ppe_indexed_transition(ppe, entry, entry->target, entry->before);
++		if (ret)
++			return ret;
++		ppe_indexed_free_ref(ppe, consumer, ref);
++		ppe_indexed_free_entry(ppe, entry);
++		return 0;
++	case PPE_INDEXED_QUARANTINED:
++		return -EIO;
++	default:
++		return -ESTALE;
++	}
++}
++
++static bool ppe_indexed_same_row(const struct ppe_indexed_entry *entry,
++				 const struct ppe_indexed_row *row)
++{
++	unsigned int i;
++
++	for (i = 0; i < entry->bank->words; i++)
++		if (entry->row.mask[i] != row->mask[i] ||
++		    ((entry->row.value[i] ^ row->value[i]) & row->mask[i]))
++			return false;
++	return true;
++}
++
++/* The list is ordered by bank and index, so the first free slot is O(n). */
++static struct ppe_indexed_entry **
++ppe_indexed_slot(struct ppe_flow_engine *engine, const struct ppe_indexed_bank *bank,
++		 u16 *index)
++{
++	struct ppe_indexed_entry **link = &engine->indexed;
++
++	*index = 0;
++	while (*link && (*link)->bank->kind < bank->kind)
++		link = &(*link)->next;
++	while (*link && (*link)->bank == bank && (*link)->index == *index) {
++		(*index)++;
++		link = &(*link)->next;
++	}
++	return link;
++}
++
++static int ppe_indexed_new_entry(struct ppe_device *ppe, const struct ppe_indexed_bank *bank,
++				 const struct ppe_indexed_row *row,
++				 struct ppe_indexed_entry *dependency,
++				 struct ppe_indexed_entry **out)
++{
++	struct ppe_indexed_entry **link, *entry;
++	unsigned int i;
++	u16 index;
++	int ret;
++
++	link = ppe_indexed_slot(&ppe->flow_engine, bank, &index);
++	if (index >= bank->capacity)
++		return -ENOSPC;
++	if (dependency && dependency->pins == UINT_MAX)
++		return -EOVERFLOW;
++	entry = devm_kzalloc(ppe->dev, sizeof(*entry), GFP_KERNEL);
++	if (!entry)
++		return -ENOMEM;
++	entry->bank = bank;
++	entry->index = index;
++	entry->row = *row;
++	entry->dependency = dependency;
++
++	ret = ppe_indexed_read(ppe, entry, entry->before);
++	if (ret) {
++		devm_kfree(ppe->dev, entry);
++		return ret;
++	}
++
++	for (i = 0; i < bank->words; i++) {
++		entry->owned[i] = row->mask[i];
++		entry->target[i] = (entry->before[i] & ~row->mask[i]) |
++				   (row->value[i] & row->mask[i]);
++	}
++	/* A baseline port owns bits 7/8 even when the new VSI row
++	 * treats them as reserved. Retain their exact original values.
++	 */
++	if (bank == &nexthop_bank && (entry->before[0] & BIT(0)))
++		entry->owned[0] |= GENMASK(8, 7);
++
++	if (dependency)
++		dependency->pins++;
++	entry->stage = PPE_INDEXED_INSTALL;
++	entry->next = *link;
++	*link = entry;
++	*out = entry;
++	return 0;
++}
++
++static int ppe_indexed_acquire_locked(struct ppe_device *ppe,
++				      const struct ppe_indexed_bank *bank,
++				      const struct ppe_indexed_row *row,
++				      struct ppe_indexed_entry *dependency,
++				      struct ppe_indexed_ref *ref)
++{
++	struct ppe_flow_engine *engine = &ppe->flow_engine;
++	struct ppe_indexed_consumer *consumer;
++	struct ppe_indexed_entry *entry;
++	int ret;
++
++	if (engine->indexed_quarantined || engine->state == PPE_FLOW_QUARANTINED)
++		return -EIO;
++	if (!engine->generation || !engine->next_indexed_serial)
++		return -EOVERFLOW;
++	ret = ppe_indexed_qualify_locked(ppe);
++	if (ret)
++		return ret;
++
++	for (entry = engine->indexed; entry; entry = entry->next)
++		if (entry->bank == bank && entry->dependency == dependency &&
++		    ppe_indexed_same_row(entry, row))
++			break;
++
++	if (entry) {
++		if (entry->refs == UINT_MAX)
++			return -EOVERFLOW;
++		ret = ppe_indexed_verify(ppe, entry);
++		if (ret)
++			return ret;
++	}
++
++	consumer = devm_kzalloc(ppe->dev, sizeof(*consumer), GFP_KERNEL);
++	if (!consumer)
++		return -ENOMEM;
++	if (!entry) {
++		ret = ppe_indexed_new_entry(ppe, bank, row, dependency, &entry);
++		if (ret) {
++			devm_kfree(ppe->dev, consumer);
++			return ret;
++		}
++	}
++
++	consumer->entry = entry;
++	consumer->serial = engine->next_indexed_serial++;
++	consumer->next = engine->indexed_refs;
++	engine->indexed_refs = consumer;
++	ref->owner = engine;
++	ref->generation = engine->generation;
++	ref->serial = consumer->serial;
++
++	if (entry->stage == PPE_INDEXED_ACTIVE) {
++		entry->refs++;
++		consumer->active = true;
++		return 0;
++	}
++	entry->pending = consumer;
++	return ppe_indexed_progress(ppe, consumer, ref);
++}
++
++static bool ppe_indexed_empty_ref(const struct ppe_indexed_ref *ref)
++{
++	return ref && !ref->owner && !ref->generation && !ref->serial;
++}
++
++int ppe_public_ipv4_acquire(struct ppe_device *ppe, u32 address,
++			    struct ppe_indexed_ref *ref)
++{
++	const struct ppe_indexed_row row = {
++		.value = { address },
++		.mask = { U32_MAX },
++	};
++	int ret;
++
++	if (!ppe || !ppe_indexed_empty_ref(ref))
++		return -EINVAL;
++	if (ppe->type != IPQ5332_PPE)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&ppe->flow_engine.lock);
++	ret = ppe_indexed_acquire_locked(ppe, &public_bank, &row, NULL, ref);
++	mutex_unlock(&ppe->flow_engine.lock);
++	return ret;
++}
++
++int ppe_nexthop_acquire(struct ppe_device *ppe, const struct ppe_nexthop_fields *fields,
++			const struct ppe_indexed_ref *public_ipv4,
++			struct ppe_indexed_ref *ref)
++{
++	struct ppe_indexed_entry *dependency = NULL;
++	struct ppe_indexed_consumer *consumer;
++	struct ppe_indexed_row row;
++	u16 index = 0;
++	int ret;
++
++	if (!ppe || !fields || !ppe_indexed_empty_ref(ref))
++		return -EINVAL;
++	if (ppe->type != IPQ5332_PPE)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&ppe->flow_engine.lock);
++	if (public_ipv4) {
++		consumer = ppe_indexed_find_ref(&ppe->flow_engine, public_ipv4);
++		if (!consumer || !consumer->active ||
++		    consumer->entry->bank != &public_bank) {
++			ret = -ESTALE;
++			goto out;
++		}
++		dependency = consumer->entry;
++		ret = ppe_indexed_verify(ppe, dependency);
++		if (ret)
++			goto out;
++		index = dependency->index;
++	}
++	ret = ppe_nexthop_encode(fields, index, &row);
++	if (!ret)
++		ret = ppe_indexed_acquire_locked(ppe, &nexthop_bank, &row, dependency, ref);
++out:
++	mutex_unlock(&ppe->flow_engine.lock);
++	return ret;
++}
++
++int ppe_indexed_resume(struct ppe_device *ppe, struct ppe_indexed_ref *ref)
++{
++	struct ppe_indexed_consumer *consumer;
++	int ret;
++
++	if (!ppe || !ref)
++		return -EINVAL;
++
++	mutex_lock(&ppe->flow_engine.lock);
++	consumer = ppe_indexed_find_ref(&ppe->flow_engine, ref);
++	if (!consumer || consumer->entry->pending != consumer)
++		ret = -ESTALE;
++	else
++		ret = ppe_indexed_progress(ppe, consumer, ref);
++	mutex_unlock(&ppe->flow_engine.lock);
++	return ret;
++}
++
++int ppe_indexed_index(struct ppe_device *ppe, const struct ppe_indexed_ref *ref,
++		      enum ppe_indexed_kind kind, u16 *index)
++{
++	struct ppe_indexed_consumer *consumer;
++	struct ppe_indexed_entry *entry;
++	int ret;
++
++	if (!ppe || !ref || !index)
++		return -EINVAL;
++
++	mutex_lock(&ppe->flow_engine.lock);
++	consumer = ppe_indexed_find_ref(&ppe->flow_engine, ref);
++	if (!consumer || !consumer->active || consumer->entry->bank->kind != kind) {
++		ret = -ESTALE;
++		goto out;
++	}
++	entry = consumer->entry;
++	ret = ppe_indexed_verify(ppe, entry);
++	if (!ret && entry->dependency)
++		ret = ppe_indexed_verify(ppe, entry->dependency);
++	if (!ret)
++		*index = entry->index;
++out:
++	mutex_unlock(&ppe->flow_engine.lock);
++	return ret;
++}
++
++int ppe_indexed_release(struct ppe_device *ppe, struct ppe_indexed_ref *ref)
++{
++	struct ppe_indexed_consumer *consumer;
++	struct ppe_indexed_entry *entry;
++	int ret = 0;
++
++	if (!ppe || !ref)
++		return -EINVAL;
++
++	mutex_lock(&ppe->flow_engine.lock);
++	consumer = ppe_indexed_find_ref(&ppe->flow_engine, ref);
++	if (!consumer || !consumer->active) {
++		ret = -ESTALE;
++		goto out;
++	}
++	entry = consumer->entry;
++	if (entry->stage != PPE_INDEXED_ACTIVE) {
++		ret = entry->stage == PPE_INDEXED_QUARANTINED ? -EIO : -EBUSY;
++		goto out;
++	}
++	if (entry->refs > 1) {
++		entry->refs--;
++		ppe_indexed_free_ref(ppe, consumer, ref);
++		goto out;
++	}
++	if (entry->pins) {
++		ret = -EBUSY;
++		goto out;
++	}
++
++	ret = ppe_indexed_verify(ppe, entry);
++	if (ret)
++		goto out;
++	entry->pending = consumer;
++	entry->stage = PPE_INDEXED_RESTORE;
++	ret = ppe_indexed_progress(ppe, consumer, ref);
++out:
++	mutex_unlock(&ppe->flow_engine.lock);
++	return ret;
++}
