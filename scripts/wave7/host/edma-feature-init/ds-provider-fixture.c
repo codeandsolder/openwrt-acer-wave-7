@@ -46,8 +46,8 @@ static unsigned module_refs, heap_leases;
 #define THIS_MODULE NULL
 static bool try_module_get(void *unused) { if (fail_module) return false; module_refs++; return true; }
 static void module_put(void *unused) { assert(module_refs); module_refs--; }
-static void *kzalloc(size_t bytes, int flags) { if (fail_alloc) return NULL; void *p = calloc(1, bytes); assert(p); heap_leases++; return p; }
-static void kfree(void *p) { assert(p && heap_leases); heap_leases--; free(p); }
+static void *kvzalloc(size_t bytes, int flags) { if (fail_alloc) return NULL; void *p = calloc(1, bytes); assert(p); heap_leases++; return p; }
+static void kvfree(void *p) { assert(p && heap_leases); heap_leases--; free(p); }
 static void *devres_alloc(void (*release)(struct device *, void *), size_t bytes, int flags)
 {
 	if (fail_devres) return NULL;
@@ -226,6 +226,11 @@ static void reset_mmio(void)
 	*reg(0xb9000 + 4 * (32 / 4)) = 0x04050607;
 	*reg(0xb9000 + 4 * (36 / 4)) = 0x08090a0b;
 	*reg(0xb9000 + 4 * (40 / 4)) = 0x0c0d0e0f;
+	/* Real initialization leaves both reserved queue spans in ring 0;
+	 * stale backpressure in other rows must not couple their producers.
+	 */
+	*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + 4) = 0x5a5affff;
+	*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * 12 + 4) = 0x7654ffff;
 	*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * 3 + 4) = 0xaaff0000;
 	*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * 7 + 4) = 0xbbccdd00;
 	for (u32 i = 0; i < PPE_UCAST_PRIORITY_MAP_TBL_ENTRIES; i++)
@@ -316,6 +321,8 @@ static void registration(struct qcom_ppe_ds_lease *lease,
 	assert(*reg(0xb9000 + 4 * (40 / 4)) == 0x0c0d0e0f);
 	assert(*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * 3 + 4) == 0xaaff00ff);
 	assert(*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * 7 + 4) == 0xbbccdd00);
+	assert(*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + 4) == 0x5a5aff00);
+	assert(*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * 12 + 4) == 0x7654ff00);
 	assert(qcom_ppe_ds_register(lease, &indices) == -EBUSY);
 	assert(!qcom_ppe_ds_unprepare(lease)); assert_mmio_restored();
 	assert(!live && !maps_live && !pages_live);
@@ -834,6 +841,13 @@ static void simultaneous_vp_queues(struct qcom_ppe_ds_lease *first,
 		assert(!qcom_ppe_ds_vp_reserve(nodes[n], 12, 1, &vps[n]));
 		assert(!qcom_ppe_ds_vp_prepare(nodes[n], &vps[n]));
 	}
+	/* Both nodes exclusively own their leased queue bits across all rows. */
+	for (u32 row = 0; row < PPE_RING_Q_MAP_TBL_ENTRIES; row++) {
+		u32 reg = PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * row + 4;
+		u32 expected = (row == 3 ? 0xff : 0) | (row == 7 ? 0xff00 : 0);
+		assert((*ppe_reg(reg) & 0xffff) == expected);
+		assert((*ppe_reg(reg) & ~0xffffU) == (original.words[reg / 4] & ~0xffffU));
+	}
 	assert(vps[0].port != vps[1].port);
 	assert(qcom_ppe_ds_vp_prepare(first, &vps[1]) == -ESTALE);
 	assert(qcom_ppe_ds_vp_release(second, &vps[0]) == -ESTALE);
@@ -852,6 +866,13 @@ static void simultaneous_vp_queues(struct qcom_ppe_ds_lease *first,
 	assert(!qcom_ppe_ds_group_unprepare(second));
 	assert(!qcom_ppe_ds_group_release(second));
 	assert(live == 4 && maps_live == 4 && module_refs == 1);
+	/* Second node restoration may restore its bits but must not
+	 * resurrect the first node's stale ring-0/host-row mappings. */
+	for (u32 row = 0; row < PPE_RING_Q_MAP_TBL_ENTRIES; row++) {
+		u32 reg = PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * row + 4;
+		u32 expected = (original.words[reg / 4] & ~0xffU) | (row == 3 ? 0xff : 0);
+		assert(*ppe_reg(reg) == expected);
+	}
 	assert_queue_profile(EDMA_DS_PROFILE_FIRST, 8);
 	assert(*ppe_reg(PPE_UCAST_PRIORITY_MAP_TBL_ADDR +
 	       PPE_UCAST_PRIORITY_MAP_TBL_INC * (EDMA_DS_PROFILE_FIRST + 1) *
