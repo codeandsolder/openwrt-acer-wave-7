@@ -52,6 +52,7 @@ struct cell {
 struct regmap {
 	struct cell table[ROW_COUNT], hosts[ROW_COUNT];
 	u32 next_hops[768][4], public_ips[16];
+	u32 flow_tree[ROW_COUNT][2], flow_qos[ROW_COUNT][2];
 	u32 my_macs[8][2], l3_in[256][3], l3_out[256][3];
 	u32 l3_vsi[64], l3_port[256][4];
 	u32 staging[4][10], data[2][10], completion[4];
@@ -212,6 +213,14 @@ static const u32 result_regs[] = {
 
 static u32 *direct_word(struct regmap *map, u32 reg)
 {
+	if (reg >= 0x30000 && reg < 0x30000 + ROW_COUNT * 16) {
+		assert(reg % 16 < 8);
+		return &map->flow_tree[(reg - 0x30000) / 16][(reg % 16) / 4];
+	}
+	if (reg >= 0x80000 && reg < 0x80000 + ROW_COUNT * 16) {
+		assert(reg % 16 < 8);
+		return &map->flow_qos[(reg - 0x80000) / 16][(reg % 16) / 4];
+	}
 	if (reg >= 0x200000 && reg < 0x200040)
 		return &map->my_macs[(reg - 0x200000) / 8][(reg % 8) / 4];
 	if (reg >= 0x201148 && reg < 0x201248)
@@ -1211,7 +1220,8 @@ static void host_alignment_and_allocation(void)
 	struct ppe_flow_fields invalid = { .shape = raw.shape };
 	struct ppe_host_ref no_host = {};
 	struct ppe_owned_flow_ref no_flow = {};
-	assert(ppe_owned_flow_install(&ppe, &invalid, &no_host, NULL, NULL, &no_flow) == -EINVAL);
+	struct ppe_flow_metadata no_meta = {};
+	assert(ppe_owned_flow_install(&ppe, &invalid, &no_meta, &no_host, NULL, NULL, &no_flow) == -EINVAL);
 	assert(!mmio.accesses);
 	fail_allocation = true;
 	assert(ppe_host_acquire(&ppe, &f, &a) == -ENOMEM);

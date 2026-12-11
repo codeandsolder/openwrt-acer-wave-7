@@ -49,13 +49,24 @@ static struct owned_flow_fixture prepare_owned_flow(enum ppe_flow_shape shape)
 	assert(!ppe_l3_acquire(&ppe, &l3, NULL, 0, &r.l3));
 	assert(!ppe_public_ipv4_acquire(&ppe, 0xc6336409, &r.public_ip));
 	assert(!ppe_nexthop_acquire(&ppe, &n, &r.l3, &r.public_ip, &r.next));
+	for (unsigned i = 0; i < ROW_COUNT; i++) {
+		mmio.flow_tree[i][0] = 0x87654321;
+		mmio.flow_tree[i][1] = 0xabcd0006;
+		mmio.flow_qos[i][0] = 0x12345678;
+		mmio.flow_qos[i][1] = 0xabcdefee;
+	}
 	return r;
 }
+
+static const struct ppe_flow_metadata flow_metadata = {
+	.type = PPE_FLOW_QOS_TREE, .identifier = 0xabcdef,
+	.wifi_qos = 0x5a, .wifi_qos_valid = true,
+};
 
 static int install_owned(const struct owned_flow_fixture *r, const struct ppe_flow_fields *f,
 			 struct ppe_owned_flow_ref *ref)
 {
-	return ppe_owned_flow_install(&ppe, f, &r->host, &r->l3, &r->next, ref);
+	return ppe_owned_flow_install(&ppe, f, &flow_metadata, &r->host, &r->l3, &r->next, ref);
 }
 
 static void release_owned_dependencies(struct owned_flow_fixture *r)
@@ -65,6 +76,22 @@ static void release_owned_dependencies(struct owned_flow_fixture *r)
 	assert(!ppe_indexed_release(&ppe, &r->public_ip));
 	assert(!ppe_host_release(&ppe, &r->host));
 	assert(!device.allocations);
+}
+
+static void assert_tree_metadata(unsigned index)
+{
+	assert(mmio.flow_tree[index][0] == 0x5aabcdef);
+	assert(mmio.flow_tree[index][1] == 0xabcd0001);
+	assert(mmio.flow_qos[index][0] == 0x12345678);
+	assert(mmio.flow_qos[index][1] == (0xabcdefee & ~0x3fcU));
+}
+
+static void assert_restored_metadata(unsigned index)
+{
+	assert(mmio.flow_tree[index][0] == 0x87654321);
+	assert(mmio.flow_tree[index][1] == 0xabcd0006);
+	assert(mmio.flow_qos[index][0] == 0x12345678);
+	assert(mmio.flow_qos[index][1] == 0xabcdefee);
 }
 
 static void owned_all_shapes(void)
@@ -83,6 +110,7 @@ static void owned_all_shapes(void)
 		assert(mmio.submissions == submissions + 2);
 		assert(!ppe_owned_flow_index(&ppe, &flow_ref, &index));
 		assert(mmio.table[index].used && !(mmio.table[index].data[0] & 1));
+		assert_tree_metadata(index);
 		assert(((mmio.table[index].data[0] >> 3) & 0x1fff) == host);
 		assert(((mmio.table[index].data[0] >> 21) & 0xff) == l3);
 		assert((mmio.table[index].data[1] & 0xfff) == nh);
@@ -105,6 +133,7 @@ static void owned_all_shapes(void)
 		struct ppe_owned_flow_ref stale = flow_ref;
 		assert(!ppe_owned_flow_release(&ppe, &flow_ref));
 		assert(!flow_ref.serial && !mmio.table[index].used);
+		assert_restored_metadata(index);
 		assert(!install_owned(&r, &f, &flow_ref));
 		assert(flow_ref.serial != stale.serial);
 		assert(ppe_owned_flow_release(&ppe, &stale) == -ESTALE);
@@ -169,8 +198,8 @@ static void owned_validation_and_dependency_change(void)
 	f.action.route.next_hop = 1;
 	assert(install_owned(&r, &f, &a) == -EINVAL);
 	f.action.route.next_hop = 0;
-	assert(ppe_owned_flow_install(&ppe, &f, &r.host, NULL, &r.next, &a) == -EINVAL);
-	assert(ppe_owned_flow_install(&ppe, &f, &r.host, &r.l3, &r.l3, &a) == -ESTALE);
+	assert(ppe_owned_flow_install(&ppe, &f, &flow_metadata, &r.host, NULL, &r.next, &a) == -EINVAL);
+	assert(ppe_owned_flow_install(&ppe, &f, &flow_metadata, &r.host, &r.l3, &r.l3, &a) == -ESTALE);
 	assert(mmio.submissions == submissions && !a.serial);
 
 	/* SNAT requires the original retained public IPv4 dependency. */
@@ -180,7 +209,7 @@ static void owned_validation_and_dependency_change(void)
 	f.forwarding = PPE_FLOW_SNAT;
 	memset(&f.action, 0, sizeof(f.action));
 	f.action.nat.translated_port = 1234;
-	assert(ppe_owned_flow_install(&ppe, &f, &r.host, &r.l3, &unpinned, &a) == -EINVAL);
+	assert(ppe_owned_flow_install(&ppe, &f, &flow_metadata, &r.host, &r.l3, &unpinned, &a) == -EINVAL);
 	assert(!ppe_indexed_release(&ppe, &unpinned));
 	assert(!install_owned(&r, &f, &a));
 	assert(!ppe_owned_flow_index(&ppe, &a, &index));
@@ -275,7 +304,11 @@ static void owned_access_faults(void)
 				}
 			}
 			assert(mmio.submissions == submissions + 2);
+			u16 index;
+			assert(!ppe_owned_flow_index(&ppe, &a, &index));
+			assert_tree_metadata(index);
 			assert(!ppe_owned_flow_release(&ppe, &a));
+			assert_restored_metadata(index);
 			release_owned_dependencies(&r);
 		}
 
@@ -284,6 +317,8 @@ static void owned_access_faults(void)
 			r = prepare_owned_flow(f.shape);
 			a = (struct ppe_owned_flow_ref) {};
 			assert(!install_owned(&r, &f, &a));
+			u16 index;
+			assert(!ppe_owned_flow_index(&ppe, &a, &index));
 			unsigned submissions = mmio.submissions;
 			mmio.fail_access = mmio.accesses + i;
 			mmio.fail_reaches_device = mode;
@@ -297,10 +332,48 @@ static void owned_access_faults(void)
 				continue;
 			}
 			assert(!a.serial && mmio.submissions == submissions + 2);
+			assert_restored_metadata(index);
 			release_owned_dependencies(&r);
 		}
 	printf("PPE inactive flow: %u install/retire faults, no duplicate commands or premature dependency release\n",
 	       2 * (install_total + retire_total));
+}
+
+static void owned_metadata_cookie_and_foreign(void)
+{
+	struct owned_flow_fixture r = prepare_owned_flow(PPE_FLOW_IPV4_5TUPLE);
+	struct ppe_flow_fields f = owned_fields(PPE_FLOW_IPV4_5TUPLE);
+	struct ppe_owned_flow_ref a = {};
+	struct ppe_flow_metadata meta = {
+		.type = PPE_FLOW_QOS_COOKIE, .identifier = 0x10000,
+		.wifi_qos = 0x34, .wifi_qos_valid = true,
+	};
+	u16 index;
+	unsigned accesses = mmio.accesses;
+
+	assert(ppe_owned_flow_install(&ppe, &f, &meta, &r.host, &r.l3, &r.next, &a) == -ERANGE);
+	assert(!a.serial && mmio.accesses == accesses);
+	meta.identifier = 0xbeef;
+	assert(!ppe_owned_flow_install(&ppe, &f, &meta, &r.host, &r.l3, &r.next, &a));
+	assert(!ppe_owned_flow_index(&ppe, &a, &index));
+	assert(mmio.flow_tree[index][0] == 0x3400beef);
+	assert(mmio.flow_tree[index][1] == 0xabcd0003);
+	mmio.flow_tree[index][1] ^= 0x80000000;
+	mmio.flow_qos[index][1] ^= 0x40000000;
+	assert(!ppe_owned_flow_release(&ppe, &a));
+	assert(mmio.flow_tree[index][0] == 0x87654321);
+	assert(mmio.flow_tree[index][1] == (0xabcd0006 ^ 0x80000000));
+	assert(mmio.flow_qos[index][1] == (0xabcdefee ^ 0x40000000));
+
+	assert(!install_owned(&r, &f, &a));
+	assert(!ppe_owned_flow_index(&ppe, &a, &index));
+	mmio.flow_tree[index][0] ^= 1;
+	unsigned writes = mmio.writes;
+	assert(ppe_owned_flow_index(&ppe, &a, &index) == -EPROTO);
+	assert(ppe_owned_flow_release(&ppe, &a) == -EIO);
+	assert(mmio.writes == writes && a.serial);
+	assert(ppe_indexed_release(&ppe, &r.next) == -EBUSY);
+	puts("PPE auxiliary metadata: cookie range, reserved-bit restoration, foreign-row retention");
 }
 
 static void flow_owner_tests(void)
@@ -310,4 +383,5 @@ static void flow_owner_tests(void)
 	owned_validation_and_dependency_change();
 	owned_late_completion_and_reset();
 	owned_access_faults();
+	owned_metadata_cookie_and_foreign();
 }
