@@ -1,0 +1,228 @@
+Subject: [PATCH] net: ethernet: qualcomm: resolve original flowtable endpoints
+
+Resolve the ingress and egress of a Linux flow rule against the original
+provider inventory without acquiring RTNL inside the flow block callback.
+Preserve all link candidates, and commit neither result if either side is
+absent or undersized. Endpoint observations do not admit forwarding.
+
+---
+diff --git a/include/linux/soc/qcom/ppe_ds.h b/include/linux/soc/qcom/ppe_ds.h
+--- a/include/linux/soc/qcom/ppe_ds.h
++++ b/include/linux/soc/qcom/ppe_ds.h
+@@ -5,6 +5,8 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/types.h>
+ 
++struct flow_cls_offload;
++struct net;
+ struct net_device;
+ struct qcom_ppe_ds_lease;
+ 
+@@ -97,6 +99,13 @@
+ 	u32 netdev_owner_node;
+ 	u32 vdev;
+ 	u32 port;
++};
++
++/* Caller-owned, nonoverlapping output storage. NULL/zero queries count. */
++struct qcom_ppe_ds_endpoint_set {
++	struct qcom_ppe_ds_endpoint *entries;
++	u32 capacity;
++	u32 count;
+ };
+ 
+ /*
+@@ -251,6 +260,22 @@
+ 			       u32 capacity);
+ 
+ /*
++ * Project an actual FLOW_CLS_REPLACE direction onto the original supplier
++ * inventory. net is the flow block's namespace, not the current task's.
++ * The callback must keep the rule and its redirect netdevice alive.
++ * No RTNL acquisition: flowtable callbacks hold the block read lock.
++ * Both sets and their nonoverlapping output arrays are updated together
++ * on success; neither changes on error. A NULL/zero set requests count.
++ * Only endpoint identity is projected: matches, transformations, routing
++ * policy, link choice and hardware eligibility still require validation.
++ * Snapshots are not pins; revalidate before publishing any forwarding.
++ */
++int qcom_ppe_ds_resolve_flow_endpoints(struct device *supplier, struct net *net,
++				       const struct flow_cls_offload *cls,
++				       struct qcom_ppe_ds_endpoint_set *ingress,
++				       struct qcom_ppe_ds_endpoint_set *egress);
++
++/*
+  * Prepare the original VP's unicast destination queue mapping using
+  * the registered node's exclusive queue profile. The exact route must
+  * be closed in both directions before calling, and remain closed until
+diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
+@@ -17,6 +17,8 @@
+ #include <linux/of_irq.h>
+ #include <linux/regmap.h>
+ #include <linux/seq_file.h>
++#include <net/flow_offload.h>
++#include <net/net_namespace.h>
+ 
+ #include "edma.h"
+ #include "ppe_regs.h"
+@@ -1679,7 +1681,8 @@
+ 	       vp->port >= EDMA_DS_VP_FIRST && vp->port < EDMA_DS_VP_COUNT;
+ }
+ 
+-/* Called with RTNL and the provider lock held. Physical ports and every
++/* Called with the provider lock held and a live netdevice reference.
++ * Physical ports and every
+  * original leased node share one namespace. Neither arbitrary ifindexes
+  * nor a netdevice's private driver data establish hardware identity.
+  */
+@@ -1727,6 +1730,19 @@
+ 	return count;
+ }
+ 
++static int edma_ds_endpoint_context_locked(struct device *supplier,
++					   struct edma_context **context)
++{
++	struct edma_context *ctx = edma_ds_provider;
++
++	if (!ctx || ctx->ppe_dev->dev != supplier || edma_ds_group_abandoned)
++		return -ENODEV;
++	if (ctx->ds_error)
++		return ctx->ds_error;
++	*context = ctx;
++	return 0;
++}
++
+ int qcom_ppe_ds_resolve_netdev(struct device *supplier,
+ 			       const struct net_device *dev,
+ 			       struct qcom_ppe_ds_endpoint *endpoints,
+@@ -1741,13 +1757,9 @@
+ 	    dev->reg_state != NETREG_REGISTERED)
+ 		return -EINVAL;
+ 	mutex_lock(&edma_ds_provider_lock);
+-	ctx = edma_ds_provider;
+-	if (!ctx || ctx->ppe_dev->dev != supplier || edma_ds_group_abandoned)
+-		goto out;
+-	if (ctx->ds_error) {
+-		ret = ctx->ds_error;
+-		goto out;
+-	}
++	ret = edma_ds_endpoint_context_locked(supplier, &ctx);
++	if (ret)
++		goto out;
+ 	count = edma_ds_endpoints_locked(ctx, dev, NULL);
+ 	if (!count) {
+ 		ret = -ENOENT;
+@@ -1766,6 +1778,111 @@
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(qcom_ppe_ds_resolve_netdev);
++
++static int edma_ds_flow_direction(const struct flow_cls_offload *cls,
++				  int *ifindex, struct net_device **redirect)
++{
++	const struct flow_action_entry *act;
++	struct flow_match_meta meta;
++	struct flow_rule *rule;
++	int i;
++
++	if (!cls || cls->command != FLOW_CLS_REPLACE)
++		return -EINVAL;
++	rule = flow_cls_offload_flow_rule(cls);
++	if (!rule || !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
++		return -EOPNOTSUPP;
++	flow_rule_match_meta(rule, &meta);
++	if (meta.mask->ingress_ifindex != -1 || meta.key->ingress_ifindex <= 0)
++		return -EOPNOTSUPP;
++
++	*redirect = NULL;
++	flow_action_for_each(i, act, &rule->action) {
++		switch (act->id) {
++		case FLOW_ACTION_REDIRECT:
++			if (*redirect || !act->dev)
++				return -EOPNOTSUPP;
++			*redirect = act->dev;
++			break;
++		case FLOW_ACTION_REDIRECT_INGRESS:
++		case FLOW_ACTION_MIRRED:
++		case FLOW_ACTION_MIRRED_INGRESS:
++		case FLOW_ACTION_ACCEPT:
++		case FLOW_ACTION_CONTINUE:
++		case FLOW_ACTION_DROP:
++		case FLOW_ACTION_TRAP:
++		case FLOW_ACTION_GOTO:
++		case FLOW_ACTION_JUMP:
++			return -EOPNOTSUPP;
++		default:
++			/* Transformations do not establish endpoint identity. */
++			break;
++		}
++	}
++	if (!*redirect)
++		return -EOPNOTSUPP;
++	*ifindex = meta.key->ingress_ifindex;
++	return 0;
++}
++
++int qcom_ppe_ds_resolve_flow_endpoints(struct device *supplier, struct net *net,
++				       const struct flow_cls_offload *cls,
++				       struct qcom_ppe_ds_endpoint_set *ingress,
++				       struct qcom_ppe_ds_endpoint_set *egress)
++{
++	struct net_device *input, *output;
++	netdevice_tracker tracker;
++	struct edma_context *ctx;
++	u32 in_count, out_count;
++	int ifindex, ret;
++
++	if (!supplier || !net || !ingress || !egress || ingress == egress ||
++	    (!ingress->entries && ingress->capacity) ||
++	    (!egress->entries && egress->capacity))
++		return -EINVAL;
++	ret = edma_ds_flow_direction(cls, &ifindex, &output);
++	if (ret)
++		return ret;
++
++	/* The rule retains output; look up input by its actual namespace. */
++	input = netdev_get_by_index(net, ifindex, &tracker, GFP_KERNEL);
++	if (!input)
++		return -ENODEV;
++	mutex_lock(&edma_ds_provider_lock);
++	ret = edma_ds_endpoint_context_locked(supplier, &ctx);
++	if (ret)
++		goto unlock;
++	if (READ_ONCE(input->reg_state) != NETREG_REGISTERED ||
++	    READ_ONCE(output->reg_state) != NETREG_REGISTERED ||
++	    READ_ONCE(input->ifindex) != ifindex ||
++	    !net_eq(dev_net(input), net) || !net_eq(dev_net(output), net)) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++
++	in_count = edma_ds_endpoints_locked(ctx, input, NULL);
++	out_count = edma_ds_endpoints_locked(ctx, output, NULL);
++	if (!in_count || !out_count) {
++		ret = -ENOENT;
++		goto unlock;
++	}
++	if ((ingress->entries && ingress->capacity < in_count) ||
++	    (egress->entries && egress->capacity < out_count)) {
++		ret = -ENOSPC;
++		goto unlock;
++	}
++
++	edma_ds_endpoints_locked(ctx, input, ingress->entries);
++	edma_ds_endpoints_locked(ctx, output, egress->entries);
++	ingress->count = in_count;
++	egress->count = out_count;
++	ret = 0;
++unlock:
++	mutex_unlock(&edma_ds_provider_lock);
++	netdev_put(input, &tracker);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_resolve_flow_endpoints);
+ 
+ int qcom_ppe_ds_vp_bind_netdev(struct qcom_ppe_ds_lease *lease,
+ 			       const struct qcom_ppe_ds_vp *vp,
