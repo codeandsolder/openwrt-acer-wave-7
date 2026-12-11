@@ -284,3 +284,16 @@ commands are private to this owner.
 Host references must be retained by the future flow policy owner until
 the corresponding flow and producer effects have retired. These patches
 do not enable forwarding or establish a physical DMA fence.
+
+Patch 0526 extends the same indexed resource owner to the paired ingress
+and egress L3 interface tables and the eight MyMAC entries. Both halves
+use one interface index and one original masked transaction journal.
+Existing port and VSI attachments reserve their original interface and
+MAC slots; foreign valid MAC matches are not adopted or duplicated.
+MyMAC publication writes its address before setting valid and clears
+valid before restoration. Interface MAC bitmaps are derived from exact
+retained references, independent of input order or duplicate references.
+Next-hop acquisition requires an original L3 reference instead of a
+caller-supplied interface index. All dependent rows are revalidated
+through the bounded original dependency DAG before index projection.
+The owner does not create port/VSI attachments or activate any flow.

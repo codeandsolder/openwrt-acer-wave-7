@@ -1,0 +1,704 @@
+Subject: [PATCH] net: ethernet: qualcomm: retain paired MPPE L3 interfaces and MAC dependencies
+
+Allocate both interface rows at one original index under the shared
+provider journal. Keep exact MyMAC references and reserve foreign
+attachments. Derive the next-hop L3 index from a live original consumer
+and verify its dependency tree before projection.
+
+---
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
+@@ -169,7 +169,10 @@
+ 
+ enum ppe_indexed_kind {
+ 	PPE_INDEXED_PUBLIC_IPV4,
++	PPE_INDEXED_MY_MAC,
++	PPE_INDEXED_L3_INTERFACE,
+ 	PPE_INDEXED_NEXTHOP,
++	PPE_INDEXED_KIND_COUNT,
+ };
+ 
+ struct ppe_indexed_entry;
+@@ -189,7 +192,6 @@
+ struct ppe_nexthop_fields {
+ 	enum ppe_nexthop_destination type;
+ 	u8 destination;
+-	u8 post_l3_if;
+ 	bool ip_to_me;
+ 	bool stag_format;
+ 	u16 svid;
+@@ -197,6 +199,29 @@
+ 	u16 cvid;
+ 	u8 mac[6];
+ 	u32 dnat_ipv4;
++};
++
++/* Both halves of a single original L3 interface index. */
++struct ppe_l3_fields {
++	u16 mru;
++	u16 mtu;
++	u16 ipv6_mru;
++	u16 ipv6_mtu;
++	u16 pppoe_session;
++	u8 mac[6];
++	u8 ttl_exceed_command;
++	u8 udp_zero_checksum_command;
++	u8 vpn;
++	u8 tunnel_id;
++	bool ttl_decrement_bypass;
++	bool ipv4_route;
++	bool ipv6_route;
++	bool icmp_trigger;
++	bool ttl_exceed_deaccelerate;
++	bool ingress_pppoe;
++	bool dmac_check_disable;
++	bool egress_pppoe;
++	bool tunnel_valid;
+ };
+ 
+ enum ppe_flow_engine_state {
+@@ -235,6 +260,8 @@
+ 	u64 next_indexed_serial;
+ 	bool indexed_qualified;
+ 	bool indexed_quarantined;
++	u32 reserved_l3[8];
++	u8 reserved_mac;
+ };
+ 
+ /* Initialize once after the provider's successful physical PPE reset. */
+@@ -267,12 +294,20 @@
+  * original install/restore. A next hop with a public IPv4 dependency
+  * pins the original entry until its final verified restoration.
+  *
+- * The caller also retains its original endpoint and L3-interface
+- * resources. These internal APIs do not admit or activate flows.
++ * L3 interface rows retain their exact MyMAC dependencies; next hops
++ * retain the original L3 interface and optional public IPv4 dependency.
++ * The caller retains its original endpoint resources. These internal
++ * APIs do not bind interfaces to ports or admit flows.
+  */
+ int ppe_public_ipv4_acquire(struct ppe_device *ppe, u32 address,
+ 			    struct ppe_indexed_ref *ref);
++int ppe_my_mac_acquire(struct ppe_device *ppe, const u8 mac[6],
++		       struct ppe_indexed_ref *ref);
++int ppe_l3_acquire(struct ppe_device *ppe, const struct ppe_l3_fields *fields,
++		   const struct ppe_indexed_ref *mac_refs, unsigned int mac_count,
++		   struct ppe_indexed_ref *ref);
+ int ppe_nexthop_acquire(struct ppe_device *ppe, const struct ppe_nexthop_fields *fields,
++			const struct ppe_indexed_ref *l3,
+ 			const struct ppe_indexed_ref *public_ipv4,
+ 			struct ppe_indexed_ref *ref);
+ int ppe_indexed_resume(struct ppe_device *ppe, struct ppe_indexed_ref *ref);
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_indexed_owner.c b/drivers/net/ethernet/qualcomm/ppe/ppe_indexed_owner.c
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_indexed_owner.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_indexed_owner.c
+@@ -11,7 +11,8 @@
+ #include "ppe.h"
+ #include "ppe_flow_engine.h"
+ 
+-#define PPE_INDEXED_WORDS	4
++#define PPE_INDEXED_WORDS	6
++#define PPE_INDEXED_DEPS	8
+ 
+ /* Stock adpt_ppe_capacity_get and hppe_in_*_tbl_{get,set}. */
+ #define PPE_FLOW_DIRECT		0x240000
+@@ -21,9 +22,11 @@
+ struct ppe_indexed_bank {
+ 	enum ppe_indexed_kind kind;
+ 	u32 base;
++	u32 second_base;
+ 	u16 capacity;
+ 	u8 stride;
+ 	u8 words;
++	u8 split;
+ };
+ 
+ static const struct ppe_indexed_bank public_bank = {
+@@ -34,6 +37,24 @@
+ 	.words = 1,
+ };
+ 
++static const struct ppe_indexed_bank my_mac_bank = {
++	.kind = PPE_INDEXED_MY_MAC,
++	.base = 0x200000,
++	.capacity = 8,
++	.stride = 8,
++	.words = 2,
++};
++
++static const struct ppe_indexed_bank l3_bank = {
++	.kind = PPE_INDEXED_L3_INTERFACE,
++	.base = 0x206000,
++	.second_base = 0x23000,
++	.capacity = 256,
++	.stride = 16,
++	.words = 6,
++	.split = 3,
++};
++
+ static const struct ppe_indexed_bank nexthop_bank = {
+ 	.kind = PPE_INDEXED_NEXTHOP,
+ 	.base = 0x260000,
+@@ -57,7 +78,8 @@
+ struct ppe_indexed_entry {
+ 	struct ppe_indexed_entry *next;
+ 	const struct ppe_indexed_bank *bank;
+-	struct ppe_indexed_entry *dependency;
++	struct ppe_indexed_entry *deps[PPE_INDEXED_DEPS];
++	unsigned int dep_count;
+ 	struct ppe_indexed_consumer *pending;
+ 	struct ppe_indexed_row row;
+ 	u32 before[PPE_INDEXED_WORDS];
+@@ -77,7 +99,8 @@
+ };
+ 
+ /* The actual stock layout has type 0=VSI and type 1=port. */
+-static int ppe_nexthop_encode(const struct ppe_nexthop_fields *f, u16 public_index,
++static int ppe_nexthop_encode(const struct ppe_nexthop_fields *f, u16 l3_index,
++			      u16 public_index,
+ 			      struct ppe_indexed_row *row)
+ {
+ 	struct ppe_indexed_row encoded = {
+@@ -93,7 +116,7 @@
+ 	if (f->type == PPE_NEXTHOP_VSI)
+ 		encoded.mask[0] &= ~GENMASK(8, 7);
+ 	encoded.value[0] = f->type | (u32)f->destination << 1 |
+-			   (u32)f->post_l3_if << 9 | (u32)f->ip_to_me << 17 |
++			   (u32)l3_index << 9 | (u32)f->ip_to_me << 17 |
+ 			   (u32)f->stag_format << 18 | (u32)f->svid << 19 |
+ 			   (u32)f->ctag_format << 31;
+ 	encoded.value[1] = f->cvid | (u32)public_index << 12 |
+@@ -106,6 +129,70 @@
+ 	return 0;
+ }
+ 
++static u32 ppe_mac_low(const u8 mac[6])
++{
++	return (u32)mac[2] << 24 | (u32)mac[3] << 16 |
++	       (u32)mac[4] << 8 | mac[5];
++}
++
++static u32 ppe_mac_high(const u8 mac[6])
++{
++	return (u32)mac[0] << 8 | mac[1];
++}
++
++static int ppe_l3_encode(const struct ppe_l3_fields *f, u8 bitmap,
++			 struct ppe_indexed_row *row)
++{
++	struct ppe_indexed_row encoded = {
++		.mask = { U32_MAX, U32_MAX, GENMASK(15, 0),
++			  U32_MAX, U32_MAX, GENMASK(8, 0) },
++	};
++
++	if (f->mru > 0x3fff || f->mtu > 0x3fff ||
++	    f->ipv6_mru > 0x3fff || f->ipv6_mtu > 0x3fff ||
++	    f->ttl_exceed_command > 3 || f->udp_zero_checksum_command > 3 ||
++	    f->vpn > 31 || f->tunnel_id > 127)
++		return -ERANGE;
++
++	encoded.value[0] = f->mru | (u32)f->mtu << 14 |
++			   (u32)f->ttl_decrement_bypass << 28 |
++			   (u32)f->ipv4_route << 29 | (u32)f->ipv6_route << 30 |
++			   (u32)f->icmp_trigger << 31;
++	encoded.value[1] = f->ttl_exceed_command |
++			   (u32)f->ttl_exceed_deaccelerate << 2 |
++			   (u32)bitmap << 3 | (u32)f->ingress_pppoe << 11 |
++			   (u32)f->dmac_check_disable << 12 |
++			   (u32)f->vpn << 13 | (u32)f->ipv6_mru << 18;
++	encoded.value[2] = f->ipv6_mtu | (u32)f->udp_zero_checksum_command << 14;
++	encoded.value[3] = ppe_mac_low(f->mac);
++	encoded.value[4] = ppe_mac_high(f->mac) | (u32)f->pppoe_session << 16;
++	encoded.value[5] = (u32)f->egress_pppoe | (u32)f->tunnel_valid << 1 |
++			   (u32)f->tunnel_id << 2;
++	*row = encoded;
++	return 0;
++}
++
++/* Existing valid port/VSI bindings reserve their original interface. */
++static int ppe_l3_reserve_bound(struct ppe_device *ppe, u32 base,
++				unsigned int count, unsigned int stride)
++{
++	unsigned int i;
++	u32 value;
++	int ret;
++
++	for (i = 0; i < count; i++) {
++		ret = regmap_read(ppe->regmap, base + i * stride, &value);
++		if (ret)
++			return ret;
++		if (value & BIT(0)) {
++			unsigned int index = FIELD_GET(GENMASK(8, 1), value);
++
++			ppe->flow_engine.reserved_l3[index / 32] |= BIT(index % 32);
++		}
++	}
++	return 0;
++}
++
+ /*
+  * No direct row has a valid bit of its own. The original provider owns
+  * the banks after reset; verify no preexisting active flow can reference
+@@ -133,20 +220,51 @@
+ 			return -EEXIST;
+ 		}
+ 	}
++	ret = ppe_l3_reserve_bound(ppe, 0x204000, 256, 16);
++	if (ret)
++		return ret;
++	ret = ppe_l3_reserve_bound(ppe, 0x201148, 64, 4);
++	if (ret)
++		return ret;
++	/* Even an invalid MAC slot may belong to a bound foreign interface. */
++	for (i = 0; i < l3_bank.capacity; i++) {
++		if (!(engine->reserved_l3[i / 32] & BIT(i % 32)))
++			continue;
++		ret = regmap_read(ppe->regmap, l3_bank.base + i * l3_bank.stride + 4,
++				  &value);
++		if (ret)
++			return ret;
++		engine->reserved_mac |= FIELD_GET(GENMASK(10, 3), value);
++	}
+ 	engine->indexed_qualified = true;
+ 	return 0;
+ }
+ 
+-static u32 ppe_indexed_address(const struct ppe_indexed_entry *entry)
+-{
+-	return entry->bank->base + entry->index * entry->bank->stride;
++static u32 ppe_indexed_address(const struct ppe_indexed_entry *entry,
++			       unsigned int word)
++{
++	const struct ppe_indexed_bank *bank = entry->bank;
++	u32 base = bank->base;
++
++	if (bank->split && word >= bank->split) {
++		base = bank->second_base;
++		word -= bank->split;
++	}
++	return base + entry->index * bank->stride + word * 4;
+ }
+ 
+ static int ppe_indexed_read(struct ppe_device *ppe,
+ 			    const struct ppe_indexed_entry *entry, u32 *words)
+ {
+-	return regmap_bulk_read(ppe->regmap, ppe_indexed_address(entry),
+-				words, entry->bank->words);
++	const struct ppe_indexed_bank *bank = entry->bank;
++	int ret;
++
++	ret = regmap_bulk_read(ppe->regmap, ppe_indexed_address(entry, 0),
++			       words, bank->split ? bank->split : bank->words);
++	if (ret || !bank->split)
++		return ret;
++	return regmap_bulk_read(ppe->regmap, ppe_indexed_address(entry, bank->split),
++				words + bank->split, bank->words - bank->split);
+ }
+ 
+ static bool ppe_indexed_match(const struct ppe_indexed_entry *entry,
+@@ -175,6 +293,35 @@
+ 		return -EPROTO;
+ 	}
+ 	return 0;
++}
++
++/* Dependencies always point to earlier kinds, so depth is bounded. */
++static int ppe_indexed_verify_tree(struct ppe_device *ppe, struct ppe_indexed_entry *entry)
++{
++	struct ppe_indexed_entry *path[PPE_INDEXED_KIND_COUNT] = { entry };
++	unsigned int next[PPE_INDEXED_KIND_COUNT] = {};
++	unsigned int depth = 0;
++	int ret;
++
++	ret = ppe_indexed_verify(ppe, entry);
++	if (ret)
++		return ret;
++	for (;;) {
++		entry = path[depth];
++		if (next[depth] == entry->dep_count) {
++			if (!depth)
++				return 0;
++			depth--;
++			continue;
++		}
++		entry = entry->deps[next[depth]++];
++		ret = ppe_indexed_verify(ppe, entry);
++		if (ret)
++			return ret;
++		depth++;
++		path[depth] = entry;
++		next[depth] = 0;
++	}
+ }
+ 
+ /*
+@@ -202,10 +349,15 @@
+ 	}
+ 
+ 	for (i = 0; i < entry->bank->words; i++) {
+-		if (!((observed[i] ^ to[i]) & entry->owned[i]))
++		/* Invalidate a MyMAC entry before changing its address. */
++		unsigned int word = entry->bank == &my_mac_bank &&
++				    entry->stage == PPE_INDEXED_RESTORE ?
++				    entry->bank->words - 1 - i : i;
++
++		if (!((observed[word] ^ to[word]) & entry->owned[word]))
+ 			continue;
+-		ret = regmap_update_bits(ppe->regmap, ppe_indexed_address(entry) + i * 4,
+-					 entry->owned[i], to[i]);
++		ret = regmap_update_bits(ppe->regmap, ppe_indexed_address(entry, word),
++					 entry->owned[word], to[word]);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -256,12 +408,13 @@
+ static void ppe_indexed_free_entry(struct ppe_device *ppe, struct ppe_indexed_entry *entry)
+ {
+ 	struct ppe_indexed_entry **link = &ppe->flow_engine.indexed;
++	unsigned int i;
+ 
+ 	while (*link != entry)
+ 		link = &(*link)->next;
+ 	*link = entry->next;
+-	if (entry->dependency)
+-		entry->dependency->pins--;
++	for (i = 0; i < entry->dep_count; i++)
++		entry->deps[i]->pins--;
+ 	devm_kfree(ppe->dev, entry);
+ }
+ 
+@@ -269,12 +422,13 @@
+ 				struct ppe_indexed_ref *ref)
+ {
+ 	struct ppe_indexed_entry *entry = consumer->entry;
++	unsigned int i;
+ 	int ret;
+ 
+ 	switch (entry->stage) {
+ 	case PPE_INDEXED_INSTALL:
+-		if (entry->dependency) {
+-			ret = ppe_indexed_verify(ppe, entry->dependency);
++		for (i = 0; i < entry->dep_count; i++) {
++			ret = ppe_indexed_verify_tree(ppe, entry->deps[i]);
+ 			if (ret)
+ 				return ret;
+ 		}
+@@ -312,26 +466,66 @@
+ 	return true;
+ }
+ 
+-/* The list is ordered by bank and index, so the first free slot is O(n). */
+-static struct ppe_indexed_entry **
+-ppe_indexed_slot(struct ppe_flow_engine *engine, const struct ppe_indexed_bank *bank,
+-		 u16 *index)
+-{
++/* The sorted list and original foreign reservations share one allocator. */
++static int ppe_indexed_slot(struct ppe_device *ppe, const struct ppe_indexed_bank *bank,
++			    u16 *index, struct ppe_indexed_entry ***out)
++{
++	struct ppe_flow_engine *engine = &ppe->flow_engine;
+ 	struct ppe_indexed_entry **link = &engine->indexed;
+-
+-	*index = 0;
++	u32 value;
++	int ret;
++
+ 	while (*link && (*link)->bank->kind < bank->kind)
+ 		link = &(*link)->next;
+-	while (*link && (*link)->bank == bank && (*link)->index == *index) {
+-		(*index)++;
+-		link = &(*link)->next;
+-	}
+-	return link;
++	for (*index = 0; *index < bank->capacity; (*index)++) {
++		if (*link && (*link)->bank == bank && (*link)->index == *index) {
++			link = &(*link)->next;
++			continue;
++		}
++		if (bank == &l3_bank &&
++		    engine->reserved_l3[*index / 32] & BIT(*index % 32))
++			continue;
++		if (bank == &my_mac_bank) {
++			if (engine->reserved_mac & BIT(*index))
++				continue;
++			ret = regmap_read(ppe->regmap, bank->base + *index * bank->stride + 4,
++					  &value);
++			if (ret)
++				return ret;
++			if (value & BIT(16))
++				continue;
++		}
++		*out = link;
++		return 0;
++	}
++	return -ENOSPC;
++}
++
++/* A second valid match for a foreign MAC could change global lookup. */
++static int ppe_my_mac_unique_locked(struct ppe_device *ppe,
++				    const struct ppe_indexed_row *row)
++{
++	unsigned int i;
++	u32 observed[2];
++	int ret;
++
++	for (i = 0; i < my_mac_bank.capacity; i++) {
++		ret = regmap_bulk_read(ppe->regmap,
++				       my_mac_bank.base + i * my_mac_bank.stride,
++				       observed, ARRAY_SIZE(observed));
++		if (ret)
++			return ret;
++		if (observed[0] == row->value[0] &&
++		    !((observed[1] ^ row->value[1]) & row->mask[1]))
++			return -EEXIST;
++	}
++	return 0;
+ }
+ 
+ static int ppe_indexed_new_entry(struct ppe_device *ppe, const struct ppe_indexed_bank *bank,
+ 				 const struct ppe_indexed_row *row,
+-				 struct ppe_indexed_entry *dependency,
++				 struct ppe_indexed_entry *const *deps,
++				 unsigned int dep_count,
+ 				 struct ppe_indexed_entry **out)
+ {
+ 	struct ppe_indexed_entry **link, *entry;
+@@ -339,23 +533,39 @@
+ 	u16 index;
+ 	int ret;
+ 
+-	link = ppe_indexed_slot(&ppe->flow_engine, bank, &index);
+-	if (index >= bank->capacity)
+-		return -ENOSPC;
+-	if (dependency && dependency->pins == UINT_MAX)
+-		return -EOVERFLOW;
++	if (bank == &my_mac_bank) {
++		ret = ppe_my_mac_unique_locked(ppe, row);
++		if (ret)
++			return ret;
++	}
++	ret = ppe_indexed_slot(ppe, bank, &index, &link);
++	if (ret)
++		return ret;
++	for (i = 0; i < dep_count; i++) {
++		if (deps[i]->bank->kind >= bank->kind)
++			return -EINVAL;
++		if (deps[i]->pins == UINT_MAX)
++			return -EOVERFLOW;
++	}
+ 	entry = devm_kzalloc(ppe->dev, sizeof(*entry), GFP_KERNEL);
+ 	if (!entry)
+ 		return -ENOMEM;
+ 	entry->bank = bank;
+ 	entry->index = index;
+ 	entry->row = *row;
+-	entry->dependency = dependency;
++	entry->dep_count = dep_count;
++	for (i = 0; i < dep_count; i++)
++		entry->deps[i] = deps[i];
+ 
+ 	ret = ppe_indexed_read(ppe, entry, entry->before);
+ 	if (ret) {
+ 		devm_kfree(ppe->dev, entry);
+ 		return ret;
++	}
++
++	if (bank == &my_mac_bank && (entry->before[1] & BIT(16))) {
++		devm_kfree(ppe->dev, entry);
++		return -EAGAIN;
+ 	}
+ 
+ 	for (i = 0; i < bank->words; i++) {
+@@ -369,8 +579,8 @@
+ 	if (bank == &nexthop_bank && (entry->before[0] & BIT(0)))
+ 		entry->owned[0] |= GENMASK(8, 7);
+ 
+-	if (dependency)
+-		dependency->pins++;
++	for (i = 0; i < dep_count; i++)
++		deps[i]->pins++;
+ 	entry->stage = PPE_INDEXED_INSTALL;
+ 	entry->next = *link;
+ 	*link = entry;
+@@ -381,7 +591,8 @@
+ static int ppe_indexed_acquire_locked(struct ppe_device *ppe,
+ 				      const struct ppe_indexed_bank *bank,
+ 				      const struct ppe_indexed_row *row,
+-				      struct ppe_indexed_entry *dependency,
++				      struct ppe_indexed_entry *const *deps,
++				      unsigned int dep_count,
+ 				      struct ppe_indexed_ref *ref)
+ {
+ 	struct ppe_flow_engine *engine = &ppe->flow_engine;
+@@ -398,14 +609,15 @@
+ 		return ret;
+ 
+ 	for (entry = engine->indexed; entry; entry = entry->next)
+-		if (entry->bank == bank && entry->dependency == dependency &&
++		if (entry->bank == bank && entry->dep_count == dep_count &&
++		    (!dep_count || !memcmp(entry->deps, deps, dep_count * sizeof(*deps))) &&
+ 		    ppe_indexed_same_row(entry, row))
+ 			break;
+ 
+ 	if (entry) {
+ 		if (entry->refs == UINT_MAX)
+ 			return -EOVERFLOW;
+-		ret = ppe_indexed_verify(ppe, entry);
++		ret = ppe_indexed_verify_tree(ppe, entry);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -414,7 +626,7 @@
+ 	if (!consumer)
+ 		return -ENOMEM;
+ 	if (!entry) {
+-		ret = ppe_indexed_new_entry(ppe, bank, row, dependency, &entry);
++		ret = ppe_indexed_new_entry(ppe, bank, row, deps, dep_count, &entry);
+ 		if (ret) {
+ 			devm_kfree(ppe->dev, consumer);
+ 			return ret;
+@@ -458,18 +670,95 @@
+ 		return -EOPNOTSUPP;
+ 
+ 	mutex_lock(&ppe->flow_engine.lock);
+-	ret = ppe_indexed_acquire_locked(ppe, &public_bank, &row, NULL, ref);
++	ret = ppe_indexed_acquire_locked(ppe, &public_bank, &row, NULL, 0, ref);
+ 	mutex_unlock(&ppe->flow_engine.lock);
+ 	return ret;
+ }
+ 
++/* Resolve an exact current consumer; never accept an arbitrary index. */
++static int ppe_indexed_dependency(struct ppe_device *ppe, const struct ppe_indexed_ref *ref,
++				  const struct ppe_indexed_bank *bank,
++				  struct ppe_indexed_entry **out)
++{
++	struct ppe_indexed_consumer *consumer;
++	int ret;
++
++	if (!ref)
++		return -EINVAL;
++	consumer = ppe_indexed_find_ref(&ppe->flow_engine, ref);
++	if (!consumer || !consumer->active || consumer->entry->bank != bank)
++		return -ESTALE;
++	ret = ppe_indexed_verify_tree(ppe, consumer->entry);
++	if (ret)
++		return ret;
++	*out = consumer->entry;
++	return 0;
++}
++
++int ppe_my_mac_acquire(struct ppe_device *ppe, const u8 mac[6],
++		       struct ppe_indexed_ref *ref)
++{
++	struct ppe_indexed_row row = { .mask = { U32_MAX, GENMASK(16, 0) } };
++	int ret;
++
++	if (!ppe || !mac || !ppe_indexed_empty_ref(ref))
++		return -EINVAL;
++	if (ppe->type != IPQ5332_PPE)
++		return -EOPNOTSUPP;
++	row.value[0] = ppe_mac_low(mac);
++	row.value[1] = ppe_mac_high(mac) | BIT(16);
++	mutex_lock(&ppe->flow_engine.lock);
++	ret = ppe_indexed_acquire_locked(ppe, &my_mac_bank, &row, NULL, 0, ref);
++	mutex_unlock(&ppe->flow_engine.lock);
++	return ret;
++}
++
++int ppe_l3_acquire(struct ppe_device *ppe, const struct ppe_l3_fields *fields,
++		   const struct ppe_indexed_ref *mac_refs, unsigned int mac_count,
++		   struct ppe_indexed_ref *ref)
++{
++	struct ppe_indexed_entry *by_index[PPE_INDEXED_DEPS] = {};
++	struct ppe_indexed_entry *deps[PPE_INDEXED_DEPS], *dep;
++	struct ppe_indexed_row row;
++	unsigned int i, count = 0;
++	u8 bitmap = 0;
++	int ret;
++
++	if (!ppe || !fields || !ppe_indexed_empty_ref(ref) ||
++	    mac_count > PPE_INDEXED_DEPS || (mac_count && !mac_refs))
++		return -EINVAL;
++	if (ppe->type != IPQ5332_PPE)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&ppe->flow_engine.lock);
++	for (i = 0; i < mac_count; i++) {
++		ret = ppe_indexed_dependency(ppe, &mac_refs[i], &my_mac_bank, &dep);
++		if (ret)
++			goto out;
++		by_index[dep->index] = dep;
++	}
++	/* Canonical hardware bitmap order; duplicate refs are one pin. */
++	for (i = 0; i < PPE_INDEXED_DEPS; i++)
++		if (by_index[i]) {
++			bitmap |= BIT(i);
++			deps[count++] = by_index[i];
++		}
++	ret = ppe_l3_encode(fields, bitmap, &row);
++	if (!ret)
++		ret = ppe_indexed_acquire_locked(ppe, &l3_bank, &row, deps, count, ref);
++out:
++	mutex_unlock(&ppe->flow_engine.lock);
++	return ret;
++}
++
+ int ppe_nexthop_acquire(struct ppe_device *ppe, const struct ppe_nexthop_fields *fields,
++			const struct ppe_indexed_ref *l3,
+ 			const struct ppe_indexed_ref *public_ipv4,
+ 			struct ppe_indexed_ref *ref)
+ {
+-	struct ppe_indexed_entry *dependency = NULL;
+-	struct ppe_indexed_consumer *consumer;
++	struct ppe_indexed_entry *deps[2];
+ 	struct ppe_indexed_row row;
++	unsigned int count = 1;
+ 	u16 index = 0;
+ 	int ret;
+ 
+@@ -479,22 +768,19 @@
+ 		return -EOPNOTSUPP;
+ 
+ 	mutex_lock(&ppe->flow_engine.lock);
++	ret = ppe_indexed_dependency(ppe, l3, &l3_bank, &deps[0]);
++	if (ret)
++		goto out;
+ 	if (public_ipv4) {
+-		consumer = ppe_indexed_find_ref(&ppe->flow_engine, public_ipv4);
+-		if (!consumer || !consumer->active ||
+-		    consumer->entry->bank != &public_bank) {
+-			ret = -ESTALE;
++		ret = ppe_indexed_dependency(ppe, public_ipv4, &public_bank, &deps[1]);
++		if (ret)
+ 			goto out;
+-		}
+-		dependency = consumer->entry;
+-		ret = ppe_indexed_verify(ppe, dependency);
+-		if (ret)
+-			goto out;
+-		index = dependency->index;
+-	}
+-	ret = ppe_nexthop_encode(fields, index, &row);
++		index = deps[1]->index;
++		count++;
++	}
++	ret = ppe_nexthop_encode(fields, deps[0]->index, index, &row);
+ 	if (!ret)
+-		ret = ppe_indexed_acquire_locked(ppe, &nexthop_bank, &row, dependency, ref);
++		ret = ppe_indexed_acquire_locked(ppe, &nexthop_bank, &row, deps, count, ref);
+ out:
+ 	mutex_unlock(&ppe->flow_engine.lock);
+ 	return ret;
+@@ -535,9 +821,8 @@
+ 		goto out;
+ 	}
+ 	entry = consumer->entry;
+-	ret = ppe_indexed_verify(ppe, entry);
+-	if (!ret && entry->dependency)
+-		ret = ppe_indexed_verify(ppe, entry->dependency);
++	ret = ppe_indexed_verify_tree(ppe, entry);
++
+ 	if (!ret)
+ 		*index = entry->index;
+ out:

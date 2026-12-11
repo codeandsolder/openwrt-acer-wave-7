@@ -16,6 +16,8 @@ source = "\n".join((args.ppe_source / name).read_text()
 fixture = Path(__file__).with_name("flow-engine-fixture.c").read_text()
 fixture = fixture.replace("/* INDEXED_OWNER_TESTS */",
                           Path(__file__).with_name("indexed-owner-tests.c").read_text())
+fixture = fixture.replace("/* L3_OWNER_TESTS */",
+                          Path(__file__).with_name("l3-owner-tests.c").read_text())
 header = "\n".join(line for line in header.splitlines() if not line.startswith("#include "))
 source = "\n".join(line for line in source.splitlines() if not line.startswith("#include "))
 out = args.output / "fixture.c"

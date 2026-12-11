@@ -52,6 +52,8 @@ struct cell {
 struct regmap {
 	struct cell table[ROW_COUNT], hosts[ROW_COUNT];
 	u32 next_hops[768][4], public_ips[16];
+	u32 my_macs[8][2], l3_in[256][3], l3_out[256][3];
+	u32 l3_vsi[64], l3_port[256][4];
 	u32 staging[4][10], data[2][10], completion[4];
 	unsigned staged[4], accesses, submissions, reads, writes;
 	unsigned delay, result_delay, force_count, host_index_base;
@@ -190,6 +192,20 @@ static const u32 result_regs[] = {
 
 static u32 *direct_word(struct regmap *map, u32 reg)
 {
+	if (reg >= 0x200000 && reg < 0x200040)
+		return &map->my_macs[(reg - 0x200000) / 8][(reg % 8) / 4];
+	if (reg >= 0x201148 && reg < 0x201248)
+		return &map->l3_vsi[(reg - 0x201148) / 4];
+	if (reg >= 0x204000 && reg < 0x205000)
+		return &map->l3_port[(reg - 0x204000) / 16][(reg % 16) / 4];
+	if (reg >= 0x206000 && reg < 0x207000) {
+		assert(reg % 16 < 12);
+		return &map->l3_in[(reg - 0x206000) / 16][(reg % 16) / 4];
+	}
+	if (reg >= 0x23000 && reg < 0x24000) {
+		assert(reg % 16 < 12);
+		return &map->l3_out[(reg - 0x23000) / 16][(reg % 16) / 4];
+	}
 	if (reg >= 0x2004d8 && reg < 0x2004d8 + 16 * 4)
 		return &map->public_ips[(reg - 0x2004d8) / 4];
 	if (reg >= 0x260000 && reg < 0x260000 + 768 * 32) {
@@ -215,6 +231,10 @@ static int regmap_write(struct regmap *map, u32 reg, u32 value)
 		return -EIO;
 	u32 *direct = direct_word(map, reg);
 	if (direct) {
+		/* Do not change the low MAC word while its match is valid. */
+		if (reg >= 0x200000 && reg < 0x200040 && !(reg % 8) &&
+		    value != *direct)
+			assert(!(map->my_macs[(reg - 0x200000) / 8][1] & (1U << 16)));
 		*direct = value;
 		return fail ? -EIO : 0;
 	}
