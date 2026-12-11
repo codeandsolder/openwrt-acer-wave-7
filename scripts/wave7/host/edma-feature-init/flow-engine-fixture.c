@@ -10,6 +10,7 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define BIT(n) (1U << (n))
 #define GENMASK(h, l) ((UINT32_MAX >> (31 - (h))) & (UINT32_MAX << (l)))
 #define FIELD_MAX(mask) ((mask) >> __builtin_ctz(mask))
@@ -32,20 +33,23 @@ enum {
 	WRITE_COMMAND = 0x200528, WRITE_DATA = 0x200550, WRITE_RESULT = 0x2005c4,
 	READ_COMMAND = 0x2005ec, READ_DATA = 0x200614, READ_RESULT = 0x200688,
 	RESULT_DATA = 0x2006b0,
+	HOST_WRITE_COMMAND = 0x200724, HOST_WRITE_DATA = 0x200738, HOST_WRITE_RESULT = 0x200770,
+	HOST_READ_COMMAND = 0x200784, HOST_READ_DATA = 0x200798, HOST_READ_RESULT = 0x2007d0,
+	HOST_RESULT_DATA = 0x2007e4,
 	ROW_COUNT = 32
 };
 struct cell {
 	bool used;
-	u32 data[9];
+	u32 data[10];
 };
 struct regmap {
-	struct cell table[ROW_COUNT];
-	u32 staging[2][9], data[9], completion[2];
-	unsigned staged[2], accesses, submissions, reads, writes;
+	struct cell table[ROW_COUNT], hosts[ROW_COUNT];
+	u32 staging[4][10], data[2][10], completion[4];
+	unsigned staged[4], accesses, submissions, reads, writes;
 	unsigned delay, result_delay, force_count;
 	int fail_access;
 	bool fail_reaches_device, no_result, wrong_id, wrong_index, force_reject;
-	bool busy[2];
+	bool busy[4];
 	u32 last_command;
 };
 enum ppe_type { IPQ9574_PPE, IPQ5424_PPE, IPQ5332_PPE };
@@ -69,17 +73,25 @@ static unsigned key_index(const u32 *row)
 static void submit(struct regmap *map, unsigned bank, u32 command)
 {
 	unsigned op = (command >> 5) & 7;
+	bool host = bank >= 2;
+	unsigned count_shift = host ? 18 : 17;
+	unsigned index_mask = host ? 0x1fff : 0xfff;
+	/* Exercise the extra host index bit without asserting a real
+	 * physical table capacity. The model's host slots are sparse.
+	 */
+	unsigned base = host ? 0x1000 : 0;
 	bool by_index = command & (1U << 10);
-	unsigned index = by_index ? (command >> 12) & 0xfff :
-		key_index(map->staging[bank]);
-	bool rejected = map->force_reject || index >= ROW_COUNT;
+	unsigned index = by_index ? (command >> (host ? 11 : 12)) & index_mask :
+		base + (host ? map->staging[bank][1] % ROW_COUNT :
+			key_index(map->staging[bank]));
+	bool rejected = map->force_reject || index < base || index - base >= ROW_COUNT;
 
 	assert((command & 0x300) == 0x300);
-	assert(!(command & 0xff000810));
+	assert(!(command & (host ? 0xff000010 : 0xff000810)));
 	assert(!map->completion[bank]);
-	assert(bank == (op == 2));
+	assert((bank & 1) == (op == 2));
 	if (!rejected) {
-		struct cell *cell = &map->table[index];
+		struct cell *cell = host ? &map->hosts[index - base] : &map->table[index];
 
 		if (op == 0) {
 			assert(!by_index);
@@ -96,7 +108,7 @@ static void submit(struct regmap *map, unsigned bank, u32 command)
 			assert(op == 2);
 			rejected = !cell->used;
 			if (!rejected)
-				memcpy(map->data, cell->data, sizeof(map->data));
+				memcpy(map->data[host], cell->data, sizeof(cell->data));
 		}
 	}
 	map->last_command = command;
@@ -105,12 +117,22 @@ static void submit(struct regmap *map, unsigned bank, u32 command)
 	if (map->no_result)
 		return;
 	if (map->wrong_index)
-		index = (index + 1) & 0xfff;
+		index = (index + 1) & index_mask;
 	map->completion[bank] =
 		((command + map->wrong_id) & 15) |
 		(rejected ? 16 : 0) | (index << 5) |
-		((map->force_count ? map->force_count : 1) << 17);
+		((map->force_count ? map->force_count : 1) << count_shift);
 }
+
+static const u32 command_regs[] = {
+	WRITE_COMMAND, READ_COMMAND, HOST_WRITE_COMMAND, HOST_READ_COMMAND
+};
+static const u32 staging_regs[] = {
+	WRITE_DATA, READ_DATA, HOST_WRITE_DATA, HOST_READ_DATA
+};
+static const u32 result_regs[] = {
+	WRITE_RESULT, READ_RESULT, HOST_WRITE_RESULT, HOST_READ_RESULT
+};
 
 static int regmap_write(struct regmap *map, u32 reg, u32 value)
 {
@@ -119,17 +141,22 @@ static int regmap_write(struct regmap *map, u32 reg, u32 value)
 	map->writes++;
 	if (fail && !map->fail_reaches_device)
 		return -EIO;
-	if (reg == WRITE_COMMAND || reg == READ_COMMAND) {
-		submit(map, reg == READ_COMMAND, value);
-	} else {
-		unsigned bank = reg >= READ_DATA;
-		u32 offset = reg - (bank ? READ_DATA : WRITE_DATA);
+	for (unsigned bank = 0; bank < 4; bank++) {
+		if (reg == command_regs[bank]) {
+			submit(map, bank, value);
+			return fail ? -EIO : 0;
+		}
+		if (reg >= staging_regs[bank] && reg < staging_regs[bank] + 40) {
+			u32 offset = reg - staging_regs[bank];
 
-		assert(!(offset % 4) && offset / 4 < 9);
-		map->staging[bank][offset / 4] = value;
-		map->staged[bank]++;
+			assert(!(offset % 4));
+			map->staging[bank][offset / 4] = value;
+			map->staged[bank]++;
+			return fail ? -EIO : 0;
+		}
 	}
-	return fail ? -EIO : 0;
+	assert(false);
+	return -EINVAL;
 }
 
 static int regmap_read(struct regmap *map, u32 reg, u32 *value)
@@ -137,28 +164,28 @@ static int regmap_read(struct regmap *map, u32 reg, u32 *value)
 	map->reads++;
 	if (fault(map))
 		return -EIO;
-	switch (reg) {
-	case WRITE_COMMAND:
-	case READ_COMMAND:
-		*value = map->busy[reg == READ_COMMAND] ? 1U << 25 : 0;
-		break;
-	case WRITE_RESULT:
-	case READ_RESULT: {
-		unsigned bank = reg == READ_RESULT;
-
-		if (map->completion[bank] && map->result_delay) {
-			map->result_delay--;
-			*value = 0;
-		} else {
-			*value = map->completion[bank];
-			map->completion[bank] = 0;
+	for (unsigned bank = 0; bank < 4; bank++) {
+		if (reg == command_regs[bank]) {
+			*value = map->busy[bank] ? 1U << 25 : 0;
+			return 0;
 		}
-		break;
+		if (reg == result_regs[bank]) {
+			if (map->completion[bank] && map->result_delay) {
+				map->result_delay--;
+				*value = 0;
+			} else {
+				*value = map->completion[bank];
+				map->completion[bank] = 0;
+			}
+			return 0;
+		}
 	}
-	default:
-		assert(reg >= RESULT_DATA && reg < RESULT_DATA + 36);
-		*value = map->data[(reg - RESULT_DATA) / 4];
+	if (reg >= RESULT_DATA && reg < RESULT_DATA + 36) {
+		*value = map->data[0][(reg - RESULT_DATA) / 4];
+		return 0;
 	}
+	assert(reg >= HOST_RESULT_DATA && reg < HOST_RESULT_DATA + 40);
+	*value = map->data[1][(reg - HOST_RESULT_DATA) / 4];
 	return 0;
 }
 
@@ -271,7 +298,7 @@ static void lifecycles(void)
 		assert(!reply.rejected && reply.index == 19);
 		assert(mmio.staged[1] == sizes[shape]);
 		assert(!memcmp(reply.row, req.row, sizes[shape] * sizeof(u32)));
-		for (unsigned i = sizes[shape]; i < 9; i++)
+		for (unsigned i = sizes[shape]; i < 10; i++)
 			assert(!reply.row[i]);
 
 		req.address = PPE_FLOW_BY_INDEX;
@@ -344,10 +371,10 @@ static void wrap_and_wrong_format(void)
 	assert(!execute(&req));
 }
 
-static void publication_faults(void)
+static void publication_faults(struct ppe_flow_request req, bool host, unsigned width)
 {
-	struct ppe_flow_request req = flow(PPE_FLOW_IPV6_5TUPLE);
-	unsigned total;
+	unsigned total, initial = 8, command = initial + width;
+	struct cell *cell = host ? &mmio.hosts[req.row[1] % ROW_COUNT] : &mmio.table[19];
 
 	reset();
 	assert(!execute(&req));
@@ -363,11 +390,11 @@ static void publication_faults(void)
 			assert(execute(&req) == -EIO);
 			unchanged_reply();
 			mmio.fail_access = -1;
-			if (i >= 4 && i < 13) {
+			if (i >= initial && i < command) {
 				assert(!mmio.submissions && ppe.flow_engine.state == PPE_FLOW_IDLE);
 				assert(!ticket.serial && !execute(&req));
-				assert(!reply.rejected && mmio.table[19].used);
-			} else if (i < 4) {
+				assert(!reply.rejected && cell->used);
+			} else if (i < initial) {
 				unsigned accesses = mmio.accesses;
 
 				assert(ppe.flow_engine.state == PPE_FLOW_QUARANTINED);
@@ -380,34 +407,35 @@ static void publication_faults(void)
 				assert(!memcmp(&ppe.flow_engine.pending, &req, sizeof(req)));
 				assert(competing(&req) == -EBUSY);
 				assert(mmio.accesses == accesses);
-				if (i == 13 && !mode) {
+				if (i == command && !mode) {
 					/* A failed write that never reached hardware is
 					 * indistinguishable from an arbitrarily late one.
 					 */
 					assert(recover(&req) == -ETIMEDOUT);
-					assert(ticket.serial && !mmio.table[19].used);
+					assert(ticket.serial && !cell->used);
 					unchanged_reply();
 				} else {
 					assert(!recover(&req));
-					assert(!ticket.serial && !reply.rejected && mmio.table[19].used);
+					assert(!ticket.serial && !reply.rejected && cell->used);
 				}
 				assert(mmio.submissions == submissions);
 			}
 		}
-	printf("PPE flow command faults: %u before/after-access failures; exact observation, no replay\n", 2 * total);
+	printf("PPE %s command faults: %u before/after-access failures; exact observation, no replay\n", host ? "host" : "flow", 2 * total);
 }
 
-static void lookup_faults(void)
+static void lookup_faults(struct ppe_flow_request req, bool host, unsigned width)
 {
-	struct ppe_flow_request req = flow(PPE_FLOW_IPV6_5TUPLE);
-	unsigned total, initial;
+	unsigned total, baseline, initial = 8, command = initial + width;
+	unsigned index = host ? 0x1000 + req.row[1] % ROW_COUNT : 19;
+	struct cell *cell = host ? &mmio.hosts[index - 0x1000] : &mmio.table[index];
 
 	reset();
 	assert(!execute(&req));
 	req.operation = PPE_FLOW_LOOKUP;
-	initial = mmio.accesses;
+	baseline = mmio.accesses;
 	assert(!execute(&req));
-	total = mmio.accesses - initial;
+	total = mmio.accesses - baseline;
 	for (unsigned i = 0; i < total; i++) {
 		reset();
 		struct ppe_flow_request insert = req;
@@ -418,13 +446,13 @@ static void lookup_faults(void)
 		mmio.fail_reaches_device = true;
 		assert(execute(&req) == -EIO);
 		unchanged_reply();
-		assert(mmio.table[19].used);
+		assert(cell->used);
 		mmio.fail_access = -1;
-		if (i >= 4 && i < 13) {
+		if (i >= initial && i < command) {
 			assert(ppe.flow_engine.state == PPE_FLOW_IDLE && !ticket.serial);
 			assert(!execute(&req));
-			assert(!reply.rejected && reply.index == 19);
-		} else if (i < 4) {
+			assert(!reply.rejected && reply.index == index);
+		} else if (i < initial) {
 			unsigned accesses = mmio.accesses;
 
 			assert(ppe.flow_engine.state == PPE_FLOW_QUARANTINED);
@@ -433,15 +461,15 @@ static void lookup_faults(void)
 			unsigned submissions = mmio.submissions;
 			assert(ticket.serial);
 			assert(ppe.flow_engine.state ==
-			       (i < 15 ? PPE_FLOW_AWAITING : PPE_FLOW_READBACK));
+			       (i < command + 2 ? PPE_FLOW_AWAITING : PPE_FLOW_READBACK));
 			assert(competing(&req) == -EBUSY);
 			assert(!recover(&req));
-			assert(!ticket.serial && !reply.rejected && reply.index == 19);
+			assert(!ticket.serial && !reply.rejected && reply.index == index);
 			assert(!memcmp(reply.row, req.row, sizeof(req.row)));
 			assert(mmio.submissions == submissions);
 		}
 	}
-	printf("PPE flow lookup faults: %u failures across staging, submission, result and row readback\n", total);
+	printf("PPE %s lookup faults: %u failures across staging, submission, result and row readback\n", host ? "host" : "flow", total);
 }
 
 static void late_and_stale_recovery(void)
@@ -565,7 +593,7 @@ static void completion_faults(void)
  */
 static void encoding(void)
 {
-	static const u32 golden[4][9] = {
+	static const u32 golden[4][10] = {
 		{0x94f891a4, 0xf0abcba5, 0xabcdeb6d, 0xbc92fc01, 0x468},
 		{0x34f991a4, 0xf6789abc, 0xabcdeb6d, 0x61234c01, 0x68bc9fed, 4},
 		{0x94f891a6, 0xf0abcba5, 0x68bc9b6d, 0x0002f004, 0x56789000,
@@ -660,14 +688,162 @@ static void encoding(void)
 	puts("PPE flow encoder: stock golden rows and field range checks passed");
 }
 
+static struct ppe_flow_request host_request(enum ppe_flow_shape shape)
+{
+	bool ipv6 = shape == PPE_HOST_IPV6 || shape == PPE_HOST_IPV6_MCAST;
+	bool multicast = shape == PPE_HOST_IPV4_MCAST || shape == PPE_HOST_IPV6_MCAST;
+	struct ppe_host_fields f = {
+		.shape = shape, .valid = true, .forwarding_command = 2,
+		.syn_toggle = true, .destination_info = 0x1234, .lan_wan = true,
+		.vsi = multicast ? 0x37 : 0,
+	};
+	struct ppe_flow_request req;
+
+	if (ipv6) {
+		const u32 address[] = {0x20010db8, 0x456789ab, 0x901abcde, 0xf2356789};
+		const u32 group[] = {0xff020000, 0x12345678, 0x9abcdef0, 0x11223344};
+
+		memcpy(f.address, multicast ? group : address, sizeof(f.address));
+		if (multicast)
+			memcpy(f.source, address, sizeof(f.source));
+	} else {
+		f.address[0] = multicast ? 0xef010203 : 0xc01abcde;
+		if (multicast)
+			f.source[0] = 0xc01abcde;
+	}
+	assert(!ppe_host_encode(&f, &req));
+	return req;
+}
+
+static void host_lifecycles(void)
+{
+	static const u32 golden[][10] = {
+		{0x00148d31, 0xc01abcde, 0},
+		{0xe2548d35, 0x37bc8d59, 0x6ae406af, 0x6e1159e2, 0x00080043},
+		{0x06f48d33, 0, 0x37800000, 0x80f006af, 0x003bc040},
+		{0x06f48d37, 0x56789000, 0xabcdef23, 0x789ab901, 0x10db8456,
+		 0x23344200, 0xcdef0112, 0x456789ab, 0x20000123, 0x00000ff0},
+	};
+	static const unsigned sizes[] = {3, 5, 5, 10};
+
+	for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
+		reset();
+		struct ppe_flow_request req = host_request(PPE_HOST_IPV4 + i);
+		unsigned index = 0x1000 + req.row[1] % ROW_COUNT;
+
+		assert(!memcmp(req.row, golden[i], sizeof(req.row)));
+		assert(!execute(&req));
+		assert(!reply.rejected && reply.index == index);
+		assert(mmio.staged[2] == sizes[i] && !mmio.staged[0]);
+		assert(mmio.hosts[index - 0x1000].used);
+		assert(!execute(&req) && reply.rejected);
+		req.operation = PPE_FLOW_LOOKUP;
+		assert(!execute(&req) && !reply.rejected && reply.index == index);
+		assert(mmio.staged[3] == sizes[i] && !mmio.staged[1]);
+		assert(!memcmp(reply.row, golden[i], sizeof(req.row)));
+		req.address = PPE_FLOW_BY_INDEX;
+		req.index = index;
+		assert(!execute(&req) && !reply.rejected);
+		assert(mmio.last_command == (0x743 | index << 11));
+		req.operation = PPE_FLOW_DELETE;
+		assert(!execute(&req) && !reply.rejected);
+		assert(!mmio.hosts[index - 0x1000].used);
+	}
+	puts("PPE host commands: four stock row formats and both addressing modes");
+}
+
+static void invalid_host_fields(void)
+{
+	struct ppe_host_fields f = {
+		.shape = PPE_HOST_IPV4,
+		.address = {0xc01abcde},
+		.valid = true,
+	};
+	struct ppe_flow_request req, before;
+	struct ppe_flow_fields flow_fields = { .shape = PPE_HOST_IPV4 };
+
+	assert(!ppe_host_encode(&f, &req));
+	before = req;
+	f.destination_info = 0x4000;
+	assert(ppe_host_encode(&f, &req) == -ERANGE);
+	f.destination_info = 0;
+	f.forwarding_command = 4;
+	assert(ppe_host_encode(&f, &req) == -ERANGE);
+	f.forwarding_command = 0;
+	f.vsi = 1;
+	assert(ppe_host_encode(&f, &req) == -EINVAL);
+	f.vsi = 0;
+	f.source[0] = 1;
+	assert(ppe_host_encode(&f, &req) == -EINVAL);
+	f.source[0] = 0;
+	f.address[1] = 1;
+	assert(ppe_host_encode(&f, &req) == -EINVAL);
+	f.address[1] = 0;
+	f.shape = PPE_FLOW_IPV4_5TUPLE;
+	assert(ppe_host_encode(&f, &req) == -EINVAL);
+	assert(ppe_flow_encode(&flow_fields, &req) == -EINVAL);
+	assert(!memcmp(&req, &before, sizeof(req)));
+
+	reset();
+	req.operation = PPE_FLOW_LOOKUP;
+	req.address = PPE_FLOW_BY_INDEX;
+	req.index = 8192;
+	assert(execute(&req) == -EINVAL);
+	req.address = PPE_FLOW_BY_KEY;
+	req.index = 0;
+	req.row[0] |= 4;
+	assert(execute(&req) == -EINVAL);
+	assert(!mmio.accesses);
+}
+
+static void cross_table_ownership(void)
+{
+	reset();
+	struct ppe_flow_request host = host_request(PPE_HOST_IPV6_MCAST);
+	struct ppe_flow_request req = flow(PPE_FLOW_IPV4_5TUPLE);
+	unsigned accesses;
+
+	mmio.delay = 12;
+	assert(execute(&host) == -ETIMEDOUT && ticket.serial);
+	accesses = mmio.accesses;
+	assert(competing(&req) == -EBUSY && mmio.accesses == accesses);
+	assert(recover(&req) == -ESTALE && mmio.accesses == accesses);
+	assert(!recover(&host) && !ticket.serial);
+	mmio.delay = 0;
+	assert(!execute(&req) && !reply.rejected);
+	assert(mmio.hosts[host.row[1] % ROW_COUNT].used && mmio.table[19].used);
+
+	/* An orphan result in the other table must not be adopted. */
+	reset();
+	mmio.completion[3] = 1U << 18;
+	assert(execute(&req) == -EPROTO);
+	assert(!mmio.submissions && ppe.flow_engine.state == PPE_FLOW_QUARANTINED);
+	unchanged_reply();
+
+	reset();
+	mmio.delay = 12;
+	assert(execute(&req) == -ETIMEDOUT);
+	accesses = mmio.accesses;
+	assert(competing(&host) == -EBUSY && mmio.accesses == accesses);
+	assert(!recover(&req));
+	mmio.delay = 0;
+	assert(!execute(&host) && !reply.rejected);
+	puts("PPE host and flow commands share one exact transaction owner");
+}
+
 int main(void)
 {
+	host_lifecycles();
+	invalid_host_fields();
+	cross_table_ownership();
 	encoding();
 	lifecycles();
 	invalid_requests();
 	wrap_and_wrong_format();
-	publication_faults();
-	lookup_faults();
+	publication_faults(flow(PPE_FLOW_IPV6_5TUPLE), false, 9);
+	lookup_faults(flow(PPE_FLOW_IPV6_5TUPLE), false, 9);
+	publication_faults(host_request(PPE_HOST_IPV6_MCAST), true, 10);
+	lookup_faults(host_request(PPE_HOST_IPV6_MCAST), true, 10);
 	late_and_stale_recovery();
 	foreign_provider();
 	key_retirement();
