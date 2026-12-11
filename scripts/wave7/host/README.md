@@ -297,3 +297,13 @@ Next-hop acquisition requires an original L3 reference instead of a
 caller-supplied interface index. All dependent rows are revalidated
 through the bounded original dependency DAG before index projection.
 The owner does not create port/VSI attachments or activate any flow.
+
+Patch 0527 owns inactive flow rows and pins the exact original host,
+source L3 and next-hop dependencies. It derives table indices from live
+references, checks tuple/VPN identity and aligned MPPE slot spans, and
+verifies the original inactive row before projection or deletion.
+A rejected insertion is followed by a read-only candidate-key scan,
+including inactive entries. The original command journal retains uncertain
+publication and retirement; no raw command wrappers remain. Producer and
+endpoint policy ownership, auxiliary metadata and flow activation are
+separate integration work.
