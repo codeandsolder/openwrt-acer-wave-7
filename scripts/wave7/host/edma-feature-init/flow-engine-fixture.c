@@ -120,22 +120,27 @@ static unsigned model_host_index(const u32 *row)
 	return row[1] % ROW_COUNT / span * span;
 }
 
-static bool host_overlap(const struct regmap *map, unsigned index, unsigned width)
+typedef unsigned (*span_fn)(u32 header);
+
+static bool cell_overlap(const struct cell *cells, span_fn span, unsigned index, unsigned width)
 {
 	for (unsigned i = 0; i < ROW_COUNT; i++)
-		if (map->hosts[i].used && i < index + width &&
-		    index < i + host_span(map->hosts[i].data[0]))
+		if (cells[i].used && i < index + width &&
+		    index < i + span(cells[i].data[0]))
 			return true;
 	return false;
 }
 
-static bool flow_overlap(const struct regmap *map, unsigned index, unsigned width)
+static u32 cell_read(const struct cell *cells, span_fn span, unsigned row_words,
+		     unsigned index, unsigned word)
 {
-	for (unsigned i = 0; i < ROW_COUNT; i++)
-		if (map->table[i].used && i < index + width &&
-		    index < i + flow_span(map->table[i].data[0]))
-			return true;
-	return false;
+	for (unsigned i = 0; i < ROW_COUNT; i++) {
+		if (!cells[i].used || index < i || index >= i + span(cells[i].data[0]))
+			continue;
+		unsigned offset = (index - i) * row_words + word;
+		return offset < 10 ? cells[i].data[offset] : 0;
+	}
+	return 0;
 }
 
 static void submit(struct regmap *map, unsigned bank, u32 command)
@@ -163,8 +168,8 @@ static void submit(struct regmap *map, unsigned bank, u32 command)
 
 		if (op == 0) {
 			assert(!by_index);
-			rejected = host ? host_overlap(map, index - base, host_span(map->staging[bank][0])) :
-				flow_overlap(map, index, flow_span(map->staging[bank][0]));
+			rejected = host ? cell_overlap(map->hosts, host_span, index - base, host_span(map->staging[bank][0])) :
+				cell_overlap(map->table, flow_span, index, flow_span(map->staging[bank][0]));
 			if (!rejected) {
 				cell->used = true;
 				memcpy(cell->data, map->staging[bank], sizeof(cell->data));
@@ -286,36 +291,14 @@ static int regmap_read(struct regmap *map, u32 reg, u32 *value)
 		return 0;
 	}
 	if (reg >= 0x240000 && reg < 0x240000 + 2048 * 32) {
-		unsigned index = (reg - 0x240000) / 32;
-		unsigned word = (reg % 32) / 4;
-
-		*value = 0;
-		for (unsigned i = 0; i < ROW_COUNT; i++) {
-			if (!map->table[i].used || index < i ||
-			    index >= i + flow_span(map->table[i].data[0]))
-				continue;
-			unsigned offset = (index - i) * 8 + word;
-			if (offset < 10)
-				*value = map->table[i].data[offset];
-			break;
-		}
+		*value = cell_read(map->table, flow_span, 8,
+				   (reg - 0x240000) / 32, (reg % 32) / 4);
 		return 0;
 	}
 	if (reg >= 0x220000 && reg < 0x220000 + 768 * 16) {
-		unsigned index = (reg - 0x220000) / 16;
-		unsigned word = (reg % 16) / 4;
-
-		*value = 0;
 		assert(!map->host_index_base);
-		for (unsigned i = 0; i < ROW_COUNT; i++) {
-			if (!map->hosts[i].used || index < i ||
-			    index >= i + host_span(map->hosts[i].data[0]))
-				continue;
-			unsigned offset = (index - i) * 4 + word;
-			if (offset < 10)
-				*value = map->hosts[i].data[offset];
-			break;
-		}
+		*value = cell_read(map->hosts, host_span, 4,
+				   (reg - 0x220000) / 16, (reg % 16) / 4);
 		return 0;
 	}
 	for (unsigned bank = 0; bank < 4; bank++) {
