@@ -27,6 +27,7 @@ typedef uint64_t dma_addr_t;
 #define cpu_to_le32(a) (a)
 #define le32_to_cpu(a) (a)
 #define BIT(n) (1UL << (n))
+#define GENMASK(h,l) ((u32)((UINT32_MAX >> (31 - (h))) & (UINT32_MAX << (l))))
 #define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define IS_ALIGNED(x, a) (!((x) & ((a) - 1)))
@@ -45,8 +46,8 @@ static unsigned module_refs, heap_leases;
 #define THIS_MODULE NULL
 static bool try_module_get(void *unused) { if (fail_module) return false; module_refs++; return true; }
 static void module_put(void *unused) { assert(module_refs); module_refs--; }
-static void *kzalloc(size_t bytes, int flags) { if (fail_alloc) return NULL; void *p = calloc(1, bytes); assert(p); heap_leases++; return p; }
-static void kfree(void *p) { assert(p && heap_leases); heap_leases--; free(p); }
+static void *kvzalloc(size_t bytes, int flags) { if (fail_alloc) return NULL; void *p = calloc(1, bytes); assert(p); heap_leases++; return p; }
+static void kvfree(void *p) { assert(p && heap_leases); heap_leases--; free(p); }
 static void *devres_alloc(void (*release)(struct device *, void *), size_t bytes, int flags)
 {
 	if (fail_devres) return NULL;
@@ -112,7 +113,7 @@ static int regmap_update_bits(struct regmap *map, u32 reg, u32 mask, u32 value)
 }
 static u32 *reg(u32 offset) { return &mmio.words[(EDMA_BASE_OFFSET + offset) / 4]; }
 static u32 *ppe_reg(u32 address) { return &mmio.words[address / 4]; }
-struct ppe_device { struct device *dev; struct regmap *regmap; };
+struct ppe_device { struct device *dev; struct regmap *regmap; unsigned num_ports; };
 struct edma_context {
 	struct ppe_device *ppe_dev;
 	struct edma_ds_layout ds_layout;
@@ -122,18 +123,18 @@ struct edma_context {
 	bool ds_poisoned[EDMA_DS_MAX_NODES];
 };
 static struct device supplier = { .bound = true };
-static struct ppe_device ppe = { &supplier, &mmio };
+static struct ppe_device ppe = { &supplier, &mmio, 4 };
 static struct edma_context context = { .ppe_dev = &ppe, .ds_layout = { .count = 2, .nodes = {
 	{ .rings = {1,2,3,4}, .queue_start = 32, .queue_count = 8, .irqs = {11,12,13} },
 	{ .rings = {5,6,7,8}, .queue_start = 40, .queue_count = 8, .irqs = {21,22,23} }
 }} };
-static struct { void *cpu; size_t bytes; dma_addr_t address; } allocations[4];
+static struct { void *cpu; size_t bytes; dma_addr_t address; } allocations[8];
 static unsigned attempts, live, frees;
 static int fail_at = -1, bad_at = -1;
 static dma_addr_t bad_address;
 static void *dma_alloc_coherent(struct device *d, size_t bytes, dma_addr_t *address, int flags)
 {
-	assert(d == &supplier && d->refs && context.ds_owner[0]);
+	assert(d == &supplier && d->refs && (context.ds_owner[0] || context.ds_owner[1]));
 	unsigned i = attempts++;
 	assert(i < ARRAY_SIZE(allocations));
 	if ((int)i == fail_at) return NULL;
@@ -144,7 +145,7 @@ static void *dma_alloc_coherent(struct device *d, size_t bytes, dma_addr_t *addr
 }
 static void dma_free_coherent(struct device *d, size_t bytes, void *p, dma_addr_t address)
 {
-	assert(d == &supplier && d->refs && context.ds_owner[0] && live);
+	assert(d == &supplier && d->refs && (context.ds_owner[0] || context.ds_owner[1]) && live);
 	assert(allocations[live-1].cpu == p && allocations[live-1].bytes == bytes && allocations[live-1].address == address);
 	live--; frees++; free(p);
 }
@@ -173,7 +174,7 @@ static void __free_pages(struct page *p, unsigned order)
 	assert(p && p->order == order && !p->maps && pages_live);
 	pages_live--; page_frees++; free(p->ram); free(p);
 }
-static struct { struct device *dev; struct page *page; dma_addr_t addr; size_t bytes; } mappings[4];
+static struct { struct device *dev; struct page *page; dma_addr_t addr; size_t bytes; } mappings[8];
 static dma_addr_t dma_map_page_no_bounce(struct device *d, struct page *p, size_t offset, size_t bytes, int direction)
 {
 	assert(d && p && !offset && direction == DMA_BIDIRECTIONAL);
@@ -225,8 +226,17 @@ static void reset_mmio(void)
 	*reg(0xb9000 + 4 * (32 / 4)) = 0x04050607;
 	*reg(0xb9000 + 4 * (36 / 4)) = 0x08090a0b;
 	*reg(0xb9000 + 4 * (40 / 4)) = 0x0c0d0e0f;
+	/* Real initialization leaves both reserved queue spans in ring 0;
+	 * stale backpressure in other rows must not couple their producers.
+	 */
+	*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + 4) = 0x5a5affff;
+	*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * 12 + 4) = 0x7654ffff;
 	*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * 3 + 4) = 0xaaff0000;
 	*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * 7 + 4) = 0xbbccdd00;
+	for (u32 i = 0; i < PPE_UCAST_PRIORITY_MAP_TBL_ENTRIES; i++)
+		*ppe_reg(PPE_UCAST_PRIORITY_MAP_TBL_ADDR + i * PPE_UCAST_PRIORITY_MAP_TBL_INC) = 0xabcd000f;
+	for (u32 i = 0; i < PPE_UCAST_HASH_MAP_TBL_ENTRIES; i++)
+		*ppe_reg(PPE_UCAST_HASH_MAP_TBL_ADDR + i * PPE_UCAST_HASH_MAP_TBL_INC) = 0xbcde00ff;
 	original = mmio;
 	reads = writes = barriers = read_barriers = full_barriers = 0;
 	allow_controls = false;
@@ -237,6 +247,26 @@ static void assert_mmio_restored(void)
 {
 	assert(!memcmp(&mmio, &original, sizeof(mmio)));
 }
+/* Original provider must configure every offset in the dedicated
+ * profile and leave ordinary physical/host profiles intact. */
+static void assert_queue_profile(u32 profile, u32 count)
+{
+	for (u32 i = 0; i < PPE_QUEUE_INTERNAL_PRI_NUM; i++) {
+		u32 reg = PPE_UCAST_PRIORITY_MAP_TBL_ADDR + PPE_UCAST_PRIORITY_MAP_TBL_INC *
+			(profile * PPE_QUEUE_INTERNAL_PRI_NUM + i);
+		assert((*ppe_reg(reg) & PPE_UCAST_PRIORITY_MAP_TBL_CLASS) == min(i, count - 1));
+		assert((*ppe_reg(reg) & ~PPE_UCAST_PRIORITY_MAP_TBL_CLASS) ==
+		       (original.words[reg / 4] & ~PPE_UCAST_PRIORITY_MAP_TBL_CLASS));
+	}
+	for (u32 i = 0; i < PPE_QUEUE_HASH_NUM; i++) {
+		u32 reg = PPE_UCAST_HASH_MAP_TBL_ADDR + PPE_UCAST_HASH_MAP_TBL_INC *
+			(profile * PPE_QUEUE_HASH_NUM + i);
+		assert(!(*ppe_reg(reg) & PPE_UCAST_HASH_MAP_TBL_HASH));
+		assert((*ppe_reg(reg) & ~PPE_UCAST_HASH_MAP_TBL_HASH) ==
+		       (original.words[reg / 4] & ~PPE_UCAST_HASH_MAP_TBL_HASH));
+	}
+}
+
 static void registration(struct qcom_ppe_ds_lease *lease,
 			 const struct qcom_ppe_ds_counts *counts)
 {
@@ -263,7 +293,14 @@ static void registration(struct qcom_ppe_ds_lease *lease,
 	reset_mmio(); *reg(EDMA_REG_TXDESC_CONS_IDX(4)) = *reg(EDMA_REG_TXDESC_PROD_IDX(4)) = 1024;
 	assert(qcom_ppe_ds_register(lease, &indices) == -EBUSY && !writes);
 	reset_mmio();
+	ppe.num_ports = EDMA_DS_PROFILE_FIRST + 1;
+	assert(qcom_ppe_ds_register(lease, &indices) == -EINVAL && !writes);
+	ppe.num_ports = 4;
+	reset_mmio();
 	assert(!qcom_ppe_ds_register(lease, &indices));
+	assert_queue_profile(EDMA_DS_PROFILE_FIRST, 8);
+	assert(*ppe_reg(PPE_UCAST_PRIORITY_MAP_TBL_ADDR) == 0xabcd000f);
+	assert(*ppe_reg(PPE_UCAST_HASH_MAP_TBL_ADDR) == 0xbcde00ff);
 	all_reads = reads; all_writes = writes;
 	assert(indices.tcl_head == 511 && indices.reo_tail == 1023);
 	assert(indices.refill_producer == 255 && indices.completion_consumer == 127);
@@ -284,6 +321,8 @@ static void registration(struct qcom_ppe_ds_lease *lease,
 	assert(*reg(0xb9000 + 4 * (40 / 4)) == 0x0c0d0e0f);
 	assert(*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * 3 + 4) == 0xaaff00ff);
 	assert(*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * 7 + 4) == 0xbbccdd00);
+	assert(*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + 4) == 0x5a5aff00);
+	assert(*ppe_reg(PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * 12 + 4) == 0x7654ff00);
 	assert(qcom_ppe_ds_register(lease, &indices) == -EBUSY);
 	assert(!qcom_ppe_ds_unprepare(lease)); assert_mmio_restored();
 	assert(!live && !maps_live && !pages_live);
@@ -473,6 +512,70 @@ static void active_expected_registers(void)
 		original.words[(EDMA_BASE_OFFSET + controls[i]) / 4] = *reg(controls[i]);
 }
 
+static void vp_queue_configuration(struct qcom_ppe_ds_lease *lease)
+{
+	struct qcom_ppe_ds_vp vp, wrong;
+	u32 regs[4], before[4], expected;
+	unsigned initial_reads, initial_writes;
+
+	assert(!qcom_ppe_ds_vp_reserve(lease, 12, 1, &vp));
+	expected = (32U << 4) | EDMA_DS_PROFILE_FIRST;
+	for (u32 i = 0; i < ARRAY_SIZE(regs); i++) {
+		regs[i] = PPE_UCAST_QUEUE_MAP_TBL_ADDR + PPE_UCAST_QUEUE_MAP_TBL_INC *
+			  (i * 256 + vp.port);
+		before[i] = 0xa0000000U | (i * 0x10000) | 0x765;
+		*ppe_reg(regs[i]) = before[i];
+		original.words[regs[i] / 4] = before[i];
+	}
+	initial_reads = reads; initial_writes = writes;
+	wrong = vp; wrong.serial++;
+	assert(qcom_ppe_ds_vp_prepare(lease, &wrong) == -ESTALE);
+	assert(reads == initial_reads && writes == initial_writes);
+	/* Fault every snapshot/readback and both ambiguous-write modes. */
+	for (u32 i = 0; i < 8; i++) {
+		fail_read = reads + i;
+		assert(qcom_ppe_ds_vp_prepare(lease, &vp) == -EIO);
+		fail_read = -1;
+		for (u32 j = 0; j < ARRAY_SIZE(regs); j++)
+			assert(*ppe_reg(regs[j]) == before[j]);
+	}
+	for (u32 i = 0; i < ARRAY_SIZE(regs); i++) {
+		for (u32 reached = 0; reached < 2; reached++) {
+			fail_write = writes + i; write_reaches_device = reached;
+			assert(qcom_ppe_ds_vp_prepare(lease, &vp) == -EIO);
+			fail_write = -1;
+			for (u32 j = 0; j < ARRAY_SIZE(regs); j++)
+				assert(*ppe_reg(regs[j]) == before[j]);
+		}
+	}
+	write_reaches_device = true;
+	/* Ambiguous rollback must retain the token and prevent reuse. */
+	fail_write = writes + 1; fail_restore = writes + 2;
+	assert(qcom_ppe_ds_vp_prepare(lease, &vp) == -EIO);
+	fail_write = fail_restore = -1;
+	assert(qcom_ppe_ds_vp_prepare(lease, &vp) == -EBUSY);
+	assert(!qcom_ppe_ds_vp_release(lease, &vp));
+	for (u32 j = 0; j < ARRAY_SIZE(regs); j++)
+		assert(*ppe_reg(regs[j]) == before[j]);
+	assert(!qcom_ppe_ds_vp_reserve(lease, 12, 2, &vp));
+	assert(!qcom_ppe_ds_vp_prepare(lease, &vp));
+	for (u32 i = 0; i < ARRAY_SIZE(regs); i++)
+		assert(*ppe_reg(regs[i]) == ((before[i] & ~EDMA_DS_QUEUE_FIELDS) | expected));
+	assert(qcom_ppe_ds_vp_prepare(lease, &vp) == -EBUSY);
+	/* Preserve a concurrently changed unowned field through restore. */
+	*ppe_reg(regs[0]) ^= 0x10000000;
+	before[0] ^= 0x10000000;
+	original.words[regs[0] / 4] = before[0];
+	fail_write = writes + 1; write_reaches_device = false;
+	assert(qcom_ppe_ds_vp_release(lease, &vp) == -EIO);
+	assert(qcom_ppe_ds_vp_reserve(lease, 12, 3, &wrong) == -EEXIST);
+	fail_write = -1; write_reaches_device = true;
+	assert(!qcom_ppe_ds_vp_release(lease, &vp));
+	for (u32 i = 0; i < ARRAY_SIZE(regs); i++)
+		assert(*ppe_reg(regs[i]) == before[i]);
+	puts("EDMA external VP queue mapping: all four profiles, partial rollback, stale token, retained failed release passed");
+}
+
 static void active_ring_lifecycle(struct qcom_ppe_ds_lease *lease,
 				  const struct qcom_ppe_ds_counts *counts)
 {
@@ -493,6 +596,7 @@ static void active_ring_lifecycle(struct qcom_ppe_ds_lease *lease,
 	struct qcom_ppe_ds_vp active_vp;
 	assert(!qcom_ppe_ds_vp_reserve(lease, 7, 1, &active_vp));
 	assert(writes - first_write == 5);
+	vp_queue_configuration(lease);
 	assert(*reg(EDMA_REG_RXDESC_CTRL(3)) == 1 && *reg(EDMA_REG_RXFILL_RING_EN(1)) == 1);
 	assert(*reg(EDMA_REG_TXDESC_CTRL(4)) == 1 && !qcom_ppe_ds_stop_observed(lease));
 	assert(qcom_ppe_ds_group_unprepare(lease) == -EBUSY);
@@ -710,6 +814,88 @@ static void vp_reservations(struct qcom_ppe_ds_lease *lease,
 	puts("EDMA external VP reservation: original cross-node identity, exhaustion, stale handle and group retirement passed");
 }
 
+/* Both nodes use the actual provider, including independent queue profiles,
+ * shared-register journals and reverse-order scoped DMA release. */
+static void simultaneous_vp_queues(struct qcom_ppe_ds_lease *first,
+                                   struct qcom_ppe_ds_lease *second,
+                                   const struct qcom_ppe_ds_counts *counts)
+{
+	struct qcom_ppe_ds_lease *nodes[] = {first, second};
+	struct qcom_ppe_ds_vp vps[2];
+	struct qcom_ppe_ds_rings rings;
+	struct qcom_ppe_ds_indices indices;
+	u32 records[] = {0x100000, 2048U << 16, 0x12345, 0};
+	u32 space;
+	reset_mmio(); reset_dma();
+	for (u32 n = 0; n < ARRAY_SIZE(nodes); n++) {
+		assert(!qcom_ppe_ds_group_hold(nodes[n]));
+		assert(!qcom_ppe_ds_prepare(nodes[n], counts, &rings));
+		assert(!qcom_ppe_ds_register(nodes[n], &indices));
+		assert_queue_profile(EDMA_DS_PROFILE_FIRST + n, 8);
+		assert(!qcom_ppe_ds_refill_space(nodes[n], 1, &space) && space == 1);
+		records[2]++;
+		assert(!qcom_ppe_ds_stage_refill(nodes[n], 0, records));
+		assert(!qcom_ppe_ds_publish_refill(nodes[n], 1));
+		allow_controls = true;
+		assert(!qcom_ppe_ds_start(nodes[n]));
+		assert(!qcom_ppe_ds_vp_reserve(nodes[n], 12, 1, &vps[n]));
+		assert(!qcom_ppe_ds_vp_prepare(nodes[n], &vps[n]));
+	}
+	/* Both nodes exclusively own their leased queue bits across all rows. */
+	for (u32 row = 0; row < PPE_RING_Q_MAP_TBL_ENTRIES; row++) {
+		u32 reg = PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * row + 4;
+		u32 expected = (row == 3 ? 0xff : 0) | (row == 7 ? 0xff00 : 0);
+		assert((*ppe_reg(reg) & 0xffff) == expected);
+		assert((*ppe_reg(reg) & ~0xffffU) == (original.words[reg / 4] & ~0xffffU));
+	}
+	assert(vps[0].port != vps[1].port);
+	assert(qcom_ppe_ds_vp_prepare(first, &vps[1]) == -ESTALE);
+	assert(qcom_ppe_ds_vp_release(second, &vps[0]) == -ESTALE);
+	for (u32 n = 0; n < ARRAY_SIZE(nodes); n++)
+		for (u32 i = 0; i < 4; i++)
+			assert((*ppe_reg(PPE_UCAST_QUEUE_MAP_TBL_ADDR +
+				PPE_UCAST_QUEUE_MAP_TBL_INC * (i * 256 + vps[n].port)) &
+				EDMA_DS_QUEUE_FIELDS) ==
+				(((32U + n * 8) << 4) | (EDMA_DS_PROFILE_FIRST + n)));
+	assert(!qcom_ppe_ds_stop(second));
+	*reg(EDMA_REG_RXDESC_DISABLE_DONE(7)) = 1;
+	*reg(EDMA_REG_RXFILL_DISABLE_DONE(5)) = 1;
+	assert(qcom_ppe_ds_stop_observed(second) == 1);
+	assert(qcom_ppe_ds_group_unprepare(second) == -EBUSY);
+	assert(!qcom_ppe_ds_vp_release(second, &vps[1]));
+	assert(!qcom_ppe_ds_group_unprepare(second));
+	assert(!qcom_ppe_ds_group_release(second));
+	assert(live == 4 && maps_live == 4 && module_refs == 1);
+	/* Second node restoration may restore its bits but must not
+	 * resurrect the first node's stale ring-0/host-row mappings. */
+	for (u32 row = 0; row < PPE_RING_Q_MAP_TBL_ENTRIES; row++) {
+		u32 reg = PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * row + 4;
+		u32 expected = (original.words[reg / 4] & ~0xffU) | (row == 3 ? 0xff : 0);
+		assert(*ppe_reg(reg) == expected);
+	}
+	assert_queue_profile(EDMA_DS_PROFILE_FIRST, 8);
+	assert(*ppe_reg(PPE_UCAST_PRIORITY_MAP_TBL_ADDR +
+	       PPE_UCAST_PRIORITY_MAP_TBL_INC * (EDMA_DS_PROFILE_FIRST + 1) *
+	       PPE_QUEUE_INTERNAL_PRI_NUM) == 0xabcd000f);
+	for (u32 i = 0; i < 4; i++)
+		assert((*ppe_reg(PPE_UCAST_QUEUE_MAP_TBL_ADDR +
+			PPE_UCAST_QUEUE_MAP_TBL_INC * (i * 256 + vps[0].port)) &
+			EDMA_DS_QUEUE_FIELDS) == ((32U << 4) | EDMA_DS_PROFILE_FIRST));
+	assert(!qcom_ppe_ds_refill_space(first, 1, &space) && space == 1);
+	observed_stop(first);
+	assert(!qcom_ppe_ds_vp_release(first, &vps[0]));
+	assert(!qcom_ppe_ds_group_unprepare(first));
+	assert(!qcom_ppe_ds_group_release(first));
+	assert(!live && !maps_live && !pages_live && !module_refs);
+	active_expected_registers();
+	const u32 controls[] = {EDMA_REG_RXDESC_DISABLE(7), EDMA_REG_RXDESC_DISABLE_DONE(7),
+		EDMA_REG_RXFILL_DISABLE(5), EDMA_REG_RXFILL_DISABLE_DONE(5)};
+	for (u32 i = 0; i < ARRAY_SIZE(controls); i++)
+		original.words[(EDMA_BASE_OFFSET + controls[i]) / 4] = *reg(controls[i]);
+	assert_mmio_restored();
+	puts("EDMA simultaneous nodes: independent VP queues and scoped retirement passed");
+}
+
 int main(void)
 {
 	struct device a = {0}, b = {0}, foreign = { .bound = true };
@@ -805,6 +991,7 @@ int main(void)
 	active_ring_lifecycle(lease, &counts);
 	shared_cursor_exchange(lease, &counts);
 	vp_reservations(lease, other);
+	simultaneous_vp_queues(lease, other, &counts);
 	/* Group hold joins original provider and DMA lifetime before exposure. */
 	fail_module = true;
 	assert(qcom_ppe_ds_group_hold(lease) == -ENODEV && !module_refs);
