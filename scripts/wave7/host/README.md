@@ -137,3 +137,24 @@ positive transmit power on two AP links, and wired peer reachability.
 crash-recovery acceptance test. Never start it without an independent
 management observer and a real client; always remove the matching arm token
 when aborting an experiment.
+
+## Qualifying a linked modular provider ABI
+
+Before using a newly built OpenWrt kernel as a provider for native
+wireless modules, verify the completed normal Kbuild directory:
+
+```sh
+uv run --offline --no-project python -B \
+  scripts/wave7/host/wmi-transport-lifetime/verify-kbuild-provider.py \
+  "$KERNEL_DIR" drivers/net/ethernet/qualcomm/ppe/qcom-ppe \
+  --require-gpl qcom_ppe_ds_vp_prepare
+```
+
+Supply every required unnamespaced GPL-only export using repeated
+`--require-gpl` options. The command compares the actual linked
+kernel's ARM64 export records with Module.symvers and flat boot
+image, the selected module's complete export policy with its
+exact Kbuild owner, and its vermagic with the actual linked common
+module object. The JSON receipt includes their SHA-256 identities.
+This is the kernel/provider admission step, not an installed-package
+closure or hardware acceptance test.
