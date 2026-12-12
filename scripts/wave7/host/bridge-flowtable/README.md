@@ -31,7 +31,7 @@ traffic using forward counters and the conntrack OFFLOAD flag. A stock kernel
 without that feature must fail, not skip or silently run the baseline.
 The optional third argument selects one case, e.g. `4-udp-pvid-vlan-change`.
 
-The 32 cases verify exact 512-byte serialized request/reply payloads over
+The case matrix (listed by `bash test-netns.sh --list-cases`) verifies exact 512-byte serialized request/reply payloads over
 IPv4/IPv6 TCP/UDP with TTL/hop limit 1, plain ports, PVID untagged ports,
 VLAN uppers and tagged frames circulating in the bridge (normal-path
 fallback). Two additional VLAN topologies send tagged frames via tc egress
@@ -41,8 +41,13 @@ uses VID23 with the same MAC pair present in PVID17. Both must remain on
 the normal path. Live changes after 64 verified exchanges test isolation, port
 disable, FDB redirection, FDB deletion/unknown-unicast recovery, ruleset
 replacement, locked port with missing source FDB, detaching a port and
-removing a VLAN. The blocking cases require no additional packets at the
-destination, not merely a missing reply.
+removing a VLAN. Additional live cases lower egress MTU below the UDP
+packet size, switch both ports to another valid PVID without changing the
+endpoints, and enable bridge promiscuous mode. FDB deletion and PVID migration
+must return the old flow to normal forwarding; promiscuous mode must deliver
+both directions to the local bridge input as well as the actual destination.
+The blocking cases require no additional packets at the destination, not
+merely a missing reply.
 
 `build-guest-kernel.sh` builds an isolated minimal x86_64 guest from a clean
 patched source tree using managed sccache, with required config attested.
@@ -88,7 +93,8 @@ The archive packages the installed native test tools and their ELF loader
 closure, without installing anything on the host. The VM has no disk, NIC,
 monitor, or shared host filesystem; the kernel must provide the tested
 networking features built in. Both baseline and accelerated suites must
-complete on serial console. A failed test or a guest panic is a failure even
+complete on serial console, with exactly the case names from the current host
+matrix (not just a matching case count). A failed test or a guest panic is a failure even
 if QEMU exits successfully. The stock host kernel (modular networking, no
 patched bridge flowtable) is a negative boot control, not a qualification
 kernel. Archive staging and an isolated chroot VLAN test have been verified;
