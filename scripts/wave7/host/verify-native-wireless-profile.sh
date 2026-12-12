@@ -80,6 +80,14 @@ grep -Fxq 'CONFIG_BUILD_BINDGEN=y' "$work/production.config"
 grep -Fxq 'CONFIG_RUST_TOOLCHAIN_PREBUILT=y' "$work/production.config"
 grep -Fxq 'CONFIG_PACKAGE_kmod-wireless-redox-ath12k=y' "$work/production.config"
 grep -Fxq 'CONFIG_PACKAGE_kmod-crypto-cmac=y' "$work/production.config"
+# PPE is a module dependency of the native direct-switch owner, not
+# merely an Ethernet package selected by the board defaults.
+cat "$work/production.input" > "$work/ppe.input"
+printf '%s\n' '# CONFIG_PACKAGE_kmod-qcom-ppe is not set' >> "$work/ppe.input"
+"$conf" --defconfig "$work/ppe.input" -w "$work/ppe.config" Config.in
+grep -Fxq 'CONFIG_PACKAGE_kmod-wireless-redox-ath12k=y' "$work/ppe.config"
+grep -Fxq 'CONFIG_PACKAGE_kmod-qcom-ppe=y' "$work/ppe.config"
+grep -Fxq 'CONFIG_PACKAGE_kmod-qcom-ppe=y' "$work/production-6g.config"
 grep -Fxq 'CONFIG_PACKAGE_wireless-dfs-store=y' "$work/production.config"
 grep -Fxq 'CONFIG_PACKAGE_wireless-dfs-store=y' "$work/production-6g.config"
 for profile in production production-6g; do

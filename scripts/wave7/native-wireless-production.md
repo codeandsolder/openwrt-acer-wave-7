@@ -9,6 +9,11 @@ nl80211, and QRTR SMD/MHI transports, without the legacy wireless family.
 CMAC is an explicit module package dependency: the crypto helper dynamically
 requests cmac(aes), while CCM, GCM, AES, ARC4 and CRC32 are built into the
 pinned Wave7 kernel. These provider prerequisites are checked before Kbuild.
+The original `kmod-qcom-ppe` package is a direct dependency, not just a
+board default: the native direct-switch owner imports its GPL EDMA provider
+API from the modular Ethernet driver. The five Rust objects and final
+unstripped linked composite must satisfy the 2048-byte stack limit before
+package stripping.
 The initial physical layout is two separate wiphys, not an MLO group.
 
 Build in a dedicated tree using the existing managed compiler client:

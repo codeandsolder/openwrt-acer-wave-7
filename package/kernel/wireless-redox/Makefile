@@ -63,7 +63,7 @@ endef
 define KernelPackage/wireless-redox-ath12k
   $(call KernelPackage/wireless-redox/Default)
   TITLE:=Native Rust Wave7 wireless driver
-  DEPENDS+=@TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native @!TARGET_MULTI_PROFILE +kmod-qrtr-smd +kmod-qrtr-mhi +kmod-crypto-cmac +wireless-regdb +wireless-dfs-store
+  DEPENDS+=@TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native @!TARGET_MULTI_PROFILE +kmod-qrtr-smd +kmod-qrtr-mhi +kmod-crypto-cmac +kmod-qcom-ppe +wireless-regdb +wireless-dfs-store
   KCONFIG:=CONFIG_WIRELESS_REDOX_REGDB_VERIFY=y CONFIG_FILE_LOCKING=y
   CONFLICTS+=kmod-wireless-redox-qualification
   FILES:=$(PKG_BUILD_DIR)/kernel/production/ath12k/wireless_ath12k_native.ko
@@ -107,9 +107,10 @@ define Build/Compile/Native
 	grep -Fxq 'CONFIG_FRAME_WARN=2048' "$(LINUX_DIR)/.config"
 	grep -Fxq 'CONFIG_WERROR=y' "$(LINUX_DIR)/.config"
 	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/kernel/production/ath12k" modules
-	$(PKG_BUILD_DIR)/kernel/probe/check-stack.sh 2048 \
-		$(foreach object,module wireless_ieee80211 wireless_mac80211 wireless_cfg80211 wireless_ath12k,"$(PKG_BUILD_DIR)/kernel/production/ath12k/$(object).o")
 	test -s "$(PKG_BUILD_DIR)/kernel/production/ath12k/wireless_ath12k_native.ko"
+	$(PKG_BUILD_DIR)/kernel/probe/check-stack.sh 2048 \
+		$(foreach object,module wireless_ieee80211 wireless_mac80211 wireless_cfg80211 wireless_ath12k,"$(PKG_BUILD_DIR)/kernel/production/ath12k/$(object).o") \
+		"$(PKG_BUILD_DIR)/kernel/production/ath12k/wireless_ath12k_native.ko"
 endef
 
 define Build/Compile/Diagnostic
