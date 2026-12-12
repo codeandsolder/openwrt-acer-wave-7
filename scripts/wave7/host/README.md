@@ -137,3 +137,181 @@ positive transmit power on two AP links, and wired peer reachability.
 crash-recovery acceptance test. Never start it without an independent
 management observer and a real client; always remove the matching arm token
 when aborting an experiment.
+
+## Qualifying a linked modular provider ABI
+
+Before using a newly built OpenWrt kernel as a provider for native
+wireless modules, verify the completed normal Kbuild directory:
+
+```sh
+uv run --offline --no-project python -B \
+  scripts/wave7/host/wmi-transport-lifetime/verify-kbuild-provider.py \
+  "$KERNEL_DIR" drivers/net/ethernet/qualcomm/ppe/qcom-ppe \
+  --require-gpl qcom_ppe_ds_vp_prepare
+```
+
+Supply every required unnamespaced GPL-only export using repeated
+`--require-gpl` options. The command compares the actual linked
+kernel's ARM64 export records with Module.symvers and flat boot
+image, the selected module's complete export policy with its
+exact Kbuild owner, and its vermagic with the actual linked common
+module object. The JSON receipt includes their SHA-256 identities.
+This is the kernel/provider admission step, not an installed-package
+closure or hardware acceptance test.
+
+## PPE Linux endpoint identity
+
+The direct-switch provider owns the physical-port and external VP
+namespace. With RTNL and the original WLAN group/VIF serialization
+held, bind each reserved VP to the registered netdevice using
+`qcom_ppe_ds_vp_bind_netdev()`. Its explicit netdevice-owner lease
+must belong to the same original provider and group, and its consumer
+must be the netdevice's parent. Partner links of an MLD can bind to
+the same netdevice through that original owner.
+
+`qcom_ppe_ds_resolve_netdev()` enumerates all matching original
+endpoints, including physical ports, rather than choosing an arbitrary
+link. Its generation, node, VDEV, incarnation and VP serial identify
+the original allocation; the snapshot is not a forwarding permission
+or a reference that remains valid after unlocking. An undersized
+output buffer is left untouched. Unregister withdraws the software
+binding, not the DMA or hardware ownership, and an old VP token cannot
+be rebound. The original owner cannot release its group while another
+node retains a binding to it.
+
+Exercise the actual provider implementation against the host fixture:
+
+```sh
+uv run --offline --no-project python -B \
+  scripts/wave7/host/edma-feature-init/test-ds-provider.py \
+  "$KERNEL_DIR/drivers/net/ethernet/qualcomm/ppe" "$TEST_OUTPUT"
+```
+
+This includes cross-node MLD ownership, enumeration and capacity,
+unregister, stale tokens, retained partner references and abandonment.
+For linked provider ABI admission, also require the unnamespaced
+GPL-only exports `qcom_ppe_ds_vp_bind_netdev` and
+`qcom_ppe_ds_resolve_netdev` when a native consumer uses them.
+
+For a Linux flowtable direction, `qcom_ppe_ds_resolve_flow_endpoints()`
+takes the original FLOW_CLS_REPLACE rule and flow block network
+namespace. It resolves the exact ingress ifindex using a tracked
+netdevice reference and the rule-owned egress redirect, with one
+provider lock for both endpoint sets. Both outputs remain untouched on
+failure, including when either capacity is too small. Count-only
+queries are supported independently on either side. The API does
+not acquire RTNL: doing so inside the flow block callback would
+invert the block lock against bind/unbind. It retains all MLD link
+candidates, does not interpret packet transformations, and does not
+grant forwarding authority. The caller must revalidate original
+identities and policy before any later hardware publication.
+
+The provider fixture also exercises namespace collisions, original
+redirect selection, both MLD directions, all-or-nothing capacity and
+reference lifetimes without RTNL. Require the GPL-only
+`qcom_ppe_ds_resolve_flow_endpoints` export when using this API.
+
+Endpoint binding does not activate a forwarding rule, change
+ordinary Ethernet traffic, select a wireless link or establish a
+hardware producer fence. Flow policy and CPU fallback must still be
+qualified independently before forwarding through a WLAN VP.
+
+## MPPE indirect flow command ownership
+
+Patch 0521 implements the IPQ5332 indirect table command engine, using the
+stock Wave7 SSDK command and result banks. The lookup payload at 0x2006b0
+is distinct from the key staging bank at 0x200614. IPv4 3/5-tuple rows are
+five/six words, and both IPv6 forms are nine words. Protocol field zero
+selects a 3-tuple; nonzero selects a 5-tuple.
+
+The provider mutex serializes both banks. Insertion accepts only inactive
+rows. A live provider-bound software ticket identifies every possibly
+published command, independently of the wrapping four-bit hardware tag.
+Recover with the original request and ticket, never by resubmitting a
+possibly executed command. A consumed completion is journaled before
+reading the lookup payload. A foreign or multiple completion quarantines
+the engine. The caller must retain policy and dependency ownership while
+the outcome is unresolved, including on a definite hardware rejection.
+
+No probe-time register operation, valid-bit enable, bulk flush or exported
+raw command interface is introduced. This engine is a building block for
+the policy owner, not a Linux flowtable or CPU-fallback implementation.
+
+Run the actual applied-source command and fault-injection fixture:
+
+```sh
+uv run --offline --no-project python -B \
+  scripts/wave7/host/edma-feature-init/test-flow-engine.py \
+  "$KERNEL/drivers/net/ethernet/qualcomm/ppe" "$OUTPUT/ppe-flow-engine"
+```
+
+The fixture is also included in the default source regressions.
+
+Patch 0522 adds the typed inactive-row encoder. Addresses are explicit
+host-order words, most significant first. The encoder validates tuple
+shape, resource index widths, protocol and mode-specific fields before
+writing the result. It covers the stock bridge, route, NAT, pass, drop
+and CPU-redirect encodings without assigning any host or next-hop
+resource or enabling a row. The golden fixture words were independently
+generated from APPE+MPPE reference bitfield unions and checked against
+the stock Wave7 packing routines, not generated by the encoder under test.
+
+Patch 0523 shares the original transaction owner between flow and host
+command pairs. Host commands use a separate staging/result address and
+a 13-bit entry index with result count starting at bit 18. The typed host
+encoder covers IPv4/IPv6 unicast and multicast, including source, group
+and VSI fields. The independent register model exercises the extra index
+bit without asserting physical table capacity. No second hardware command
+owner is introduced; pending publication in either table excludes all new
+commands until the original result is joined. Host dependencies still
+require an exact retained-resource owner, not simply a successful insert.
+
+Patch 0524 adds the original host dependency owner. The stock MPPE
+capacity is 768 base host slots, with widths/alignment 1, 2, 2 and 4 for
+IPv4, IPv6, IPv4 multicast and IPv6 multicast respectively. The owner
+verifies the direct table is empty before its first allocation after
+the provider reset; it neither flushes nor adopts foreign rows. One
+exact host key can be shared only if all documented row fields agree,
+and every new reference is verified by an indexed hardware readback.
+Original reference serials and reset generations prevent stale reuse.
+A rejected insertion is followed by a read-only scan of possible key
+positions; absence releases the provisional reservation, while possible
+unexpected publication preserves the original reference. Final release
+verifies and deletes the original row, with the original transaction
+journal used for delayed results and interrupted readbacks. Raw host
+commands are private to this owner.
+
+Host references must be retained by the future flow policy owner until
+the corresponding flow and producer effects have retired. These patches
+do not enable forwarding or establish a physical DMA fence.
+
+Patch 0526 extends the same indexed resource owner to the paired ingress
+and egress L3 interface tables and the eight MyMAC entries. Both halves
+use one interface index and one original masked transaction journal.
+Existing port and VSI attachments reserve their original interface and
+MAC slots; foreign valid MAC matches are not adopted or duplicated.
+MyMAC publication writes its address before setting valid and clears
+valid before restoration. Interface MAC bitmaps are derived from exact
+retained references, independent of input order or duplicate references.
+Next-hop acquisition requires an original L3 reference instead of a
+caller-supplied interface index. All dependent rows are revalidated
+through the bounded original dependency DAG before index projection.
+The owner does not create port/VSI attachments or activate any flow.
+
+Patch 0527 owns inactive flow rows and pins the exact original host,
+source L3 and next-hop dependencies. It derives table indices from live
+references, checks tuple/VPN identity and aligned MPPE slot spans, and
+verifies the original inactive row before projection or deletion.
+A rejected insertion is followed by a read-only candidate-key scan,
+including inactive entries. The original command journal retains uncertain
+publication and retirement; no raw command wrappers remain. Producer and
+endpoint policy ownership, auxiliary metadata and flow activation are
+separate integration work.
+
+Patch 0528 shares the masked register journal between indexed dependencies
+and inactive flow metadata. The original returned flow index owns the
+tree/cookie and WiFi QoS fields; stale flow-policer enable/ID bits are
+cleared for explicitly unpoliced flows. Capture, installation, verification
+and restoration retain the original flow and its pins until definitive
+retirement. Unowned bits are preserved; foreign owned bits quarantine the
+transaction. Policed flows require an original meter owner, not a numeric ID.

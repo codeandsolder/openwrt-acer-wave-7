@@ -150,6 +150,109 @@ extra: .asciz "unused"
         reject('missing namespace OTHER', variants, run, symvers, [(elf, binary), namespace])
 
 
+def test_provider():
+    """Compare actual ARM64 provider records, owner and required ABI."""
+    with tempfile.TemporaryDirectory() as work:
+        kernel = Path(work)
+        release = kernel/'include/config/kernel.release'
+        release.parent.mkdir(parents=True)
+        release.write_text('6.18.64\n')
+        owner = 'drivers/example/provider'
+        module = kernel/(owner+'.ko')
+        module.parent.mkdir(parents=True)
+        source = kernel/'provider.s'
+        original = r"""
+.section .text,"ax"
+.globl exported
+exported:
+ret
+.section __ksymtab_gpl,"a"
+.balign 4
+.long exported - .
+.long public - .
+.long empty - .
+.section __ksymtab,"a"
+.balign 4
+.long exported - .
+.long other - .
+.long ns - .
+.section __ksymtab_strings,"aMS",%progbits,1
+public: .asciz "exported"
+empty: .asciz ""
+other: .asciz "namespaced"
+ns: .asciz "TEST"
+.section .modinfo,"a"
+.asciz "name=provider"
+.asciz "vermagic=6.18.64 SMP"
+.asciz "license=GPL"
+"""
+        def assemble(text):
+            source.write_text(text)
+            subprocess.run(['llvm-mc', '-triple=aarch64', '-filetype=obj',
+                            '-o', module, source], check=True)
+
+        def common(version, extra=''):
+            source.write_text('.section .modinfo,"a"\n'
+                              f'.asciz "vermagic={version}"\n' + extra)
+            subprocess.run(['llvm-mc', '-triple=aarch64', '-filetype=obj',
+                            '-o', kernel/'.module-common.o', source], check=True)
+
+        common('6.18.64 SMP')
+        assemble(original)
+        symvers = kernel/'Module.symvers'
+        correct = (f'0x00000000\texported\t{owner}\tEXPORT_SYMBOL_GPL\n'
+                   f'0x00000000\tnamespaced\t{owner}\tEXPORT_SYMBOL\tTEST\n'
+                   '0x00000000\tunrelated\tother/provider\tEXPORT_SYMBOL\n')
+        symvers.write_text(correct)
+        verify = helpers['verify_module_provider']
+
+        def reject(reason, call_owner=owner, required=('exported',)):
+            try:
+                verify(symvers, kernel, call_owner, required)
+            except ValueError as exc:
+                assert reason in str(exc), exc
+            else:
+                raise AssertionError(f'accepted {reason}')
+
+        result = verify(symvers, kernel, owner, ['exported'])
+        assert result['all_exports'] == {'exported': (True, ''),
+                                         'namespaced': (False, 'TEST')}
+        assert result['qualified_gpl_exports'] == ['exported']
+        for stale in (correct.replace('EXPORT_SYMBOL_GPL', 'EXPORT_SYMBOL'),
+                      correct.replace('TEST', 'OTHER'),
+                      correct.replace(owner, 'different/provider'),
+                      correct + f'0x00000000\textra\t{owner}\tEXPORT_SYMBOL\n'):
+            symvers.write_text(stale)
+            reject('linked module exports differ from Module.symvers')
+        symvers.write_text(correct + correct.splitlines()[0] + '\n')
+        reject('duplicate')
+        symvers.write_text(correct)
+        reject('missing required provider exports', required=['missing'])
+        reject('unnamespaced GPL-only', required=['namespaced'])
+        reject('invalid Kbuild module owner', '../provider')
+        reject('invalid Kbuild module owner', owner+'.ko')
+        assemble(original.replace('name=provider', 'name=wrong'))
+        reject('wrong module identity')
+        assemble(original.replace('6.18.64 SMP', '6.18.63 SMP'))
+        reject('vermagic')
+        assemble(original.replace('6.18.64 SMP', '6.18.64 SMP mod_unload'))
+        reject('vermagic')
+        common('6.18.64 SMP modversions')
+        assemble(original.replace('6.18.64 SMP', '6.18.64 SMP modversions'))
+        reject('module CRC verification not supported')
+        common('6.18.64 SMP', '.asciz "vermagic=6.18.64 SMP"\n')
+        assemble(original)
+        reject('duplicate common vermagic')
+        common('6.18.64 SMP')
+        assemble(original.replace('.asciz "TEST"', '.asciz "FAIL"'))
+        reject('linked module exports differ from Module.symvers')
+        assemble(original)
+        saved = kernel/'original.ko'
+        module.rename(saved)
+        module.symlink_to(saved)
+        reject('missing regular Kbuild module')
+
+
 def test_exports():
     """Kernel export relocations survive local symbol stripping/renaming."""
     with tempfile.TemporaryDirectory() as work:
@@ -315,5 +418,6 @@ def test():
 
 if __name__=='__main__':
     test_linked_kernel()
+    test_provider()
     test_exports()
     test()
