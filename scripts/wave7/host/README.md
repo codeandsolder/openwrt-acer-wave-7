@@ -307,3 +307,11 @@ including inactive entries. The original command journal retains uncertain
 publication and retirement; no raw command wrappers remain. Producer and
 endpoint policy ownership, auxiliary metadata and flow activation are
 separate integration work.
+
+Patch 0528 shares the masked register journal between indexed dependencies
+and inactive flow metadata. The original returned flow index owns the
+tree/cookie and WiFi QoS fields; stale flow-policer enable/ID bits are
+cleared for explicitly unpoliced flows. Capture, installation, verification
+and restoration retain the original flow and its pins until definitive
+retirement. Unowned bits are preserved; foreign owned bits quarantine the
+transaction. Policed flows require an original meter owner, not a numeric ID.
