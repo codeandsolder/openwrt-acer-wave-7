@@ -67,7 +67,7 @@ endef
 # module identity; it cannot satisfy the production profile or guard.
 define KernelPackage/wireless-redox-ath12k/Common
   $(call KernelPackage/wireless-redox/Default)
-  DEPENDS+=@!TARGET_MULTI_PROFILE +kmod-qrtr-smd +kmod-qrtr-mhi +kmod-crypto-cmac +wireless-regdb +wireless-dfs-store
+  DEPENDS+=@!TARGET_MULTI_PROFILE +kmod-qrtr-smd +kmod-qrtr-mhi +kmod-crypto-cmac +kmod-qcom-ppe +wireless-regdb +wireless-dfs-store
   KCONFIG:=CONFIG_WIRELESS_REDOX_REGDB_VERIFY=y CONFIG_FILE_LOCKING=y
   CONFLICTS+=kmod-wireless-redox-qualification
 endef
@@ -141,7 +141,7 @@ define Build/Compile/Native
 	test -f "$(PKG_BUILD_DIR)/kernel/production/ath12k/Kbuild" && test -f "$(PKG_BUILD_DIR)/kernel/production/ath12k/module.rs"
 	grep -Fxq 'CONFIG_FRAME_WARN=2048' "$(LINUX_DIR)/.config"
 	grep -Fxq 'CONFIG_WERROR=y' "$(LINUX_DIR)/.config"
-	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/kernel/production/ath12k" $(if $(NATIVE_COLD_BOOT),WIRELESS_REDOX_COLD_BOOT=1) modules
+	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/kernel/production/ath12k" $(if $(NATIVE_COLD_BOOT),WIRELESS_REDOX_COLD_BOOT=1 WIRELESS_REDOX_LIVE_UMAC_RECOVERY=1) modules
 	$(PKG_BUILD_DIR)/kernel/probe/check-stack.sh 2048 \
 		$(foreach object,module wireless_ieee80211 wireless_mac80211 wireless_cfg80211 wireless_ath12k,"$(PKG_BUILD_DIR)/kernel/production/ath12k/$(object).o")
 	test -s "$(PKG_BUILD_DIR)/kernel/production/ath12k/$(NATIVE_MODULE).ko"
