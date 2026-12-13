@@ -7,7 +7,7 @@ Separate restart authority from first activation.
 diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
 --- a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
 +++ b/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
-@@ -375,6 +375,8 @@
+@@ -387,6 +387,8 @@
  	bool running;
  	bool stopping;
  	bool retirement_cursors;
@@ -16,7 +16,7 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
  	u32 completion_cursor;
  	u32 tcl_head, tcl_tail;
  	u32 reo_head, reo_tail;
-@@ -911,7 +913,7 @@
+@@ -1015,7 +1017,7 @@
  }
  
  int qcom_ppe_ds_register(struct qcom_ppe_ds_lease *lease,
@@ -25,7 +25,7 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
  {
  	struct qcom_ppe_ds_indices initial;
  	u32 i, value;
-@@ -964,6 +966,8 @@
+@@ -1068,6 +1070,8 @@
  	lease->running = false;
  	lease->stopping = false;
  	lease->retirement_cursors = false;
@@ -34,7 +34,7 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
  	*indices = initial;
  out:
  	mutex_unlock(&edma_ds_provider_lock);
-@@ -988,7 +992,7 @@
+@@ -1092,7 +1096,7 @@
  	mutex_lock(&lease->lock);
  	mutex_lock(&edma_ds_provider_lock);
  	if (lease->detached || edma_ds_group_abandoned || !lease->registered ||
@@ -43,7 +43,7 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
  		goto out;
  	entries = lease->arrays[QCOM_PPE_DS_FILL].geometry.entries;
  	ret = edma_ds_read(lease, EDMA_REG_RXFILL_PROD_IDX(f), &prod);
-@@ -1041,7 +1045,7 @@
+@@ -1145,7 +1149,7 @@
  	mutex_lock(&lease->lock);
  	mutex_lock(&edma_ds_provider_lock);
  	if (lease->detached || edma_ds_group_abandoned || !lease->registered ||
@@ -52,7 +52,7 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
  		ret = -EBUSY;
  		goto out;
  	}
-@@ -1074,7 +1078,7 @@
+@@ -1178,7 +1182,7 @@
  	mutex_lock(&lease->lock);
  	mutex_lock(&edma_ds_provider_lock);
  	if (lease->detached || edma_ds_group_abandoned || !lease->registered ||
@@ -61,7 +61,7 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
  		ret = -EBUSY;
  		goto out;
  	}
-@@ -1113,7 +1117,9 @@
+@@ -1217,7 +1221,9 @@
  /* The original EDMA instance is intentionally poll-only. Interrupts are
   * never enabled by this interface, and no unrelated ring is stopped.
   */
@@ -72,7 +72,7 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
  {
  	const u32 *r = lease->resources.rings;
  	u32 rx = r[QCOM_PPE_DS_RXDESC], f = r[QCOM_PPE_DS_RXFILL];
-@@ -1123,9 +1129,25 @@
+@@ -1227,9 +1233,25 @@
  	mutex_lock(&lease->lock);
  	mutex_lock(&edma_ds_provider_lock);
  	if (lease->detached || edma_ds_group_abandoned || !lease->group_owned ||
@@ -99,7 +99,7 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
  	/* Latch exposure BEFORE the first write. Even a failed write may
  	 * start the engine; never run inactive rollback after this point.
  	 */
-@@ -1149,6 +1171,7 @@
+@@ -1253,6 +1275,7 @@
  	lease->running = true;
  	goto out;
  fault:
@@ -107,7 +107,7 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
  	lease->registered = false;
  	lease->running = false;
  out:
-@@ -1156,7 +1179,20 @@
+@@ -1260,7 +1283,20 @@
  	mutex_unlock(&lease->lock);
  	return ret;
  }
@@ -128,7 +128,7 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
  
  int qcom_ppe_ds_stop(struct qcom_ppe_ds_lease *lease)
  {
-@@ -1179,6 +1215,7 @@
+@@ -1283,6 +1319,7 @@
  		goto out;
  	lease->running = false;
  	lease->stopping = true;
@@ -136,7 +136,7 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
  	ret = 0;
  	if (!lease->exposed)
  		goto out;
-@@ -1358,7 +1395,7 @@
+@@ -1462,7 +1499,7 @@
  	mutex_lock(&lease->lock);
  	mutex_lock(&edma_ds_provider_lock);
  	if (lease->detached || edma_ds_group_abandoned || !lease->registered ||
@@ -145,7 +145,7 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
  		goto out;
  	ret = edma_ds_read(lease, EDMA_REG_TXCMPL_PROD_IDX(c), &prod);
  	if (ret)
-@@ -1416,52 +1453,263 @@
+@@ -1520,52 +1557,263 @@
  	lease->prepared = false;
  }
  
@@ -443,18 +443,18 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
  }
  
  /*
-@@ -1733,6 +1981,7 @@
+@@ -2097,6 +2345,7 @@
  		lease->running = false;
  		lease->stopping = false;
  		lease->retirement_cursors = false;
 +		lease->restart_ready = false;
+ 		if (release_group)
+ 			lease->group_owned = false;
  	}
- out:
- 	mutex_unlock(&edma_ds_provider_lock);
 diff --git a/include/linux/soc/qcom/ppe_ds.h b/include/linux/soc/qcom/ppe_ds.h
 --- a/include/linux/soc/qcom/ppe_ds.h
 +++ b/include/linux/soc/qcom/ppe_ds.h
-@@ -140,7 +140,7 @@
+@@ -167,7 +167,7 @@
   * A failed rollback is retained for unprepare to retry.
   */
  int qcom_ppe_ds_register(struct qcom_ppe_ds_lease *lease,
@@ -463,7 +463,7 @@ diff --git a/include/linux/soc/qcom/ppe_ds.h b/include/linux/soc/qcom/ppe_ds.h
  
  /*
   * Prepare one contiguous logical prefix in the original EDMA RXFILL ring.
-@@ -172,6 +172,24 @@
+@@ -199,6 +199,24 @@
   * WLAN owner must join its own producers and all callbacks independently.
   */
  int qcom_ppe_ds_stop_observed(struct qcom_ppe_ds_lease *lease);
