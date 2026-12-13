@@ -105,6 +105,13 @@ static int regmap_update_bits(struct regmap *map, u32 reg, u32 mask, u32 value)
 	assert(reg != EDMA_BASE_OFFSET + EDMA_REG_RXFILL_INT_MASK(1));
 	assert(reg != EDMA_BASE_OFFSET + EDMA_REG_RXDESC_INT_MASK(3));
 	assert(reg != EDMA_BASE_OFFSET + EDMA_REG_TX_INT_MASK(2));
+	/* Neither node may rewind a hardware-owned index. */
+	for (u32 n = 0; n < 2; n++) {
+		assert(reg != EDMA_BASE_OFFSET + EDMA_REG_RXFILL_CONS_IDX(1 + 4 * n));
+		assert(reg != EDMA_BASE_OFFSET + EDMA_REG_TXCMPL_PROD_IDX(2 + 4 * n));
+		assert(reg != EDMA_BASE_OFFSET + EDMA_REG_RXDESC_PROD_IDX(3 + 4 * n));
+		assert(reg != EDMA_BASE_OFFSET + EDMA_REG_TXDESC_CONS_IDX(4 + 4 * n));
+	}
 	unsigned i = writes++;
 	bool fail = (int)i == fail_write || (int)i == fail_restore;
 	if ((int)i != lost_write && (!fail || write_reaches_device))
@@ -763,6 +770,143 @@ static void shared_cursor_exchange(struct qcom_ppe_ds_lease *lease,
 	puts("EDMA shared cursor exchange: wrapped progress, bounded peer/caller advances and ambiguous pair publication passed");
 }
 
+
+static void recovery_setup(struct qcom_ppe_ds_lease *lease,
+			   const struct qcom_ppe_ds_counts *counts)
+{
+	exchange_setup(lease, counts);
+	/* Original engines still have pending descriptors across wrap. */
+	*reg(EDMA_REG_RXFILL_CONS_IDX(1)) = 0;
+	*reg(EDMA_REG_TXCMPL_PROD_IDX(2)) = 3;
+	observed_stop(lease);
+}
+
+static void retained_prefill(struct qcom_ppe_ds_lease *lease)
+{
+	u32 space, record[] = {0x200000, 2048U << 16, 0x23456, 0};
+	assert(!qcom_ppe_ds_refill_space(lease, 1, &space) && space == 1);
+	assert(!qcom_ppe_ds_stage_refill(lease, 0, record));
+	assert(!qcom_ppe_ds_publish_refill(lease, 1));
+}
+
+static void retained_cleanup(struct qcom_ppe_ds_lease *lease)
+{
+	/* Explicit bilateral fence supplied by the fixture. */
+	active_expected_registers();
+	assert(!qcom_ppe_ds_group_unprepare(lease));
+	assert_mmio_restored();
+	assert(!live && !maps_live && !pages_live);
+}
+
+static void retained_recovery(struct qcom_ppe_ds_lease *lease,
+			      const struct qcom_ppe_ds_counts *counts)
+{
+	struct qcom_ppe_ds_indices indices, untouched = {0xdead, 0xbeef, 0xcafe, 0xface};
+	struct qcom_ppe_ds_vp vp;
+	assert(!qcom_ppe_ds_group_hold(lease));
+	exchange_setup(lease, counts);
+	assert(!qcom_ppe_ds_vp_reserve(lease, 7, 1, &vp));
+	assert(!qcom_ppe_ds_vp_prepare(lease, &vp));
+	*reg(EDMA_REG_RXFILL_CONS_IDX(1)) = 0;
+	*reg(EDMA_REG_TXCMPL_PROD_IDX(2)) = 3;
+	observed_stop(lease);
+	struct edma_ds_change *journal = malloc(sizeof(lease->changes));
+	assert(journal);
+	memcpy(journal, lease->changes, sizeof(lease->changes));
+	unsigned before = writes;
+	assert(!qcom_ppe_ds_recover(lease, 17, &indices));
+	assert(indices.refill_producer == 0 && indices.completion_consumer == 3);
+	assert(indices.tcl_head == 1 && indices.reo_tail == 0);
+	assert(*reg(EDMA_REG_RXFILL_PROD_IDX(1)) == 0);
+	assert(*reg(EDMA_REG_TXCMPL_CONS_IDX(2)) == 3);
+	assert(*reg(EDMA_REG_RXDESC_CONS_IDX(3)) == 1);
+	assert(*reg(EDMA_REG_TXDESC_PROD_IDX(4)) == 0);
+	assert(writes - before == 4 && full_barriers == 2);
+	assert(!memcmp(journal, lease->changes, sizeof(lease->changes)));
+	assert(live == 4 && maps_live == 4 && pages_live == 2 && module_refs == 1);
+	assert(qcom_ppe_ds_group_unprepare(lease) == -EBUSY);
+	indices = untouched; before = writes;
+	assert(qcom_ppe_ds_recover(lease, 17, &indices) == -ESTALE);
+	assert(qcom_ppe_ds_recover(lease, 18, &indices) == -EBUSY);
+	assert(qcom_ppe_ds_restart(lease, 17) == -EBUSY);
+	assert(!memcmp(&indices, &untouched, sizeof(indices)) && writes == before);
+	retained_prefill(lease);
+	before = writes;
+	assert(qcom_ppe_ds_start(lease) == -EBUSY);
+	assert(qcom_ppe_ds_restart(lease, 16) == -ESTALE);
+	assert(writes == before);
+	assert(!qcom_ppe_ds_restart(lease, 17));
+	assert(*reg(EDMA_REG_RXFILL_PROD_IDX(1)) == 1);
+	assert(*reg(EDMA_REG_RXFILL_RING_EN(1)) == 1);
+	assert(*reg(EDMA_REG_RXDESC_CTRL(3)) == 1);
+	assert(*reg(EDMA_REG_TXDESC_CTRL(4)) == 1);
+	assert(qcom_ppe_ds_restart(lease, 17) == -EBUSY);
+	u32 words[4] = {0xdead, 0xbeef, 0xcafe, 0xface};
+	assert(!qcom_ppe_ds_next_completion(lease, words)); /* old completions discarded */
+	assert(words[0] == 0xdead && words[3] == 0xface);
+	/* Another recovery on exactly the same allocations and VP token. */
+	*reg(EDMA_REG_RXFILL_CONS_IDX(1)) = 1;
+	*reg(EDMA_REG_RXDESC_PROD_IDX(3)) = 2;
+	*reg(EDMA_REG_RXDESC_DISABLE_DONE(3)) = 0;
+	*reg(EDMA_REG_RXFILL_DISABLE_DONE(1)) = 0;
+	observed_stop(lease);
+	assert(!qcom_ppe_ds_recover(lease, 18, &indices));
+	assert(indices.refill_producer == 1 && indices.tcl_head == 2);
+	assert(!memcmp(journal, lease->changes, sizeof(lease->changes)));
+	assert(!qcom_ppe_ds_vp_release(lease, &vp));
+	retained_cleanup(lease);
+	free(journal);
+
+	/* Local stop readback and original registration are mandatory.
+	 * Failure never changes the output or frees retained owners. */
+	for (unsigned mode = 0; mode < 4; mode++) {
+		recovery_setup(lease, counts);
+		u32 *fault = mode == 0 ? reg(EDMA_REG_RXFILL_DISABLE_DONE(1)) :
+			mode == 1 ? reg(EDMA_REG_RXDESC_INT_MASK(3)) :
+			mode == 2 ? reg(EDMA_REG_RXFILL_BA(1)) :
+			reg(EDMA_REG_TXDESC_CONS_IDX(4));
+		u32 saved = *fault;
+		*fault = mode == 0 ? 0 : mode == 3 ? counts->reo : saved ^ 1;
+		before = writes; indices = untouched;
+		assert(qcom_ppe_ds_recover(lease, 1, &indices) == (mode == 0 ? -EBUSY : -EIO));
+		assert(writes == before && !memcmp(&indices, &untouched, sizeof(indices)));
+		assert(live == 4 && maps_live == 4);
+		*fault = saved;
+		assert(qcom_ppe_ds_recover(lease, 2, &indices) == -EBUSY);
+		retained_cleanup(lease);
+	}
+	/* Every ambiguous host cursor write must latch failure, regardless
+	 * of whether the write reached the original device. */
+	for (unsigned i = 0; i < 4; i++) {
+		for (unsigned mode = 0; mode < 3; mode++) {
+			recovery_setup(lease, counts);
+			before = writes; indices = untouched;
+			if (mode < 2) { fail_write = writes + i; write_reaches_device = mode; }
+			else lost_write = writes + i;
+			assert(qcom_ppe_ds_recover(lease, 1, &indices) == -EIO);
+			assert(writes == before + i + 1);
+			assert(!memcmp(&indices, &untouched, sizeof(indices)));
+			assert(live == 4 && maps_live == 4);
+			assert(qcom_ppe_ds_recover(lease, 2, &indices) == -EBUSY);
+			assert(qcom_ppe_ds_restart(lease, 1) == -EBUSY);
+			fail_write = lost_write = -1;
+			retained_cleanup(lease);
+		}
+	}
+	/* A peer that moves while restart authority is held invalidates it,
+	 * even after a valid new RXFILL prefix has been published. */
+	recovery_setup(lease, counts);
+	assert(!qcom_ppe_ds_recover(lease, 1, &indices));
+	retained_prefill(lease);
+	*reg(EDMA_REG_TXCMPL_PROD_IDX(2)) = 4;
+	before = writes;
+	assert(qcom_ppe_ds_restart(lease, 1) == -EIO && writes == before);
+	assert(qcom_ppe_ds_restart(lease, 1) == -EBUSY);
+	retained_cleanup(lease);
+	assert(!qcom_ppe_ds_group_release(lease));
+	puts("EDMA retained recovery: exact nonzero indices, original mappings/journal/VP, repeated recovery, preflight and ambiguous writes passed");
+}
+
 static void vp_reservations(struct qcom_ppe_ds_lease *lease,
 			    struct qcom_ppe_ds_lease *other)
 {
@@ -990,6 +1134,7 @@ int main(void)
 	prefill(lease, &counts);
 	active_ring_lifecycle(lease, &counts);
 	shared_cursor_exchange(lease, &counts);
+	retained_recovery(lease, &counts);
 	vp_reservations(lease, other);
 	simultaneous_vp_queues(lease, other, &counts);
 	/* Group hold joins original provider and DMA lifetime before exposure. */
