@@ -23,6 +23,7 @@ done
 uv run --offline --no-project python -B ../bridge-flowtable/check-source-inventory.py selftest
 uv run --offline --no-project python -B bridge-load-witness.py selftest
 bash ../secondary-ap/test-stage.sh
+uv run --offline --no-project python -B ../tests/test-wave7-recovery-irqs.py
 bash "$root/.github/workflows/scripts/test-wave7-apk-dependencies.sh"
 bash "$root/.github/workflows/scripts/test-wave7-rust-cache.sh"
 sh "$root/.github/workflows/scripts/test-wave7-native-radio-boot.sh"

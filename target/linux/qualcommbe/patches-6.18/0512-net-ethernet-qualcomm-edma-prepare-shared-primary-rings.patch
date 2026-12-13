@@ -1,0 +1,236 @@
+Subject: [PATCH] net: ethernet: qualcomm: prepare real shared primary rings
+
+Allocate both shared primary rings from ordinary RAM, map them without
+bouncing in each original DMA domain, and prepare all six arrays as a
+single transaction. No hardware exposure or activation.
+
+---
+--- a/include/linux/soc/qcom/ppe_ds.h
++++ b/include/linux/soc/qcom/ppe_ds.h
+@@ -47,8 +47,16 @@
+ 	u32 entries;
+ };
+ 
+-struct qcom_ppe_ds_local_rings {
++enum qcom_ppe_ds_shared_id {
++	QCOM_PPE_DS_REO_TO_PPE,
++	QCOM_PPE_DS_PPE_TO_TCL,
++	QCOM_PPE_DS_SHARED_COUNT,
++};
++
++struct qcom_ppe_ds_rings {
+ 	struct qcom_ppe_ds_dma_array arrays[QCOM_PPE_DS_ARRAY_COUNT];
++	/* Each address is valid in both original DMA domains. */
++	struct qcom_ppe_ds_dma_array shared[QCOM_PPE_DS_SHARED_COUNT];
+ };
+ 
+ /*
+@@ -67,15 +75,17 @@
+ struct device *qcom_ppe_ds_dma_device(const struct qcom_ppe_ds_lease *lease);
+ 
+ /*
+- * Allocate all four original EDMA-local arrays transactionally using the
+- * actual supplier DMA device. No register is written and no IRQ enabled.
++ * Allocate all four EDMA-local arrays and both shared primary rings
++ * transactionally. Both primary mappings name the same original RAM and
++ * have equal device addresses; no CPU accesses while mapped.
++ * No register is written and no IRQ enabled.
+  * Output changes only on success. A lease holds at most one prepared set.
+  * Consumers serialize uses of its returned DMA addresses with unprepare.
+- * These private arrays are not yet registered with either hardware engine.
++ * These arrays are not yet registered with either hardware engine.
+  */
+ int qcom_ppe_ds_prepare(struct qcom_ppe_ds_lease *lease,
+ 		      const struct qcom_ppe_ds_counts *counts,
+-		      struct qcom_ppe_ds_local_rings *rings);
++		      struct qcom_ppe_ds_rings *rings);
+ 
+ /* Release never-exposed arrays; retains the exclusive node reservation. */
+ void qcom_ppe_ds_unprepare(struct qcom_ppe_ds_lease *lease);
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
+@@ -5,6 +5,7 @@
+ #include <linux/errno.h>
+ #include <linux/log2.h>
+ #include <linux/module.h>
++#include <linux/mm.h>
+ #include <linux/mutex.h>
+ #include <linux/slab.h>
+ #include <linux/soc/qcom/ppe_ds.h>
+@@ -305,13 +306,23 @@
+ 	void *cpu;
+ };
+ 
++struct edma_ds_shared {
++	struct qcom_ppe_ds_dma_array geometry;
++	struct page *page;
++	dma_addr_t consumer_address;
++	bool supplier_mapped;
++	bool consumer_mapped;
++};
++
+ struct qcom_ppe_ds_lease {
++	struct device *consumer;
+ 	struct device *supplier;
+ 	struct edma_context *context;
+ 	u32 node;
+ 	struct qcom_ppe_ds_resources resources;
+ 	struct mutex lock;
+ 	struct edma_ds_array arrays[QCOM_PPE_DS_ARRAY_COUNT];
++	struct edma_ds_shared shared[QCOM_PPE_DS_SHARED_COUNT];
+ 	bool prepared;
+ };
+ 
+@@ -390,11 +401,10 @@
+ 	return 0;
+ }
+ 
+-static bool edma_ds_array_extent(const struct edma_ds_array *array, u32 index)
+-{
+-	u32 align = index >= QCOM_PPE_DS_RX_PREHEADER ? 64 : 16;
+-	u64 address = array->geometry.address;
+-	u32 bytes = array->geometry.bytes;
++static bool edma_ds_dma_extent(const struct qcom_ppe_ds_dma_array *array, u32 align)
++{
++	u64 address = array->address;
++	u32 bytes = array->bytes;
+ 
+ 	/* All EDMA array base registers on the qualified platform are 32-bit.
+ 	 * Do not change the DMA mask used by the ordinary Ethernet datapath.
+@@ -438,7 +448,8 @@
+ 			ret = -ENOMEM;
+ 			goto fail;
+ 		}
+-		if (!edma_ds_array_extent(array, i)) {
++		if (!edma_ds_dma_extent(&array->geometry,
++					i >= QCOM_PPE_DS_RX_PREHEADER ? 64 : 16)) {
+ 			ret = -ERANGE;
+ 			goto fail;
+ 		}
+@@ -451,10 +462,87 @@
+ 	return ret;
+ }
+ 
++static void edma_ds_free_shared(struct qcom_ppe_ds_lease *lease,
++				struct edma_ds_shared *shared)
++{
++	u32 i;
++
++	for (i = QCOM_PPE_DS_SHARED_COUNT; i-- > 0;) {
++		struct edma_ds_shared *ring = &shared[i];
++		u32 bytes = ring->geometry.bytes;
++
++		if (ring->consumer_mapped)
++			dma_unmap_page(lease->consumer, ring->consumer_address,
++				       bytes, DMA_BIDIRECTIONAL);
++		if (ring->supplier_mapped)
++			dma_unmap_page(lease->supplier, ring->geometry.address,
++				       bytes, DMA_BIDIRECTIONAL);
++		if (ring->page)
++			__free_pages(ring->page, get_order(bytes));
++	}
++	memset(shared, 0, sizeof(*shared) * QCOM_PPE_DS_SHARED_COUNT);
++}
++
++static int edma_ds_alloc_shared(struct qcom_ppe_ds_lease *lease,
++				const struct qcom_ppe_ds_counts *counts,
++				struct edma_ds_shared *shared)
++{
++	const u32 entries[] = { counts->reo, counts->tcl };
++	const u32 strides[] = { sizeof(struct edma_txdesc_pri),
++				sizeof(struct edma_rxdesc_pri) };
++	u32 i;
++	int ret;
++
++	/* Counts have already been validated by edma_ds_array_geometry(). */
++	for (i = 0; i < QCOM_PPE_DS_SHARED_COUNT; i++) {
++		struct edma_ds_shared *ring = &shared[i];
++		u32 bytes = entries[i] * strides[i];
++
++		ring->geometry.entries = entries[i];
++		ring->geometry.bytes = bytes;
++		/* Ordinary zeroed RAM, not an alias of a coherent allocation. */
++		ring->page = alloc_pages(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO,
++					 get_order(bytes));
++		if (!ring->page) {
++			ret = -ENOMEM;
++			goto fail;
++		}
++		ring->geometry.address = dma_map_page_no_bounce(lease->supplier,
++					 ring->page, 0, bytes, DMA_BIDIRECTIONAL);
++		if (dma_mapping_error(lease->supplier, ring->geometry.address)) {
++			ret = -EIO;
++			goto fail;
++		}
++		ring->supplier_mapped = true;
++		if (!edma_ds_dma_extent(&ring->geometry, 64)) {
++			ret = -ERANGE;
++			goto fail;
++		}
++		ring->consumer_address = dma_map_page_no_bounce(lease->consumer,
++					 ring->page, 0, bytes, DMA_BIDIRECTIONAL);
++		if (dma_mapping_error(lease->consumer, ring->consumer_address)) {
++			ret = -EIO;
++			goto fail;
++		}
++		ring->consumer_mapped = true;
++		/* The qualified direct-switch ABI uses common 32-bit addresses. */
++		if (ring->consumer_address != ring->geometry.address) {
++			ret = -EXDEV;
++			goto fail;
++		}
++	}
++	return 0;
++
++fail:
++	edma_ds_free_shared(lease, shared);
++	return ret;
++}
++
+ void qcom_ppe_ds_unprepare(struct qcom_ppe_ds_lease *lease)
+ {
+ 	mutex_lock(&lease->lock);
+ 	/* There is deliberately no hardware publication API yet. */
++	edma_ds_free_shared(lease, lease->shared);
+ 	edma_ds_free_arrays(lease->supplier, lease->arrays);
+ 	lease->prepared = false;
+ 	mutex_unlock(&lease->lock);
+@@ -521,6 +609,7 @@
+ 	}
+ 
+ 	resources = &ctx->ds_layout.nodes[node];
++	lease->consumer = consumer;
+ 	lease->supplier = get_device(supplier);
+ 	lease->context = ctx;
+ 	lease->node = node;
+@@ -559,9 +648,10 @@
+ 
+ int qcom_ppe_ds_prepare(struct qcom_ppe_ds_lease *lease,
+ 		      const struct qcom_ppe_ds_counts *counts,
+-		      struct qcom_ppe_ds_local_rings *rings)
++		      struct qcom_ppe_ds_rings *rings)
+ {
+ 	struct edma_ds_array arrays[QCOM_PPE_DS_ARRAY_COUNT] = {};
++	struct edma_ds_shared shared[QCOM_PPE_DS_SHARED_COUNT] = {};
+ 	u32 i;
+ 	int ret;
+ 
+@@ -577,9 +667,18 @@
+ 	if (ret)
+ 		goto out;
+ 
++	ret = edma_ds_alloc_shared(lease, counts, shared);
++	if (ret) {
++		edma_ds_free_arrays(lease->supplier, arrays);
++		goto out;
++	}
++
+ 	memcpy(lease->arrays, arrays, sizeof(arrays));
++	memcpy(lease->shared, shared, sizeof(shared));
+ 	for (i = 0; i < QCOM_PPE_DS_ARRAY_COUNT; i++)
+ 		rings->arrays[i] = arrays[i].geometry;
++	for (i = 0; i < QCOM_PPE_DS_SHARED_COUNT; i++)
++		rings->shared[i] = shared[i].geometry;
+ 	lease->prepared = true;
+ out:
+ 	mutex_unlock(&lease->lock);

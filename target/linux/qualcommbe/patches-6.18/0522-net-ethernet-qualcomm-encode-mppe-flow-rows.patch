@@ -1,0 +1,222 @@
+Subject: [PATCH] net: ethernet: qualcomm: encode inactive MPPE flow rows
+
+Encode all stock tuple formats from explicit hardware fields. Reject
+nonrepresentable input without changing the caller output. Keep resource
+allocation and activation in the future original policy owner.
+
+---
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
+@@ -41,6 +41,75 @@
+ 	u16 index;
+ 	u32 row[PPE_FLOW_ROW_WORDS];
+ };
++
++/* Hardware encoding only. All indices must belong to retained resources. */
++enum ppe_flow_forwarding {
++	PPE_FLOW_FORWARD = 0,
++	PPE_FLOW_SNAT,
++	PPE_FLOW_DNAT,
++	PPE_FLOW_ROUTE,
++	PPE_FLOW_BRIDGE,
++	PPE_FLOW_DROP,
++	PPE_FLOW_REDIRECT_CPU,
++};
++
++enum ppe_flow_protocol {
++	PPE_FLOW_OTHER = 0,
++	PPE_FLOW_TCP,
++	PPE_FLOW_UDP,
++	PPE_FLOW_UDPLITE,
++};
++
++struct ppe_flow_fields {
++	enum ppe_flow_shape shape;
++	enum ppe_flow_protocol protocol;
++	enum ppe_flow_forwarding forwarding;
++	/* Most significant host-order word first; IPv4 uses word zero. */
++	u32 address[4];
++	u16 host_index;
++	u8 source_l3;
++	bool host_index_type;
++	bool source_l3_valid;
++	u8 age;
++	u8 ip_protocol; /* Three-tuple only. */
++	u16 source_port;
++	u16 destination_port;
++	union {
++		struct {
++			u16 next_hop;
++			u16 translated_port; /* IPv4 five-tuple only. */
++		} nat;
++		struct {
++			u16 next_hop;
++			u8 port;
++			bool port_valid;
++		} route;
++		struct {
++			u16 next_hop;
++			u8 port;
++			bool next_hop_valid;
++			bool vlan_format_valid;
++			bool svlan;
++			bool cvlan;
++		} bridge;
++	} action;
++	bool deaccelerate;
++	bool copy_cpu;
++	bool syn_toggle;
++	u8 priority;
++	u8 service_code;
++	u8 vpn;
++	u16 pmtu;
++	bool pmtu_l3;
++};
++
++/*
++ * Encode an inactive hash insertion from explicit hardware fields.
++ * No host/next-hop allocation or policy admission is implied. Invalid
++ * fields leave the request untouched, rather than silently truncating.
++ */
++int ppe_flow_encode(const struct ppe_flow_fields *fields,
++		    struct ppe_flow_request *request);
+ 
+ struct ppe_flow_reply {
+ 	u16 index;
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c
+@@ -346,3 +346,132 @@
+ 	mutex_unlock(&engine->lock);
+ 	return ret;
+ }
++
++/* Common action word, including the MPPE bridge next-hop extension. */
++static int ppe_flow_encode_action(const struct ppe_flow_fields *f, u32 *word)
++{
++	u32 value = 0;
++
++	switch (f->forwarding) {
++	case PPE_FLOW_FORWARD:
++	case PPE_FLOW_DROP:
++	case PPE_FLOW_REDIRECT_CPU:
++		break;
++	case PPE_FLOW_SNAT:
++	case PPE_FLOW_DNAT:
++		if (f->action.nat.next_hop > 0xfff)
++			return -ERANGE;
++		value = f->action.nat.next_hop;
++		if (f->shape == PPE_FLOW_IPV4_5TUPLE)
++			value |= (u32)f->action.nat.translated_port << 12;
++		else if (f->action.nat.translated_port)
++			return -EINVAL;
++		break;
++	case PPE_FLOW_ROUTE:
++		if (f->action.route.next_hop > 0xfff)
++			return -ERANGE;
++		if (!f->action.route.port_valid && f->action.route.port)
++			return -EINVAL;
++		value = f->action.route.next_hop |
++			(u32)f->action.route.port_valid << 12 |
++			(u32)f->action.route.port << 13;
++		break;
++	case PPE_FLOW_BRIDGE:
++		if (f->action.bridge.next_hop > 0xfff)
++			return -ERANGE;
++		if ((!f->action.bridge.next_hop_valid && f->action.bridge.next_hop) ||
++		    (!f->action.bridge.vlan_format_valid &&
++		     (f->action.bridge.svlan || f->action.bridge.cvlan)))
++			return -EINVAL;
++		value = f->action.bridge.port |
++			(u32)f->action.bridge.vlan_format_valid << 8 |
++			(u32)f->action.bridge.svlan << 9 |
++			(u32)f->action.bridge.cvlan << 10 |
++			(u32)f->action.bridge.next_hop_valid << 11 |
++			(u32)f->action.bridge.next_hop << 12;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	*word = value | (u32)f->deaccelerate << 28 |
++		(u32)f->copy_cpu << 29 | (u32)f->syn_toggle << 30 |
++		(u32)(f->priority & 1) << 31;
++	return 0;
++}
++
++int ppe_flow_encode(const struct ppe_flow_fields *f,
++		    struct ppe_flow_request *request)
++{
++	struct ppe_flow_request encoded = {
++		.operation = PPE_FLOW_INSERT,
++		.address = PPE_FLOW_BY_KEY,
++	};
++	bool ipv6, three;
++	u32 metadata;
++	int ret;
++
++	if (!f || !request || !ppe_flow_words(f->shape))
++		return -EINVAL;
++	ipv6 = f->shape == PPE_FLOW_IPV6_3TUPLE ||
++	       f->shape == PPE_FLOW_IPV6_5TUPLE;
++	three = f->shape == PPE_FLOW_IPV4_3TUPLE ||
++		f->shape == PPE_FLOW_IPV6_3TUPLE;
++	if (f->host_index > 0x1fff || f->age > 3 || f->priority > 31 ||
++	    f->pmtu > 0x3fff)
++		return -ERANGE;
++	if (f->protocol < PPE_FLOW_OTHER || f->protocol > PPE_FLOW_UDPLITE ||
++	    (three && f->protocol != PPE_FLOW_OTHER) ||
++	    (!three && f->protocol == PPE_FLOW_OTHER) ||
++	    (three && (f->source_port || f->destination_port)) ||
++	    (!three && f->ip_protocol) ||
++	    (!f->source_l3_valid && f->source_l3) ||
++	    (!ipv6 && (f->address[1] || f->address[2] || f->address[3])))
++		return -EINVAL;
++
++	ret = ppe_flow_encode_action(f, &encoded.row[1]);
++	if (ret)
++		return ret;
++
++	encoded.shape = f->shape;
++	encoded.row[0] = (u32)ipv6 << 1 | (u32)f->host_index_type << 2 |
++			 (u32)f->host_index << 3 | (u32)f->protocol << 16 |
++			 (u32)f->age << 18 | (u32)f->source_l3_valid << 20 |
++			 (u32)f->source_l3 << 21 | (u32)f->forwarding << 29;
++	encoded.row[2] = (f->priority >> 1) | (u32)f->service_code << 4;
++	metadata = f->vpn | (u32)f->pmtu_l3 << 8 | (u32)f->pmtu << 9;
++
++	/* The IPv6 layout puts VPN/PMTU before its tuple and address.
++	 * The IPv4 layout puts them after the address and tuple instead.
++	 */
++	if (ipv6) {
++		encoded.row[2] |= metadata << 12;
++		encoded.row[3] = metadata >> 20;
++		encoded.row[4] = f->address[3] << 12;
++		encoded.row[5] = f->address[3] >> 20 | f->address[2] << 12;
++		encoded.row[6] = f->address[2] >> 20 | f->address[1] << 12;
++		encoded.row[7] = f->address[1] >> 20 | f->address[0] << 12;
++		encoded.row[8] = f->address[0] >> 20;
++	} else {
++		encoded.row[2] |= f->address[0] << 12;
++		encoded.row[3] = f->address[0] >> 20;
++		if (three) {
++			encoded.row[3] |= metadata << 20;
++			encoded.row[4] = metadata >> 12;
++		} else {
++			encoded.row[4] = metadata << 12;
++			encoded.row[5] = metadata >> 20;
++		}
++	}
++
++	if (three) {
++		encoded.row[3] |= (u32)f->ip_protocol << 12;
++	} else {
++		encoded.row[3] |= (u32)f->source_port << 12 |
++				  (u32)f->destination_port << 28;
++		encoded.row[4] |= f->destination_port >> 4;
++	}
++
++	*request = encoded;
++	return 0;
++}

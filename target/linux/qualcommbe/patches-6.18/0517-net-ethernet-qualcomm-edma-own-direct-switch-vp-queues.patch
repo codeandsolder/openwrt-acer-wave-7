@@ -1,0 +1,352 @@
+Subject: net: ethernet: qualcomm: own direct-switch VP queue mappings
+
+Assign each leased node its own output queue profile outside the physical
+port and host RSS namespace. Journal priority and hash offsets and every
+destination-port source-profile row before writing. Retain the VP token
+until exact restoration succeeds after the caller fences its route.
+The provider does not enable forwarding or modify CPU/service-code rows.
+
+--- a/include/linux/soc/qcom/ppe_ds.h
++++ b/include/linux/soc/qcom/ppe_ds.h
+@@ -203,6 +203,16 @@
+ int qcom_ppe_ds_vp_reserve(struct qcom_ppe_ds_lease *lease, u32 vdev,
+ 			   u64 incarnation, struct qcom_ppe_ds_vp *vp);
+ /*
++ * Prepare the original VP's unicast destination queue mapping using
++ * the registered node's exclusive queue profile. The exact route must
++ * be closed in both directions before calling, and remain closed until
++ * separate bridge/peer admission. No VSI, FDB or forwarding enable
++ * operation occurs. An ambiguous failure retains the original journal
++ * and token until release; do not activate the route.
++ */
++int qcom_ppe_ds_vp_prepare(struct qcom_ppe_ds_lease *lease,
++			   const struct qcom_ppe_ds_vp *vp);
++/*
+  * Return the exact reservation after the caller joins the actual route
+  * fence and restores its local WLAN registers. No active external
+  * forwarding configuration is permitted by this reservation API.
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
+@@ -305,6 +305,16 @@
+ #define EDMA_DS_VP_FIRST 64
+ #define EDMA_DS_VP_COUNT 256
+ #define EDMA_DS_VPS_PER_NODE 32
++/* The native PPE driver assigns physical-port profiles by port number,
++ * and EDMA host RSS changes profile 0 only. Reserve the upper four
++ * output profiles for the original direct-switch node namespace.
++ * These are native allocation policy, not inherited stock profile IDs.
++ */
++#define EDMA_DS_PROFILE_COUNT (PPE_UCAST_PRIORITY_MAP_TBL_ENTRIES / PPE_QUEUE_INTERNAL_PRI_NUM)
++#define EDMA_DS_PROFILE_FIRST (EDMA_DS_PROFILE_COUNT - EDMA_DS_MAX_NODES)
++#define EDMA_DS_SOURCE_PROFILES (PPE_QUEUE_BASE_CPU_CODE / EDMA_DS_VP_COUNT)
++#define EDMA_DS_QUEUE_FIELDS (PPE_UCAST_QUEUE_MAP_TBL_QUEUE_ID | PPE_UCAST_QUEUE_MAP_TBL_PROFILE_ID)
++
+ /* An abandoned group can have live DMA in the common EDMA domain.
+  * Its module reference keeps this quarantine across supplier reprobe.
+  */
+@@ -328,13 +338,24 @@
+  * Storage lives in the lease, never on a kernel stack.
+  */
+ #define EDMA_DS_REG_MAX (24 + DIV_ROUND_UP(PPE_QUEUE_ID_MAX, 4) + \
+-			 DIV_ROUND_UP(PPE_QUEUE_ID_MAX, 32))
++			 DIV_ROUND_UP(PPE_QUEUE_ID_MAX, 32) + \
++			 PPE_QUEUE_INTERNAL_PRI_NUM + PPE_QUEUE_HASH_NUM)
+ #define EDMA_DS_QID2RID(q) (0xb9000 + 4 * (q))
+ 
+ struct edma_ds_change {
+ 	u32 reg, mask, value, old;
+ };
+ 
++/* A token remains reserved until every original queue-table field has
++ * been restored. Journal ambiguous writes before publication.
++ */
++struct edma_ds_vp_slot {
++	struct qcom_ppe_ds_vp token;
++	u32 old[EDMA_DS_SOURCE_PROFILES];
++	u32 dirty;
++	bool ready;
++};
++
+ struct qcom_ppe_ds_lease {
+ 	struct device *consumer;
+ 	struct device *supplier;
+@@ -364,7 +385,7 @@
+ 	u32 refill_staged;
+ 	struct edma_ds_change changes[EDMA_DS_REG_MAX];
+ 	/* Protected by the provider lock, including scans of other nodes. */
+-	struct qcom_ppe_ds_vp vps[EDMA_DS_VPS_PER_NODE];
++	struct edma_ds_vp_slot vps[EDMA_DS_VPS_PER_NODE];
+ };
+ 
+ void edma_ds_publish(struct edma_context *ctx)
+@@ -675,6 +696,45 @@
+ /* No enable or disable command is written here. A fresh registration
+  * owns exactly the inactive rings admitted during original PPE probe.
+  */
++static u32 edma_ds_profile(const struct qcom_ppe_ds_lease *lease)
++{
++	return EDMA_DS_PROFILE_FIRST + lease->node;
++}
++
++/* The priority and RSS offset tables are shared by all VPs assigned to
++ * this node, never by ordinary ports or a second node. Program the
++ * entire profile before the first VP can name it. Zero every hash
++ * offset, and clamp priorities to the original leased queue extent.
++ */
++static int edma_ds_profile_plan(struct qcom_ppe_ds_lease *lease)
++{
++	const struct qcom_ppe_ds_resources *r = &lease->resources;
++	u32 profile = edma_ds_profile(lease), i, reg;
++	int ret;
++
++	if (lease->context->ppe_dev->num_ports > EDMA_DS_PROFILE_FIRST ||
++	    profile >= EDMA_DS_PROFILE_COUNT ||
++	    r->queue_start > U8_MAX || !r->queue_count ||
++	    r->queue_count - 1 > U8_MAX - r->queue_start)
++		return -EINVAL;
++	for (i = 0; i < PPE_QUEUE_INTERNAL_PRI_NUM; i++) {
++		reg = PPE_UCAST_PRIORITY_MAP_TBL_ADDR + PPE_UCAST_PRIORITY_MAP_TBL_INC *
++		      (profile * PPE_QUEUE_INTERNAL_PRI_NUM + i);
++		ret = edma_ds_change(lease, reg, PPE_UCAST_PRIORITY_MAP_TBL_CLASS,
++				     min(i, r->queue_count - 1));
++		if (ret)
++			return ret;
++	}
++	for (i = 0; i < PPE_QUEUE_HASH_NUM; i++) {
++		reg = PPE_UCAST_HASH_MAP_TBL_ADDR + PPE_UCAST_HASH_MAP_TBL_INC *
++		      (profile * PPE_QUEUE_HASH_NUM + i);
++		ret = edma_ds_change(lease, reg, PPE_UCAST_HASH_MAP_TBL_HASH, 0);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
+ static int edma_ds_plan(struct qcom_ppe_ds_lease *lease,
+ 		       struct qcom_ppe_ds_indices *indices)
+ {
+@@ -801,7 +861,7 @@
+ 		if (ret)
+ 			return ret;
+ 	}
+-	return 0;
++	return edma_ds_profile_plan(lease);
+ }
+ 
+ static int edma_ds_write_checked(struct qcom_ppe_ds_lease *lease,
+@@ -1402,7 +1462,7 @@
+ int qcom_ppe_ds_vp_reserve(struct qcom_ppe_ds_lease *lease, u32 vdev,
+ 			   u64 incarnation, struct qcom_ppe_ds_vp *vp)
+ {
+-	struct qcom_ppe_ds_vp *free = NULL;
++	struct edma_ds_vp_slot *free = NULL;
+ 	u32 used[EDMA_DS_VP_COUNT / 32] = {};
+ 	u32 i, j, port;
+ 	int ret = -EBUSY;
+@@ -1420,11 +1480,11 @@
+ 	    (lease->exposed && !lease->running))
+ 		goto out;
+ 	for (i = 0; i < ARRAY_SIZE(lease->vps); i++) {
+-		struct qcom_ppe_ds_vp *entry = &lease->vps[i];
++		struct qcom_ppe_ds_vp *entry = &lease->vps[i].token;
+ 
+ 		if (!entry->serial) {
+ 			if (!free)
+-				free = entry;
++				free = &lease->vps[i];
+ 		} else if (entry->vdev == vdev) {
+ 			ret = -EEXIST;
+ 			goto out;
+@@ -1439,7 +1499,7 @@
+ 		if (!owner)
+ 			continue;
+ 		for (j = 0; j < ARRAY_SIZE(owner->vps); j++) {
+-			const struct qcom_ppe_ds_vp *entry = &owner->vps[j];
++			const struct qcom_ppe_ds_vp *entry = &owner->vps[j].token;
+ 
+ 			if (!entry->serial)
+ 				continue;
+@@ -1460,13 +1520,13 @@
+ 		ret = -EOVERFLOW;
+ 		goto out;
+ 	}
+-	*free = (struct qcom_ppe_ds_vp) {
++	free->token = (struct qcom_ppe_ds_vp) {
+ 		.serial = ++edma_ds_vp_serial,
+ 		.incarnation = incarnation,
+ 		.vdev = vdev,
+ 		.port = port,
+ 	};
+-	*vp = *free;
++	*vp = free->token;
+ 	ret = 0;
+ out:
+ 	mutex_unlock(&edma_ds_provider_lock);
+@@ -1475,15 +1535,129 @@
+ }
+ EXPORT_SYMBOL_GPL(qcom_ppe_ds_vp_reserve);
+ 
++/* The four destination-port source-profile rows belong solely to this
++ * external VP; service-code and CPU-code tables remain untouched.
++ */
++static u32 edma_ds_vp_queue_reg(const struct qcom_ppe_ds_vp *vp, u32 src)
++{
++	return PPE_UCAST_QUEUE_MAP_TBL_ADDR + PPE_UCAST_QUEUE_MAP_TBL_INC *
++	       (src * EDMA_DS_VP_COUNT + vp->port);
++}
++
++/* Both original provider locks are held. */
++static struct edma_ds_vp_slot *
++edma_ds_vp_lookup(struct qcom_ppe_ds_lease *lease, const struct qcom_ppe_ds_vp *vp)
++{
++	u32 i;
++
++	for (i = 0; i < ARRAY_SIZE(lease->vps); i++) {
++		const struct qcom_ppe_ds_vp *entry = &lease->vps[i].token;
++
++		if (entry->serial == vp->serial && entry->incarnation == vp->incarnation &&
++		    entry->vdev == vp->vdev && entry->port == vp->port)
++			return &lease->vps[i];
++	}
++	return NULL;
++}
++
++static bool edma_ds_vp_valid(const struct qcom_ppe_ds_vp *vp)
++{
++	return vp && vp->serial && vp->incarnation && vp->vdev <= U8_MAX &&
++	       vp->port >= EDMA_DS_VP_FIRST && vp->port < EDMA_DS_VP_COUNT;
++}
++
++static int edma_ds_vp_restore(struct qcom_ppe_ds_lease *lease,
++			      struct edma_ds_vp_slot *slot)
++{
++	int ret;
++
++	slot->ready = false;
++	while (slot->dirty) {
++		u32 i = slot->dirty - 1;
++		const struct edma_ds_change change = {
++			.reg = edma_ds_vp_queue_reg(&slot->token, i),
++			.mask = EDMA_DS_QUEUE_FIELDS,
++		};
++
++		ret = edma_ds_write_checked(lease, &change, slot->old[i]);
++		if (ret)
++			return ret;
++		slot->dirty--;
++	}
++	return 0;
++}
++
++int qcom_ppe_ds_vp_prepare(struct qcom_ppe_ds_lease *lease,
++			   const struct qcom_ppe_ds_vp *vp)
++{
++	struct edma_ds_vp_slot *slot;
++	u32 i, value, actual;
++	int ret;
++
++	if (!lease || !edma_ds_vp_valid(vp))
++		return -EINVAL;
++	mutex_lock(&lease->lock);
++	mutex_lock(&edma_ds_provider_lock);
++	if (lease->detached || edma_ds_group_abandoned ||
++	    lease->context != edma_ds_provider) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (!lease->group_owned || !lease->registered || !lease->running ||
++	    lease->stopping) {
++		ret = -EBUSY;
++		goto out;
++	}
++	slot = edma_ds_vp_lookup(lease, vp);
++	if (!slot) {
++		ret = -ESTALE;
++		goto out;
++	}
++	if (slot->ready || slot->dirty) {
++		ret = -EBUSY;
++		goto out;
++	}
++	value = (lease->resources.queue_start << 4) | edma_ds_profile(lease);
++	/* Read every original row before the first write. */
++	for (i = 0; i < ARRAY_SIZE(slot->old); i++) {
++		ret = regmap_read(lease->context->ppe_dev->regmap,
++				  edma_ds_vp_queue_reg(vp, i), &actual);
++		if (ret)
++			goto out;
++		slot->old[i] = actual & EDMA_DS_QUEUE_FIELDS;
++	}
++	for (i = 0; i < ARRAY_SIZE(slot->old); i++) {
++		const struct edma_ds_change change = {
++			.reg = edma_ds_vp_queue_reg(vp, i),
++			.mask = EDMA_DS_QUEUE_FIELDS,
++		};
++
++		slot->dirty = i + 1;
++		ret = edma_ds_write_checked(lease, &change, value);
++		if (ret) {
++			/* The route is still closed. A failed undo keeps the
++			 * original token and every outstanding journal entry.
++			 */
++			edma_ds_vp_restore(lease, slot);
++			goto out;
++		}
++	}
++	slot->ready = true;
++	ret = 0;
++out:
++	mutex_unlock(&edma_ds_provider_lock);
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_vp_prepare);
++
+ int qcom_ppe_ds_vp_release(struct qcom_ppe_ds_lease *lease,
+ 			   const struct qcom_ppe_ds_vp *vp)
+ {
+-	u32 i;
+-	int ret = -ESTALE;
++	struct edma_ds_vp_slot *slot;
++	int ret;
+ 
+-	if (!lease || !vp || !vp->serial || !vp->incarnation ||
+-	    vp->vdev > U8_MAX || vp->port < EDMA_DS_VP_FIRST ||
+-	    vp->port >= EDMA_DS_VP_COUNT)
++	if (!lease || !edma_ds_vp_valid(vp))
+ 		return -EINVAL;
+ 	mutex_lock(&lease->lock);
+ 	mutex_lock(&edma_ds_provider_lock);
+@@ -1498,16 +1672,14 @@
+ 		ret = -EBUSY;
+ 		goto out;
+ 	}
+-	for (i = 0; i < ARRAY_SIZE(lease->vps); i++) {
+-		struct qcom_ppe_ds_vp *entry = &lease->vps[i];
+-
+-		if (entry->serial != vp->serial || entry->incarnation != vp->incarnation ||
+-		    entry->vdev != vp->vdev || entry->port != vp->port)
+-			continue;
+-		*entry = (struct qcom_ppe_ds_vp) {};
+-		ret = 0;
+-		break;
++	slot = edma_ds_vp_lookup(lease, vp);
++	if (!slot) {
++		ret = -ESTALE;
++		goto out;
+ 	}
++	ret = edma_ds_vp_restore(lease, slot);
++	if (!ret)
++		*slot = (struct edma_ds_vp_slot) {};
+ out:
+ 	mutex_unlock(&edma_ds_provider_lock);
+ 	mutex_unlock(&lease->lock);
+@@ -1525,7 +1697,7 @@
+ 		return -ENODEV;
+ 	mutex_lock(&edma_ds_provider_lock);
+ 	for (i = 0; i < ARRAY_SIZE(lease->vps); i++) {
+-		if (lease->vps[i].serial) {
++		if (lease->vps[i].token.serial) {
+ 			ret = -EBUSY;
+ 			goto out;
+ 		}

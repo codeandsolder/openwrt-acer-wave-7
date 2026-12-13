@@ -1,0 +1,449 @@
+Subject: [PATCH] net: ethernet: qualcomm: share MPPE host and flow command ownership
+
+Use the original transaction journal for both host and flow tables.
+Encode all stock host key formats and retain separate register geometry.
+Do not add another independently issuing resource owner.
+
+---
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
+@@ -8,13 +8,17 @@
+ struct ppe_device;
+ struct ppe_flow_engine;
+ 
+-#define PPE_FLOW_ROW_WORDS	9
++#define PPE_FLOW_ROW_WORDS	10
+ 
+ enum ppe_flow_shape {
+ 	PPE_FLOW_IPV4_3TUPLE,
+ 	PPE_FLOW_IPV4_5TUPLE,
+ 	PPE_FLOW_IPV6_3TUPLE,
+ 	PPE_FLOW_IPV6_5TUPLE,
++	PPE_HOST_IPV4,
++	PPE_HOST_IPV6,
++	PPE_HOST_IPV4_MCAST,
++	PPE_HOST_IPV6_MCAST,
+ };
+ 
+ enum ppe_flow_operation {
+@@ -111,6 +115,26 @@
+ int ppe_flow_encode(const struct ppe_flow_fields *fields,
+ 		    struct ppe_flow_request *request);
+ 
++/*
++ * Host keys are address-based and may include a multicast source and
++ * VSI. All addresses are host-order words, most significant first.
++ * The caller owns the original forwarding dependencies and VSI.
++ */
++struct ppe_host_fields {
++	enum ppe_flow_shape shape;
++	u32 address[4];
++	u32 source[4];
++	u16 destination_info;
++	u8 forwarding_command;
++	u8 vsi;
++	bool valid;
++	bool syn_toggle;
++	bool lan_wan;
++};
++
++int ppe_host_encode(const struct ppe_host_fields *fields,
++		    struct ppe_flow_request *request);
++
+ struct ppe_flow_reply {
+ 	u16 index;
+ 	bool rejected;
+@@ -131,12 +155,12 @@
+ };
+ 
+ /*
+- * One owner for both indirect command banks. Retain the exact potentially
++ * One owner for both host and flow indirect command pairs. Retain the exact potentially
+  * published command and any consumed result. Only the original command's
+  * completion or physical reset can resolve ambiguous publication.
+  */
+ struct ppe_flow_engine {
+-	struct mutex lock; /* Serializes both command banks and pending identity. */
++	struct mutex lock; /* Serializes all command banks and pending identity. */
+ 	struct ppe_flow_request pending;
+ 	struct ppe_flow_reply observed;
+ 	enum ppe_flow_engine_state state;
+@@ -157,8 +181,10 @@
+  * request. A potentially issued command assigns a nonzero ticket before
+  * the command write. A definitive completion clears it; uncertainty
+  * leaves it assigned. Never replace or drop an outstanding ticket.
+- * Tickets are scoped to the live provider lifetime. Insertions must be
+- * inactive; enabling requires a separate policy-owned transaction.
++ * Tickets are scoped to the live provider lifetime. Flow insertions must
++ * be inactive; enabling requires a separate policy-owned transaction.
++ * Host rows are dependencies and may be valid. The policy owner must
++ * retain and verify their exact contents before attaching a flow.
+  * No global flush, numeric port inference or raw exported userspace API.
+  */
+ int ppe_flow_engine_execute(struct ppe_device *ppe,
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.c
+@@ -2,6 +2,7 @@
+ /* Original APPE/MPPE indirect flow command ownership. */
+ #include <linux/bitfield.h>
+ #include <linux/errno.h>
++#include <linux/kernel.h>
+ #include <linux/regmap.h>
+ #include <linux/string.h>
+ 
+@@ -25,13 +26,10 @@
+ #define PPE_FLOW_CMD_OP			GENMASK(7, 5)
+ #define PPE_FLOW_CMD_HASH_BANKS		GENMASK(9, 8)
+ #define PPE_FLOW_CMD_INDEX_MODE		BIT(10)
+-#define PPE_FLOW_CMD_INDEX		GENMASK(23, 12)
+ #define PPE_FLOW_CMD_BUSY		BIT(25)
+ 
+ #define PPE_FLOW_RESULT_ID		GENMASK(3, 0)
+ #define PPE_FLOW_RESULT_REJECTED	BIT(4)
+-#define PPE_FLOW_RESULT_INDEX		GENMASK(16, 5)
+-#define PPE_FLOW_RESULT_COUNT		GENMASK(20, 17)
+ 
+ #define PPE_FLOW_ROW_VALID		BIT(0)
+ #define PPE_FLOW_ROW_IPV6		BIT(1)
+@@ -46,23 +44,60 @@
+ #define PPE_FLOW_POLL_US		10
+ #define PPE_FLOW_TIMEOUT_US		10000
+ 
++/*
++ * The host engine has its own command pair and a 13-bit entry index;
++ * the flow pair has 12 bits. Both share the original resource lifetime.
++ */
+ struct ppe_flow_bank {
+ 	u32 command;
+ 	u32 staging;
+ 	u32 result;
++	u32 readback;
+ };
+ 
+-static const struct ppe_flow_bank write_bank = {
+-	.command = PPE_FLOW_OP,
+-	.staging = PPE_FLOW_OP_DATA,
+-	.result = PPE_FLOW_OP_RESULT,
++struct ppe_flow_table {
++	struct ppe_flow_bank write;
++	struct ppe_flow_bank read;
++	u16 index_mask;
++	u8 command_shift;
++	u8 count_shift;
+ };
+ 
+-static const struct ppe_flow_bank read_bank = {
+-	.command = PPE_FLOW_RD_OP,
+-	.staging = PPE_FLOW_RD_DATA,
+-	.result = PPE_FLOW_RD_RESULT,
++static const struct ppe_flow_table flow_table = {
++	.write = { PPE_FLOW_OP, PPE_FLOW_OP_DATA, PPE_FLOW_OP_RESULT },
++	.read = { PPE_FLOW_RD_OP, PPE_FLOW_RD_DATA, PPE_FLOW_RD_RESULT,
++		  PPE_FLOW_RD_RESULT_DATA },
++	.index_mask = 0xfff,
++	.command_shift = 12,
++	.count_shift = 17,
+ };
++
++/* Stock hppe_host_tbl_op_get/set and hppe_host_get_common. */
++static const struct ppe_flow_table host_table = {
++	.write = { 0x200724, 0x200738, 0x200770 },
++	.read = { 0x200784, 0x200798, 0x2007d0, 0x2007e4 },
++	.index_mask = 0x1fff,
++	.command_shift = 11,
++	.count_shift = 18,
++};
++
++static const struct ppe_flow_table *ppe_flow_table(enum ppe_flow_shape shape)
++{
++	switch (shape) {
++	case PPE_HOST_IPV4:
++	case PPE_HOST_IPV6:
++	case PPE_HOST_IPV4_MCAST:
++	case PPE_HOST_IPV6_MCAST:
++		return &host_table;
++	default:
++		return &flow_table;
++	}
++}
++
++static u32 ppe_flow_result_count(const struct ppe_flow_table *table, u32 result)
++{
++	return (result >> table->count_shift) & 0xf;
++}
+ 
+ void ppe_flow_engine_init(struct ppe_flow_engine *engine)
+ {
+@@ -81,6 +116,13 @@
+ 	case PPE_FLOW_IPV6_3TUPLE:
+ 	case PPE_FLOW_IPV6_5TUPLE:
+ 		return 9;
++	case PPE_HOST_IPV4:
++		return 3;
++	case PPE_HOST_IPV6:
++	case PPE_HOST_IPV4_MCAST:
++		return 5;
++	case PPE_HOST_IPV6_MCAST:
++		return 10;
+ 	default:
+ 		return 0;
+ 	}
+@@ -90,6 +132,19 @@
+ {
+ 	bool ipv6 = shape == PPE_FLOW_IPV6_3TUPLE || shape == PPE_FLOW_IPV6_5TUPLE;
+ 	bool three = shape == PPE_FLOW_IPV4_3TUPLE || shape == PPE_FLOW_IPV6_3TUPLE;
++
++	switch (shape) {
++	case PPE_HOST_IPV4:
++		return (word & GENMASK(2, 1)) == 0;
++	case PPE_HOST_IPV4_MCAST:
++		return (word & GENMASK(2, 1)) == BIT(1);
++	case PPE_HOST_IPV6:
++		return (word & GENMASK(2, 1)) == BIT(2);
++	case PPE_HOST_IPV6_MCAST:
++		return (word & GENMASK(2, 1)) == GENMASK(2, 1);
++	default:
++		break;
++	}
+ 
+ 	return !!(word & PPE_FLOW_ROW_IPV6) == ipv6 &&
+ 	       (FIELD_GET(PPE_FLOW_ROW_PROTOCOL, word) == PPE_FLOW_PROTOCOL_3TUPLE) == three;
+@@ -100,7 +155,8 @@
+  * preexisting result might belong to an old hardware owner. Never drain
+  * and silently adopt it, or reuse its tag for a new command.
+  */
+-static int ppe_flow_bank_idle(struct regmap *map, const struct ppe_flow_bank *bank)
++static int ppe_flow_bank_idle(struct regmap *map, const struct ppe_flow_table *table,
++			      const struct ppe_flow_bank *bank)
+ {
+ 	u32 value;
+ 	int ret;
+@@ -114,7 +170,7 @@
+ 	ret = regmap_read(map, bank->result, &value);
+ 	if (ret)
+ 		return ret;
+-	if (value & PPE_FLOW_RESULT_COUNT)
++	if (ppe_flow_result_count(table, value))
+ 		return -EPROTO;
+ 
+ 	return 0;
+@@ -122,6 +178,8 @@
+ 
+ static int ppe_flow_validate(const struct ppe_flow_request *request)
+ {
++	const struct ppe_flow_table *table = ppe_flow_table(request->shape);
++
+ 	if (!ppe_flow_words(request->shape) ||
+ 	    request->operation > PPE_FLOW_DELETE ||
+ 	    request->operation < PPE_FLOW_LOOKUP ||
+@@ -132,21 +190,22 @@
+ 	if (request->address == PPE_FLOW_BY_INDEX) {
+ 		/* Stock insertion stages the row in hash mode only. */
+ 		if (request->operation == PPE_FLOW_INSERT ||
+-		    request->index > FIELD_MAX(PPE_FLOW_CMD_INDEX))
++		    request->index > table->index_mask)
+ 			return -EINVAL;
+ 	} else if (request->index ||
+ 		   !ppe_flow_shape_matches(request->shape, request->row[0])) {
+ 		return -EINVAL;
+ 	}
+ 
+-	if (request->operation == PPE_FLOW_INSERT &&
++	if (table == &flow_table && request->operation == PPE_FLOW_INSERT &&
+ 	    request->row[0] & PPE_FLOW_ROW_VALID)
+ 		return -EINVAL;
+ 
+ 	return 0;
+ }
+ 
+-static u32 ppe_flow_command(const struct ppe_flow_request *request, u8 id)
++static u32 ppe_flow_command(const struct ppe_flow_request *request,
++			    const struct ppe_flow_table *table, u8 id)
+ {
+ 	u32 op, command;
+ 
+@@ -166,7 +225,7 @@
+ 		  FIELD_PREP(PPE_FLOW_CMD_OP, op) | PPE_FLOW_CMD_HASH_BANKS;
+ 	if (request->address == PPE_FLOW_BY_INDEX)
+ 		command |= PPE_FLOW_CMD_INDEX_MODE |
+-			   FIELD_PREP(PPE_FLOW_CMD_INDEX, request->index);
++			   (u32)request->index << table->command_shift;
+ 
+ 	return command;
+ }
+@@ -185,23 +244,24 @@
+ 	struct ppe_flow_engine *engine = &ppe->flow_engine;
+ 	const struct ppe_flow_request *request = &engine->pending;
+ 	struct regmap *map = ppe->regmap;
++	const struct ppe_flow_table *table = ppe_flow_table(request->shape);
+ 	const struct ppe_flow_bank *bank;
+ 	u32 result;
+ 	int ret;
+ 
+-	bank = request->operation == PPE_FLOW_LOOKUP ? &read_bank : &write_bank;
++	bank = request->operation == PPE_FLOW_LOOKUP ? &table->read : &table->write;
+ 	if (engine->state == PPE_FLOW_AWAITING) {
+ 		ret = regmap_read_poll_timeout(map, bank->result, result,
+-					       result & PPE_FLOW_RESULT_COUNT,
++					       ppe_flow_result_count(table, result),
+ 					       PPE_FLOW_POLL_US, PPE_FLOW_TIMEOUT_US);
+ 		if (ret)
+ 			return ret;
+-		if (FIELD_GET(PPE_FLOW_RESULT_COUNT, result) != 1 ||
++		if (ppe_flow_result_count(table, result) != 1 ||
+ 		    FIELD_GET(PPE_FLOW_RESULT_ID, result) != engine->pending_id)
+ 			goto foreign;
+ 
+ 		engine->observed = (struct ppe_flow_reply) {
+-			.index = FIELD_GET(PPE_FLOW_RESULT_INDEX, result),
++			.index = (result >> 5) & table->index_mask,
+ 			.rejected = !!(result & PPE_FLOW_RESULT_REJECTED),
+ 		};
+ 		if (!engine->observed.rejected &&
+@@ -216,7 +276,7 @@
+ 	}
+ 
+ 	if (!engine->observed.rejected && request->operation == PPE_FLOW_LOOKUP) {
+-		ret = regmap_bulk_read(map, PPE_FLOW_RD_RESULT_DATA,
++		ret = regmap_bulk_read(map, bank->readback,
+ 				       engine->observed.row,
+ 				       ppe_flow_words(request->shape));
+ 		if (ret)
+@@ -244,6 +304,7 @@
+ {
+ 	struct ppe_flow_engine *engine = &ppe->flow_engine;
+ 	struct regmap *map = ppe->regmap;
++	const struct ppe_flow_table *table = ppe_flow_table(request->shape);
+ 	const struct ppe_flow_bank *bank;
+ 	unsigned int words = ppe_flow_words(request->shape);
+ 	u32 command;
+@@ -256,16 +317,20 @@
+ 	if (!engine->next_serial)
+ 		return -EOVERFLOW;
+ 
+-	ret = ppe_flow_bank_idle(map, &write_bank);
++	ret = ppe_flow_bank_idle(map, &flow_table, &flow_table.write);
+ 	if (!ret)
+-		ret = ppe_flow_bank_idle(map, &read_bank);
++		ret = ppe_flow_bank_idle(map, &flow_table, &flow_table.read);
++	if (!ret)
++		ret = ppe_flow_bank_idle(map, &host_table, &host_table.write);
++	if (!ret)
++		ret = ppe_flow_bank_idle(map, &host_table, &host_table.read);
+ 	if (ret) {
+ 		/* No known original command owns this possible result. */
+ 		engine->state = PPE_FLOW_QUARANTINED;
+ 		return ret;
+ 	}
+ 
+-	bank = request->operation == PPE_FLOW_LOOKUP ? &read_bank : &write_bank;
++	bank = request->operation == PPE_FLOW_LOOKUP ? &table->read : &table->write;
+ 	if (request->address == PPE_FLOW_BY_KEY) {
+ 		/* Staging is not table publication. Retry overwrites all
+ 		 * words of the same selected row format before issuing.
+@@ -281,7 +346,7 @@
+ 	ticket->serial = engine->pending_serial;
+ 	engine->pending_id = engine->next_id;
+ 	engine->next_id = (engine->next_id + 1) & FIELD_MAX(PPE_FLOW_CMD_ID);
+-	command = ppe_flow_command(request, engine->pending_id);
++	command = ppe_flow_command(request, table, engine->pending_id);
+ 	/* A failed write may have reached the hardware. Journal first. */
+ 	engine->state = PPE_FLOW_AWAITING;
+ 	ret = regmap_write(map, bank->command, command);
+@@ -411,7 +476,8 @@
+ 	u32 metadata;
+ 	int ret;
+ 
+-	if (!f || !request || !ppe_flow_words(f->shape))
++	if (!f || !request || !ppe_flow_words(f->shape) ||
++	    ppe_flow_table(f->shape) != &flow_table)
+ 		return -EINVAL;
+ 	ipv6 = f->shape == PPE_FLOW_IPV6_3TUPLE ||
+ 	       f->shape == PPE_FLOW_IPV6_5TUPLE;
+@@ -475,3 +541,84 @@
+ 	*request = encoded;
+ 	return 0;
+ }
++
++/* Encode whole address words starting at a possibly unaligned bit. */
++static void ppe_host_address(u32 *row, unsigned int bit,
++			     const u32 *address, unsigned int words)
++{
++	unsigned int index = bit / 32;
++	unsigned int shift = bit % 32;
++
++	while (words) {
++		u32 word = address[--words];
++
++		row[index++] |= word << shift;
++		if (shift)
++			row[index] |= word >> (32 - shift);
++	}
++}
++
++int ppe_host_encode(const struct ppe_host_fields *f,
++		    struct ppe_flow_request *request)
++{
++	struct ppe_flow_request encoded = {
++		.operation = PPE_FLOW_INSERT,
++		.address = PPE_FLOW_BY_KEY,
++	};
++	unsigned int type, words, i;
++	bool multicast, ipv6;
++
++	if (!f || !request)
++		return -EINVAL;
++
++	switch (f->shape) {
++	case PPE_HOST_IPV4:
++		type = 0;
++		break;
++	case PPE_HOST_IPV4_MCAST:
++		type = 1;
++		break;
++	case PPE_HOST_IPV6:
++		type = 2;
++		break;
++	case PPE_HOST_IPV6_MCAST:
++		type = 3;
++		break;
++	default:
++		return -EINVAL;
++	}
++	ipv6 = type & 2;
++	multicast = type & 1;
++	words = ipv6 ? 4 : 1;
++
++	if (f->destination_info > 0x3fff || f->forwarding_command > 3 ||
++	    f->vsi > 0x3f)
++		return -ERANGE;
++
++	for (i = words; i < ARRAY_SIZE(f->address); i++)
++		if (f->address[i] || f->source[i])
++			return -EINVAL;
++	if (!multicast) {
++		if (f->vsi)
++			return -EINVAL;
++		for (i = 0; i < words; i++)
++			if (f->source[i])
++				return -EINVAL;
++	}
++
++	encoded.shape = f->shape;
++	encoded.row[0] = (u32)f->valid | type << 1 |
++			 (u32)f->forwarding_command << 3 |
++			 (u32)f->syn_toggle << 5 |
++			 (u32)f->destination_info << 6 | (u32)f->lan_wan << 20;
++	if (multicast) {
++		encoded.row[0] |= (u32)f->vsi << 21;
++		ppe_host_address(encoded.row, ipv6 ? 44 : 86, f->source, words);
++		ppe_host_address(encoded.row, ipv6 ? 172 : 118, f->address, words);
++	} else {
++		ppe_host_address(encoded.row, ipv6 ? 22 : 32, f->address, words);
++	}
++
++	*request = encoded;
++	return 0;
++}

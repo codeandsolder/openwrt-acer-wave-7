@@ -1,0 +1,87 @@
+Subject: net: ethernet: qualcomm: make direct-switch backpressure exclusive
+
+The generic PPE initializer maps all CPU-port queues to ring zero, while
+IPQ5332 ordinary RX descriptors actually start at ring 12. Transfer each
+leased queue bit across all PPE backpressure rows into its direct-switch
+ring, preserving other owners and restoring exact original fields.
+Allocate the enlarged non-DMA journal with kvzalloc.
+
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
+@@ -334,11 +334,12 @@
+ };
+ 
+ /* Four ring configurations, two packed ring maps and two queue maps.
+- * At most one field per queue in either table; merge adjacent fields.
++ * Every backpressure row participates in the original queue's ownership.
++ * Merge adjacent fields into a single journal entry per register.
+  * Storage lives in the lease, never on a kernel stack.
+  */
+ #define EDMA_DS_REG_MAX (24 + DIV_ROUND_UP(PPE_QUEUE_ID_MAX, 4) + \
+-			 DIV_ROUND_UP(PPE_QUEUE_ID_MAX, 32) + \
++			 PPE_RING_Q_MAP_TBL_ENTRIES * DIV_ROUND_UP(PPE_QUEUE_ID_MAX, 32) + \
+ 			 PPE_QUEUE_INTERNAL_PRI_NUM + PPE_QUEUE_HASH_NUM)
+ #define EDMA_DS_QID2RID(q) (0xb9000 + 4 * (q))
+ 
+@@ -743,7 +744,7 @@
+ 	const struct edma_ds_shared *s = lease->shared;
+ 	u32 f = r->rings[QCOM_PPE_DS_RXFILL], c = r->rings[QCOM_PPE_DS_TXCMPL];
+ 	u32 rx = r->rings[QCOM_PPE_DS_RXDESC], tx = r->rings[QCOM_PPE_DS_TXDESC];
+-	u32 q, shift, unused, i;
++	u32 q, shift, unused, i, row;
+ 	int ret;
+ 	const struct { u32 reg, value; } rings[] = {
+ 		{ EDMA_REG_RXFILL_BA(f), a[QCOM_PPE_DS_FILL].geometry.address },
+@@ -855,11 +856,21 @@
+ 				    0xff, shift, rx);
+ 		if (ret)
+ 			return ret;
++		/* The original PPE initializer maps all CPU-port queues to
++		 * ring 0, even when ordinary EDMA starts at another ring.
++		 * Backpressure must belong to this node alone. Journal
++		 * only its leased queue bit in every row; other nodes and
++		 * ordinary host queues retain their independent fields.
++		 */
+ 		shift = q % 32;
+-		ret = edma_ds_field(lease, PPE_RING_Q_MAP_TBL_ADDR + PPE_RING_Q_MAP_TBL_INC * rx + 4 * (q / 32),
+-				    1, shift, 1);
+-		if (ret)
+-			return ret;
++		for (row = 0; row < PPE_RING_Q_MAP_TBL_ENTRIES; row++) {
++			ret = edma_ds_field(lease,
++					    PPE_RING_Q_MAP_TBL_ADDR +
++					    PPE_RING_Q_MAP_TBL_INC * row + 4 * (q / 32),
++					    1, shift, row == rx);
++			if (ret)
++				return ret;
++		}
+ 	}
+ 	return edma_ds_profile_plan(lease);
+ }
+@@ -1846,7 +1857,7 @@
+ 	mutex_unlock(&lease->lock);
+ 	put_device(lease->consumer);
+ 	put_device(lease->supplier);
+-	kfree(lease);
++	kvfree(lease);
+ }
+ 
+ struct qcom_ppe_ds_lease *
+@@ -1863,7 +1874,7 @@
+ 	resource = devres_alloc(edma_ds_lease_release, sizeof(*resource), GFP_KERNEL);
+ 	if (!resource)
+ 		return ERR_PTR(-ENOMEM);
+-	lease = kzalloc(sizeof(*lease), GFP_KERNEL);
++	lease = kvzalloc(sizeof(*lease), GFP_KERNEL);
+ 	if (!lease) {
+ 		devres_free(resource);
+ 		return ERR_PTR(-ENOMEM);
+@@ -1922,7 +1933,7 @@
+ unlock_device:
+ 	device_unlock(supplier);
+ free:
+-	kfree(lease);
++	kvfree(lease);
+ 	devres_free(resource);
+ 	return ERR_PTR(ret);
+ }

@@ -1,0 +1,217 @@
+Subject: [PATCH] net: ethernet: qualcomm: reserve original direct-switch VP identities
+
+Bind inactive external VP reservations to the exact supplier node and VIF incarnation. Prevent cross-node aliasing and retain reservations until the original local port fence and restore. Do not configure forwarding.
+
+---
+--- a/include/linux/soc/qcom/ppe_ds.h
++++ b/include/linux/soc/qcom/ppe_ds.h
+@@ -68,6 +68,20 @@
+ };
+ 
+ /*
++ * An inactive external VP reservation from the original PPE provider.
++ * Serial is nonzero and never reused within a provider module lifetime.
++ * A reservation does not configure queues, FDB/VSI, port state or
++ * admit forwarding. The consumer must retain its original VIF and
++ * close all producers until the separate bridge policy is established.
++ */
++struct qcom_ppe_ds_vp {
++	u64 serial;
++	u64 incarnation;
++	u32 vdev;
++	u32 port;
++};
++
++/*
+  * Acquire exactly the caller-selected node of the original PPE supplier.
+  * Call during consumer probe with its binding serialized. The device link
+  * joins supplier removal to consumer removal, and the managed resource
+@@ -180,6 +194,22 @@
+  */
+ int qcom_ppe_ds_next_completion(struct qcom_ppe_ds_lease *lease, u32 words[4]);
+ 
++/*
++ * Reserve the original external VP namespace (64..255), across every
++ * node of the same supplier. VDEV and incarnation name the original
++ * consumer VIF. Output is unchanged on failure. -ENOSPC is a clean
++ * resource shortage; no registers or forwarding state are changed.
++ */
++int qcom_ppe_ds_vp_reserve(struct qcom_ppe_ds_lease *lease, u32 vdev,
++			   u64 incarnation, struct qcom_ppe_ds_vp *vp);
++/*
++ * Return the exact reservation after the caller joins the actual route
++ * fence and restores its local WLAN registers. No active external
++ * forwarding configuration is permitted by this reservation API.
++ */
++int qcom_ppe_ds_vp_release(struct qcom_ppe_ds_lease *lease,
++			   const struct qcom_ppe_ds_vp *vp);
++
+ /* Restore inactive registration and release never-exposed arrays.
+  * Reject group-owned leases; only the group owner can retire them.
+  * On failure retain the original allocations and node for retry.
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_ds.c
+@@ -301,6 +301,10 @@
+ static DEFINE_MUTEX(edma_ds_provider_lock);
+ static struct edma_context *edma_ds_provider;
+ static u64 edma_ds_generation;
++static u64 edma_ds_vp_serial;
++#define EDMA_DS_VP_FIRST 64
++#define EDMA_DS_VP_COUNT 256
++#define EDMA_DS_VPS_PER_NODE 32
+ /* An abandoned group can have live DMA in the common EDMA domain.
+  * Its module reference keeps this quarantine across supplier reprobe.
+  */
+@@ -359,6 +363,8 @@
+ 	u32 refill_space;
+ 	u32 refill_staged;
+ 	struct edma_ds_change changes[EDMA_DS_REG_MAX];
++	/* Protected by the provider lock, including scans of other nodes. */
++	struct qcom_ppe_ds_vp vps[EDMA_DS_VPS_PER_NODE];
+ };
+ 
+ void edma_ds_publish(struct edma_context *ctx)
+@@ -1387,14 +1393,143 @@
+ 	return 0;
+ }
+ 
++/*
++ * The original provider owns all external VP identities, not the WLAN
++ * node or its local table index. No register operation is allowed here.
++ * Each lease has at most 32 local WLAN slots; the external namespace is
++ * shared across the original supplier's simultaneously held nodes.
++ */
++int qcom_ppe_ds_vp_reserve(struct qcom_ppe_ds_lease *lease, u32 vdev,
++			   u64 incarnation, struct qcom_ppe_ds_vp *vp)
++{
++	struct qcom_ppe_ds_vp *free = NULL;
++	u32 used[EDMA_DS_VP_COUNT / 32] = {};
++	u32 i, j, port;
++	int ret = -EBUSY;
++
++	if (!lease || !vp || vdev > U8_MAX || !incarnation)
++		return -EINVAL;
++	mutex_lock(&lease->lock);
++	mutex_lock(&edma_ds_provider_lock);
++	if (lease->detached || edma_ds_group_abandoned ||
++	    lease->context != edma_ds_provider) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (!lease->group_owned || lease->stopping ||
++	    (lease->exposed && !lease->running))
++		goto out;
++	for (i = 0; i < ARRAY_SIZE(lease->vps); i++) {
++		struct qcom_ppe_ds_vp *entry = &lease->vps[i];
++
++		if (!entry->serial) {
++			if (!free)
++				free = entry;
++		} else if (entry->vdev == vdev) {
++			ret = -EEXIST;
++			goto out;
++		}
++	}
++	ret = -ENOSPC;
++	if (!free)
++		goto out;
++	for (i = 0; i < EDMA_DS_MAX_NODES; i++) {
++		struct qcom_ppe_ds_lease *owner = lease->context->ds_owner[i];
++
++		if (!owner)
++			continue;
++		for (j = 0; j < ARRAY_SIZE(owner->vps); j++) {
++			const struct qcom_ppe_ds_vp *entry = &owner->vps[j];
++
++			if (!entry->serial)
++				continue;
++			port = entry->port;
++			if (WARN_ON(port < EDMA_DS_VP_FIRST || port >= EDMA_DS_VP_COUNT)) {
++				ret = -EIO;
++				goto out;
++			}
++			used[port / 32] |= BIT(port % 32);
++		}
++	}
++	for (port = EDMA_DS_VP_FIRST; port < EDMA_DS_VP_COUNT; port++)
++		if (!(used[port / 32] & BIT(port % 32)))
++			break;
++	if (port == EDMA_DS_VP_COUNT)
++		goto out;
++	if (edma_ds_vp_serial == U64_MAX) {
++		ret = -EOVERFLOW;
++		goto out;
++	}
++	*free = (struct qcom_ppe_ds_vp) {
++		.serial = ++edma_ds_vp_serial,
++		.incarnation = incarnation,
++		.vdev = vdev,
++		.port = port,
++	};
++	*vp = *free;
++	ret = 0;
++out:
++	mutex_unlock(&edma_ds_provider_lock);
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_vp_reserve);
++
++int qcom_ppe_ds_vp_release(struct qcom_ppe_ds_lease *lease,
++			   const struct qcom_ppe_ds_vp *vp)
++{
++	u32 i;
++	int ret = -ESTALE;
++
++	if (!lease || !vp || !vp->serial || !vp->incarnation ||
++	    vp->vdev > U8_MAX || vp->port < EDMA_DS_VP_FIRST ||
++	    vp->port >= EDMA_DS_VP_COUNT)
++		return -EINVAL;
++	mutex_lock(&lease->lock);
++	mutex_lock(&edma_ds_provider_lock);
++	/* A surviving node may join its original reservations during
++	 * recovery even if another node abandoned the shared domain.
++	 */
++	if (lease->detached || lease->context != edma_ds_provider) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (!lease->group_owned) {
++		ret = -EBUSY;
++		goto out;
++	}
++	for (i = 0; i < ARRAY_SIZE(lease->vps); i++) {
++		struct qcom_ppe_ds_vp *entry = &lease->vps[i];
++
++		if (entry->serial != vp->serial || entry->incarnation != vp->incarnation ||
++		    entry->vdev != vp->vdev || entry->port != vp->port)
++			continue;
++		*entry = (struct qcom_ppe_ds_vp) {};
++		ret = 0;
++		break;
++	}
++out:
++	mutex_unlock(&edma_ds_provider_lock);
++	mutex_unlock(&lease->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_vp_release);
++
+ /* The caller holds the lease lock; only this path can retire arrays. */
+ static int edma_ds_unprepare_locked(struct qcom_ppe_ds_lease *lease)
+ {
++	u32 i;
+ 	int ret;
+ 
+ 	if (lease->detached)
+ 		return -ENODEV;
+ 	mutex_lock(&edma_ds_provider_lock);
++	for (i = 0; i < ARRAY_SIZE(lease->vps); i++) {
++		if (lease->vps[i].serial) {
++			ret = -EBUSY;
++			goto out;
++		}
++	}
+ 	if (lease->exposed) {
+ 		/* The explicit group retirement caller supplies the external
+ 		 * bilateral fence. Still require the original local stop

@@ -1,0 +1,135 @@
+Subject: [PATCH] dma: provide explicitly non-bouncing page mappings
+
+Device-to-device shared RAM cannot tolerate independent bounce buffers.
+Reject such mappings before substitution and refuse unknown DMA backends.
+Ordinary streaming mappings remain unchanged.
+
+---
+--- a/include/linux/dma-map-ops.h
++++ b/include/linux/dma-map-ops.h
+@@ -9,6 +9,9 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/pgtable.h>
+ #include <linux/slab.h>
++
++/* Internal to dma_map_page_no_bounce(); not a general DMA attribute. */
++#define DMA_ATTR_INTERNAL_NO_BOUNCE (1UL << 12)
+ 
+ struct cma;
+ struct iommu_ops;
+--- a/include/linux/dma-mapping.h
++++ b/include/linux/dma-mapping.h
+@@ -144,6 +144,8 @@
+ dma_addr_t dma_map_page_attrs(struct device *dev, struct page *page,
+ 		size_t offset, size_t size, enum dma_data_direction dir,
+ 		unsigned long attrs);
++dma_addr_t dma_map_page_no_bounce(struct device *dev, struct page *page,
++		size_t offset, size_t size, enum dma_data_direction dir);
+ void dma_unmap_page_attrs(struct device *dev, dma_addr_t addr, size_t size,
+ 		enum dma_data_direction dir, unsigned long attrs);
+ dma_addr_t dma_map_phys(struct device *dev, phys_addr_t phys, size_t size,
+@@ -200,6 +202,12 @@
+ {
+ 	return DMA_MAPPING_ERROR;
+ }
++static inline dma_addr_t dma_map_page_no_bounce(struct device *dev,
++		struct page *page, size_t offset, size_t size,
++		enum dma_data_direction dir)
++{
++	return DMA_MAPPING_ERROR;
++}
+ static inline void dma_unmap_page_attrs(struct device *dev, dma_addr_t addr,
+ 		size_t size, enum dma_data_direction dir, unsigned long attrs)
+ {
+--- a/kernel/dma/mapping.c
++++ b/kernel/dma/mapping.c
+@@ -169,6 +169,8 @@
+ 		addr = dma_direct_map_phys(dev, phys, size, dir, attrs);
+ 	else if (use_dma_iommu(dev))
+ 		addr = iommu_dma_map_phys(dev, phys, size, dir, attrs);
++	else if (attrs & DMA_ATTR_INTERNAL_NO_BOUNCE)
++		return DMA_MAPPING_ERROR;
+ 	else if (is_mmio) {
+ 		if (!ops->map_resource)
+ 			return DMA_MAPPING_ERROR;
+@@ -210,6 +212,32 @@
+ 	return dma_map_phys(dev, phys, size, dir, attrs);
+ }
+ EXPORT_SYMBOL(dma_map_page_attrs);
++
++/**
++ * dma_map_page_no_bounce - map ordinary RAM without substituting backing
++ * @dev: DMA device
++ * @page: first page of the physically contiguous buffer
++ * @offset: offset into the first page
++ * @size: mapped byte count
++ * @dir: DMA direction
++ *
++ * Like dma_map_page(), but fail if the DMA backend would substitute a
++ * bounce buffer or cannot establish the no-bounce contract. In particular,
++ * device-specific map_page operations are not assumed to support it.
++ * Addresses are device-specific; callers sharing RAM between engines must
++ * still establish device-to-device visibility, synchronize CPU ownership,
++ * and fence all users before unmapping. Use the ordinary dma_unmap_page().
++ */
++dma_addr_t dma_map_page_no_bounce(struct device *dev, struct page *page,
++		size_t offset, size_t size, enum dma_data_direction dir)
++{
++	if (!size)
++		return DMA_MAPPING_ERROR;
++
++	return dma_map_page_attrs(dev, page, offset, size, dir,
++				  DMA_ATTR_INTERNAL_NO_BOUNCE);
++}
++EXPORT_SYMBOL_GPL(dma_map_page_no_bounce);
+ 
+ void dma_unmap_phys(struct device *dev, dma_addr_t addr, size_t size,
+ 		enum dma_data_direction dir, unsigned long attrs)
+--- a/kernel/dma/direct.h
++++ b/kernel/dma/direct.h
+@@ -87,7 +87,7 @@
+ 	dma_addr_t dma_addr;
+ 
+ 	if (is_swiotlb_force_bounce(dev)) {
+-		if (attrs & DMA_ATTR_MMIO)
++		if (attrs & (DMA_ATTR_MMIO | DMA_ATTR_INTERNAL_NO_BOUNCE))
+ 			return DMA_MAPPING_ERROR;
+ 
+ 		return swiotlb_map(dev, phys, size, dir, attrs);
+@@ -101,6 +101,8 @@
+ 		dma_addr = phys_to_dma(dev, phys);
+ 		if (unlikely(!dma_capable(dev, dma_addr, size, true)) ||
+ 		    dma_kmalloc_needs_bounce(dev, size, dir)) {
++			if (attrs & DMA_ATTR_INTERNAL_NO_BOUNCE)
++				return DMA_MAPPING_ERROR;
+ 			if (is_swiotlb_active(dev))
+ 				return swiotlb_map(dev, phys, size, dir, attrs);
+ 
+--- a/drivers/iommu/dma-iommu.c
++++ b/drivers/iommu/dma-iommu.c
+@@ -1211,7 +1211,7 @@
+ 	 */
+ 	if (dev_use_swiotlb(dev, size, dir) &&
+ 	    iova_unaligned(iovad, phys, size)) {
+-		if (attrs & DMA_ATTR_MMIO)
++		if (attrs & (DMA_ATTR_MMIO | DMA_ATTR_INTERNAL_NO_BOUNCE))
+ 			return DMA_MAPPING_ERROR;
+ 
+ 		phys = iommu_dma_map_swiotlb(dev, phys, size, dir, attrs);
+--- a/Documentation/core-api/dma-api.rst
++++ b/Documentation/core-api/dma-api.rst
+@@ -866,3 +866,14 @@
+ 
+ .. kernel-doc:: include/linux/scatterlist.h
+ .. kernel-doc:: lib/scatterlist.c
++
++Non-bouncing contiguous streaming mappings
++------------------------------------------
++
++.. c:function:: dma_addr_t dma_map_page_no_bounce(struct device *dev, struct page *page, size_t offset, size_t size, enum dma_data_direction dir)
++
++   As dma_map_page(), but reject mappings requiring substituted physical
++   backing (including SWIOTLB) and DMA backends that cannot establish this
++   contract. Use dma_mapping_error() and dma_unmap_page() normally. This
++   does not establish device-to-device ordering or equal bus addresses,
++   and does not relax CPU synchronization or lifetime requirements.
