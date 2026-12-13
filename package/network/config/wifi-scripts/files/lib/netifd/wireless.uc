@@ -24,6 +24,11 @@ let config_pending;
 
 function wpad_update_mlo(service, mode)
 {
+	// The admitted coldboot trial is one single-link activation. Do
+	// not indirectly replace it through the global MLD config owner.
+	if (wdev.coldboot_attempt_reserved())
+		return;
+
 	let config = {};
 
 	for (let ifname, data in wireless.mlo) {
@@ -146,11 +151,13 @@ function update_config(new_devices, mlo_vifs)
 	for (let name, mlo_vif in mlo_vifs)
 		config_macaddr_lc(mlo_vif);
 
-	macaddr_reserved_update(new_devices, mlo_vifs);
+	if (!wdev.coldboot_attempt_reserved()) {
+		macaddr_reserved_update(new_devices, mlo_vifs);
 
-	wireless.mlo = mlo_vifs;
-	hostapd_update_mlo();
-	supplicant_update_mlo();
+		wireless.mlo = mlo_vifs;
+		hostapd_update_mlo();
+		supplicant_update_mlo();
+	}
 
 	for (let name, dev in wireless.devices) {
 		if (new_devices[name])
@@ -546,6 +553,9 @@ const ubus_obj = {
 	up: {
 		args: wdev_args,
 		call: function(req) {
+			if (wdev.coldboot_attempt_reserved())
+				return ubus.STATUS_PERMISSION_DENIED;
+
 			hostapd_update_mlo();
 
 			return wdev_call(req, (dev) => {
@@ -559,13 +569,16 @@ const ubus_obj = {
 		call: function(req) {
 			return wdev_call(req, (dev) => {
 				dev.stop();
-				return 0;
+				return wdev.coldboot_attempt_reserved() ? ubus.STATUS_PERMISSION_DENIED : 0;
 			});
 		}
 	},
 	retry: {
 		args: wdev_args,
 		call: function(req) {
+			if (wdev.coldboot_attempt_reserved())
+				return ubus.STATUS_PERMISSION_DENIED;
+
 			hostapd_update_mlo();
 
 			return wdev_call(req, (dev) => {
@@ -582,7 +595,7 @@ const ubus_obj = {
 			return wdev_call(req, (dev) => {
 				dev.update();
 				dev.check();
-				return 0;
+				return wdev.coldboot_attempt_reserved() ? ubus.STATUS_PERMISSION_DENIED : 0;
 			});
 		}
 	},
@@ -726,6 +739,13 @@ function wpad_reset()
 // The allocation table does not survive a restart of netifd.
 function wifi_reset()
 {
+	// netifd can restart without a physical reset. The original host
+	// interface and firmware lifetime must not be reset on that path.
+	if (wdev.coldboot_attempt_reserved()) {
+		netifd.log(netifd.L_WARNING, "wireless: coldboot attempt retained; refusing automatic Wi-Fi reset\n");
+		return;
+	}
+
 	wpad_reset();
 
 	for (let file in lsdir("/var/run", /^wdev-.*\.json$/)) {

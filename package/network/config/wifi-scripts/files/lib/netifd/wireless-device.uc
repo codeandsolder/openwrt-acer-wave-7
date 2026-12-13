@@ -2,7 +2,7 @@
 import * as ubus from "ubus";
 import * as uloop from "uloop";
 import { is_equal } from "./utils.uc";
-import { access, lsdir } from "fs";
+import { access, lsdir, mkdir } from "fs";
 
 const wds_sta_re = /^(.+)\.sta[0-9]+$/;
 
@@ -14,6 +14,35 @@ const NOTIFY_CMD_SET_RETRY = 4;
 const DEFAULT_RETRY = 3;
 const DEFAULT_SCRIPT_TIMEOUT = 30 * 1000;
 
+// The diagnostic DT marker is set only by the separately admitted
+// cold-boot image. Its RAM /tmp marker also survives a netifd restart.
+// This limits the original userspace owner, not the physical DMA owner.
+const coldboot_diagnostic = !!access("/sys/firmware/devicetree/base/chosen/wireless-redox,coldboot-diagnostic");
+const coldboot_attempt = "/tmp/wave7-coldboot-ap-attempt";
+
+export function coldboot_attempt_reserved()
+{
+	return coldboot_diagnostic && !!access(coldboot_attempt);
+};
+
+function coldboot_hold(wdev, reason)
+{
+	if (wdev.state == "held")
+		return;
+
+	wdev.coldboot_held_reason = reason;
+	wdev.autostart = false;
+	wdev.retry_setup_failed = true;
+	wdev.state = "held";
+	// Keep the handler configuration, interface/process identities and
+	// any running setup task. Stop only the periodic userspace check.
+	if (wdev.proc_timer) {
+		wdev.proc_timer.cancel();
+		delete wdev.proc_timer;
+	}
+	wdev.dbg("coldboot retained: " + reason);
+}
+
 let wdev_cur;
 let wdev_handler = {};
 let wdev_script_task, wdev_script_timeout;
@@ -22,6 +51,9 @@ let round_start_cb;
 
 function supplicant_mld_start()
 {
+	if (coldboot_attempt_reserved())
+		return;
+
 	ubus.call({
 		object: "wpa_supplicant",
 		method: "mld_start",
@@ -162,6 +194,12 @@ function wdev_config_init(wdev)
 
 function wdev_setup_cb(wdev)
 {
+	if (wdev.coldboot_attempted) {
+		if (wdev.state == "setup")
+			coldboot_hold(wdev, "setup did not publish up");
+		return;
+	}
+
 	if (wdev.state != "setup") {
 		if (wdev.state == "up" && wdev.config_change) {
 			wdev_config_init(wdev);
@@ -216,6 +254,11 @@ function run_handler_cb(wdev, cb)
 
 function run_handler_timeout(wdev, cb)
 {
+	if (wdev.coldboot_attempted) {
+		// The timeout is not proof that the original operation stopped.
+		coldboot_hold(wdev, "setup timed out");
+		return;
+	}
 	wdev_script_task.cancel();
 	run_handler_cb(wdev, cb);
 }
@@ -331,6 +374,19 @@ function setup()
 	if (!this.autostart || this.retry_setup_failed)
 		return;
 
+	if (coldboot_diagnostic) {
+		// Disabled or empty configurations expose nothing; they must
+		// not consume the one real activation of this cold boot.
+		if (this.coldboot_attempted || this.data.config.disabled ||
+		    !length(this.handler_config.interfaces))
+			return;
+		if (!mkdir(coldboot_attempt, 0700)) {
+			coldboot_hold(this, "coldboot attempt already reserved or unavailable");
+			return;
+		}
+		this.coldboot_attempted = true;
+	}
+
 	wdev_proc_reset(this);
 	delete this.config_change;
 	this.state = "setup";
@@ -339,6 +395,11 @@ function setup()
 
 function teardown()
 {
+	if (this.coldboot_attempted) {
+		coldboot_hold(this, "teardown requested");
+		return;
+	}
+
 	delete this.cancel_setup;
 
 	this.dbg("teardown, state=" + this.state);
@@ -403,8 +464,13 @@ function wdev_reset(wdev)
 
 function update(data)
 {
-	if (is_equal(this.data, data))
+	if (this.state == "held" || is_equal(this.data, data))
 		return;
+
+	if (this.coldboot_attempted) {
+		coldboot_hold(this, "configuration changed");
+		return;
+	}
 
 	if (data) {
 		this.data = data;
@@ -419,7 +485,7 @@ function update(data)
 
 function start()
 {
-	if (this.delete)
+	if (this.coldboot_attempted || this.state == "held" || this.delete)
 		return;
 
 	this.dbg("start, state=" + this.state);
@@ -450,6 +516,11 @@ function retry_setup()
 
 function stop()
 {
+	if (this.coldboot_attempted) {
+		coldboot_hold(this, "stop requested");
+		return;
+	}
+
 	this.dbg("stop, state=" + this.state);
 	this.autostart = false;
 
@@ -465,6 +536,9 @@ function stop()
 
 function check()
 {
+	if (this.coldboot_attempted || this.state == "held")
+		return;
+
 	if (!wdev_update_disabled_vifs(this))
 		return;
 
@@ -549,6 +623,9 @@ function wdev_set_data(wdev, vif, vlan, data)
 
 function notify(req)
 {
+	if (this.state == "held")
+		return ubus.STATUS_INVALID_ARGUMENT;
+
 	let vif = req.args.interface;
 	let vlan = req.args.vlan;
 	let data = req.args.data;
@@ -568,6 +645,12 @@ function notify(req)
 		wdev_proc_add(this, data);
 		return 0;
 	case NOTIFY_CMD_SET_RETRY:
+		if (this.coldboot_attempted && this.state == "setup" && data.retry == false) {
+			// setup_failed() can be followed by set_up() in the same
+			// handler. Retain the failure instead of publishing up.
+			coldboot_hold(this, "handler reported setup failure");
+			return 0;
+		}
 		if (data.retry != null)
 			this.retry = data.retry;
 		else
@@ -580,6 +663,9 @@ function notify(req)
 
 function hotplug(name, add)
 {
+	if (this.state == "held")
+		return;
+
 	let dev = name;
 	let m = match(name, wds_sta_re);
 	if (m)
@@ -646,6 +732,10 @@ function status()
 		autostart: this.autostart,
 		disabled: !!this.data.config.disabled,
 		retry_setup_failed: !!this.retry_setup_failed,
+		...(coldboot_diagnostic ? {
+			coldboot_attempted: !!this.coldboot_attempted,
+			coldboot_held_reason: this.coldboot_held_reason,
+		} : {}),
 		config: this.data.config,
 		interfaces
 	};
@@ -653,6 +743,11 @@ function status()
 
 function destroy()
 {
+	if (this.coldboot_attempted) {
+		coldboot_hold(this, "device deletion requested");
+		return;
+	}
+
 	this.dbg("destroy");
 	this.autostart = false;
 	this.delete = true;
