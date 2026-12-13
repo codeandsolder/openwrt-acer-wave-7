@@ -1,0 +1,611 @@
+Subject: [PATCH] net: ethernet: qualcomm: journal MPPE flow metadata
+
+Share a masked register journal across indexed resources and flow
+metadata. Program the original flow index, retain its dependencies
+and restore the captured owned bits before indexed retirement.
+
+---
+diff --git a/drivers/net/ethernet/qualcomm/ppe/Makefile b/drivers/net/ethernet/qualcomm/ppe/Makefile
+--- a/drivers/net/ethernet/qualcomm/ppe/Makefile
++++ b/drivers/net/ethernet/qualcomm/ppe/Makefile
+@@ -4,7 +4,7 @@
+ #
+ 
+ obj-$(CONFIG_QCOM_PPE) += qcom-ppe.o
+-qcom-ppe-objs := ppe.o ppe_config.o ppe_debugfs.o ppe_port.o ppe_api.o ppe_flow_engine.o ppe_host_owner.o ppe_indexed_owner.o ppe_flow_owner.o
++qcom-ppe-objs := ppe.o ppe_config.o ppe_debugfs.o ppe_port.o ppe_api.o ppe_flow_engine.o ppe_host_owner.o ppe_indexed_owner.o ppe_flow_owner.o ppe_masked_journal.o
+ 
+ #EDMA
+ qcom-ppe-objs += edma.o edma_ds.o edma_cfg_rx.o edma_cfg_tx.o edma_debugfs.o edma_port.o edma_rx.o edma_tx.o edma_ethtool.o
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine.h
+@@ -224,6 +224,19 @@
+ 	bool tunnel_valid;
+ };
+ 
++enum ppe_flow_qos_type {
++	PPE_FLOW_QOS_TREE,
++	PPE_FLOW_QOS_COOKIE,
++};
++
++/* No policer is admitted without an original meter owner. */
++struct ppe_flow_metadata {
++	enum ppe_flow_qos_type type;
++	u32 identifier;
++	u8 wifi_qos;
++	bool wifi_qos_valid;
++};
++
+ struct ppe_owned_flow;
+ 
+ /* A single original inactive flow, not an arbitrary hardware index. */
+@@ -335,9 +348,12 @@
+  * they are derived from exact retained dependencies. A source interface
+  * is required when source_l3_valid is set, and the forwarding action
+  * determines whether a next hop is required. The flow remains inactive.
++ * Auxiliary tree/cookie and WiFi QoS
++ * metadata is explicit; stale policer fields are disabled and restored.
+  * Keep a nonzero receipt on failure and resume that exact operation.
+  */
+ int ppe_owned_flow_install(struct ppe_device *ppe, const struct ppe_flow_fields *fields,
++			   const struct ppe_flow_metadata *metadata,
+ 			   const struct ppe_host_ref *host,
+ 			   const struct ppe_indexed_ref *source_l3,
+ 			   const struct ppe_indexed_ref *nexthop,
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine_private.h b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine_private.h
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine_private.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_engine_private.h
+@@ -24,4 +24,28 @@
+ int ppe_indexed_verify_locked(struct ppe_device *ppe, struct ppe_indexed_entry *entry);
+ void ppe_indexed_unpin_locked(struct ppe_indexed_entry *entry);
+ 
++/*
++ * Shared masked direct-register journal. The original owner serializes
++ * access and proves that no producer can consume a partial transition.
++ */
++#define PPE_MASKED_WORDS_MAX 6
++
++struct ppe_masked_word {
++	u32 reg;
++	u32 mask;
++	u32 before;
++	u32 target;
++};
++
++struct ppe_masked_journal {
++	struct ppe_masked_word words[PPE_MASKED_WORDS_MAX];
++	unsigned int count;
++	bool reverse_restore;
++};
++
++int ppe_masked_capture(struct ppe_device *ppe, struct ppe_masked_journal *journal);
++int ppe_masked_verify(struct ppe_device *ppe, const struct ppe_masked_journal *journal);
++int ppe_masked_transition(struct ppe_device *ppe, const struct ppe_masked_journal *journal,
++			  bool restore);
++
+ #endif
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_indexed_owner.c b/drivers/net/ethernet/qualcomm/ppe/ppe_indexed_owner.c
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_indexed_owner.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_indexed_owner.c
+@@ -12,7 +12,7 @@
+ #include "ppe_flow_engine.h"
+ #include "ppe_flow_engine_private.h"
+ 
+-#define PPE_INDEXED_WORDS	6
++#define PPE_INDEXED_WORDS	PPE_MASKED_WORDS_MAX
+ #define PPE_INDEXED_DEPS	8
+ 
+ /* Stock adpt_ppe_capacity_get and hppe_in_*_tbl_{get,set}. */
+@@ -83,9 +83,7 @@
+ 	unsigned int dep_count;
+ 	struct ppe_indexed_consumer *pending;
+ 	struct ppe_indexed_row row;
+-	u32 before[PPE_INDEXED_WORDS];
+-	u32 target[PPE_INDEXED_WORDS];
+-	u32 owned[PPE_INDEXED_WORDS];
++	struct ppe_masked_journal journal;
+ 	unsigned int refs;
+ 	unsigned int pins;
+ 	u16 index;
+@@ -257,46 +255,16 @@
+ 	return base + entry->index * bank->stride + word * 4;
+ }
+ 
+-static int ppe_indexed_read(struct ppe_device *ppe,
+-			    const struct ppe_indexed_entry *entry, u32 *words)
+-{
+-	const struct ppe_indexed_bank *bank = entry->bank;
+-	int ret;
+-
+-	ret = regmap_bulk_read(ppe->regmap, ppe_indexed_address(entry, 0),
+-			       words, bank->split ? bank->split : bank->words);
+-	if (ret || !bank->split)
+-		return ret;
+-	return regmap_bulk_read(ppe->regmap, ppe_indexed_address(entry, bank->split),
+-				words + bank->split, bank->words - bank->split);
+-}
+-
+-static bool ppe_indexed_match(const struct ppe_indexed_entry *entry,
+-			      const u32 *observed, const u32 *target)
+-{
+-	unsigned int i;
+-
+-	for (i = 0; i < entry->bank->words; i++)
+-		if ((observed[i] ^ target[i]) & entry->owned[i])
+-			return false;
+-	return true;
+-}
+-
+ static int ppe_indexed_verify(struct ppe_device *ppe, struct ppe_indexed_entry *entry)
+ {
+-	u32 observed[PPE_INDEXED_WORDS];
+ 	int ret;
+ 
+ 	if (entry->stage != PPE_INDEXED_ACTIVE)
+ 		return entry->stage == PPE_INDEXED_QUARANTINED ? -EIO : -EBUSY;
+-	ret = ppe_indexed_read(ppe, entry, observed);
+-	if (ret)
+-		return ret;
+-	if (!ppe_indexed_match(entry, observed, entry->target)) {
++	ret = ppe_masked_verify(ppe, &entry->journal);
++	if (ret == -EPROTO)
+ 		entry->stage = PPE_INDEXED_QUARANTINED;
+-		return -EPROTO;
+-	}
+-	return 0;
++	return ret;
+ }
+ 
+ /* Dependencies always point to earlier kinds, so depth is bounded. */
+@@ -328,59 +296,14 @@
+ 	}
+ }
+ 
+-/*
+- * Direct table words are idempotent while no producer references this
+- * entry. An interrupted write can be joined by inspecting each word:
+- * accept only its exact original or intended owned bits. A foreign
+- * value is never overwritten. Preserve all unowned fields.
+- */
+ static int ppe_indexed_transition(struct ppe_device *ppe, struct ppe_indexed_entry *entry,
+-				  const u32 *from, const u32 *to)
+-{
+-	u32 observed[PPE_INDEXED_WORDS];
+-	unsigned int i;
+-	int ret;
+-
+-	ret = ppe_indexed_read(ppe, entry, observed);
+-	if (ret)
+-		return ret;
+-	for (i = 0; i < entry->bank->words; i++) {
+-		u32 mask = entry->owned[i];
+-
+-		if (((observed[i] ^ from[i]) & mask) &&
+-		    ((observed[i] ^ to[i]) & mask))
+-			goto foreign;
+-	}
+-
+-	for (i = 0; i < entry->bank->words; i++) {
+-		/* Invalidate a MyMAC entry before changing its address. */
+-		unsigned int word = entry->bank == &my_mac_bank &&
+-				    entry->stage == PPE_INDEXED_RESTORE ?
+-				    entry->bank->words - 1 - i : i;
+-
+-		if (!((observed[word] ^ to[word]) & entry->owned[word]))
+-			continue;
+-		ret = regmap_update_bits(ppe->regmap, ppe_indexed_address(entry, word),
+-					 entry->owned[word], to[word]);
+-		if (ret)
+-			return ret;
+-	}
+-
+-	ret = ppe_indexed_read(ppe, entry, observed);
+-	if (ret)
+-		return ret;
+-	for (i = 0; i < entry->bank->words; i++) {
+-		u32 mask = entry->owned[i];
+-
+-		if (((observed[i] ^ from[i]) & mask) &&
+-		    ((observed[i] ^ to[i]) & mask))
+-			goto foreign;
+-	}
+-	return ppe_indexed_match(entry, observed, to) ? 0 : -EAGAIN;
+-
+-foreign:
+-	entry->stage = PPE_INDEXED_QUARANTINED;
+-	return -EPROTO;
++				  bool restore)
++{
++	int ret = ppe_masked_transition(ppe, &entry->journal, restore);
++
++	if (ret == -EPROTO)
++		entry->stage = PPE_INDEXED_QUARANTINED;
++	return ret;
+ }
+ 
+ static struct ppe_indexed_consumer *
+@@ -436,7 +359,7 @@
+ 			if (ret)
+ 				return ret;
+ 		}
+-		ret = ppe_indexed_transition(ppe, entry, entry->before, entry->target);
++		ret = ppe_indexed_transition(ppe, entry, false);
+ 		if (ret)
+ 			return ret;
+ 		entry->refs = 1;
+@@ -445,7 +368,7 @@
+ 		entry->stage = PPE_INDEXED_ACTIVE;
+ 		return 0;
+ 	case PPE_INDEXED_RESTORE:
+-		ret = ppe_indexed_transition(ppe, entry, entry->target, entry->before);
++		ret = ppe_indexed_transition(ppe, entry, true);
+ 		if (ret)
+ 			return ret;
+ 		ppe_indexed_free_ref(ppe, consumer, ref);
+@@ -561,27 +484,28 @@
+ 	for (i = 0; i < dep_count; i++)
+ 		entry->deps[i] = deps[i];
+ 
+-	ret = ppe_indexed_read(ppe, entry, entry->before);
++	entry->journal.count = bank->words;
++	entry->journal.reverse_restore = bank == &my_mac_bank;
++	for (i = 0; i < bank->words; i++) {
++		entry->journal.words[i].reg = ppe_indexed_address(entry, i);
++		entry->journal.words[i].mask = row->mask[i];
++		entry->journal.words[i].target = row->value[i];
++	}
++	ret = ppe_masked_capture(ppe, &entry->journal);
+ 	if (ret) {
+ 		devm_kfree(ppe->dev, entry);
+ 		return ret;
+ 	}
+ 
+-	if (bank == &my_mac_bank && (entry->before[1] & BIT(16))) {
++	if (bank == &my_mac_bank && (entry->journal.words[1].before & BIT(16))) {
+ 		devm_kfree(ppe->dev, entry);
+ 		return -EAGAIN;
+ 	}
+-
+-	for (i = 0; i < bank->words; i++) {
+-		entry->owned[i] = row->mask[i];
+-		entry->target[i] = (entry->before[i] & ~row->mask[i]) |
+-				   (row->value[i] & row->mask[i]);
+-	}
+-	/* A baseline port owns bits 7/8 even when the new VSI row
+-	 * treats them as reserved. Retain their exact original values.
++	/* Restore the original port's bits even when the new VSI row
++	 * treats them as reserved.
+ 	 */
+-	if (bank == &nexthop_bank && (entry->before[0] & BIT(0)))
+-		entry->owned[0] |= GENMASK(8, 7);
++	if (bank == &nexthop_bank && (entry->journal.words[0].before & BIT(0)))
++		entry->journal.words[0].mask |= GENMASK(8, 7);
+ 
+ 	for (i = 0; i < dep_count; i++)
+ 		deps[i]->pins++;
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_owner.c b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_owner.c
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow_owner.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_owner.c
+@@ -15,13 +15,20 @@
+ #define PPE_FLOW_CAPACITY	2048
+ #define PPE_FLOW_DIRECT_BASE	0x240000
+ #define PPE_FLOW_DIRECT_STRIDE	32
++#define PPE_FLOW_TREE_BASE	0x30000
++#define PPE_FLOW_QOS_BASE	0x80000
++#define PPE_FLOW_AUX_STRIDE	16
+ 
+ enum ppe_owned_flow_stage {
+ 	PPE_OWNED_FLOW_INSERT,
+ 	PPE_OWNED_FLOW_REJECT_CHECK,
+ 	PPE_OWNED_FLOW_VERIFY,
++	PPE_OWNED_FLOW_AUX_CAPTURE,
++	PPE_OWNED_FLOW_AUX_INSTALL,
+ 	PPE_OWNED_FLOW_INACTIVE,
+ 	PPE_OWNED_FLOW_RETIRE_CHECK,
++	PPE_OWNED_FLOW_AUX_RETIRE_VERIFY,
++	PPE_OWNED_FLOW_AUX_RESTORE,
+ 	PPE_OWNED_FLOW_DELETE,
+ 	PPE_OWNED_FLOW_QUARANTINED,
+ };
+@@ -33,6 +40,8 @@
+ 	struct ppe_indexed_entry *nexthop;
+ 	struct ppe_flow_request row;
+ 	struct ppe_flow_ticket ticket;
++	struct ppe_flow_metadata metadata;
++	struct ppe_masked_journal auxiliary;
+ 	u64 serial;
+ 	u16 index;
+ 	bool has_index;
+@@ -223,6 +232,72 @@
+ 	return ret;
+ }
+ 
++/* Stock tree-map entry and MPPE flow-policer mask, at original base index. */
++static int ppe_owned_flow_capture_aux(struct ppe_device *ppe, struct ppe_owned_flow *flow)
++{
++	const struct ppe_flow_metadata *m = &flow->metadata;
++	u32 offset = flow->index * PPE_FLOW_AUX_STRIDE;
++
++	flow->auxiliary = (struct ppe_masked_journal) {
++		.count = 3,
++		.words = {
++			{ .reg = PPE_FLOW_TREE_BASE + offset,
++			  .mask = U32_MAX,
++			  .target = m->identifier | (u32)m->wifi_qos << 24 },
++			{ .reg = PPE_FLOW_TREE_BASE + offset + 4,
++			  .mask = GENMASK(2, 0),
++			  .target = (u32)m->wifi_qos_valid | (u32)m->type << 1 },
++			{ .reg = PPE_FLOW_QOS_BASE + offset + 4,
++			  .mask = GENMASK(9, 2), .target = 0 },
++		},
++	};
++	return ppe_masked_capture(ppe, &flow->auxiliary);
++}
++
++static int ppe_owned_flow_aux_progress(struct ppe_device *ppe, struct ppe_owned_flow *flow)
++{
++	struct ppe_flow_engine *engine = &ppe->flow_engine;
++	int ret;
++
++	switch (flow->stage) {
++	case PPE_OWNED_FLOW_AUX_CAPTURE:
++		ret = ppe_owned_flow_capture_aux(ppe, flow);
++		if (!ret)
++			flow->stage = PPE_OWNED_FLOW_AUX_INSTALL;
++		break;
++	case PPE_OWNED_FLOW_AUX_INSTALL:
++		ret = ppe_masked_transition(ppe, &flow->auxiliary, false);
++		if (!ret) {
++			flow->stage = PPE_OWNED_FLOW_INACTIVE;
++			engine->flow_pending = NULL;
++		}
++		break;
++	case PPE_OWNED_FLOW_AUX_RETIRE_VERIFY:
++		ret = ppe_masked_verify(ppe, &flow->auxiliary);
++		if (!ret)
++			flow->stage = PPE_OWNED_FLOW_AUX_RESTORE;
++		break;
++	case PPE_OWNED_FLOW_AUX_RESTORE:
++		ret = ppe_masked_transition(ppe, &flow->auxiliary, true);
++		if (!ret)
++			flow->stage = PPE_OWNED_FLOW_DELETE;
++		break;
++	default:
++		return -EINVAL;
++	}
++	if (ret == -EPROTO)
++		flow->stage = PPE_OWNED_FLOW_QUARANTINED;
++	return ret;
++}
++
++static bool ppe_owned_flow_aux_stage(enum ppe_owned_flow_stage stage)
++{
++	return stage == PPE_OWNED_FLOW_AUX_CAPTURE ||
++	       stage == PPE_OWNED_FLOW_AUX_INSTALL ||
++	       stage == PPE_OWNED_FLOW_AUX_RETIRE_VERIFY ||
++	       stage == PPE_OWNED_FLOW_AUX_RESTORE;
++}
++
+ static int ppe_owned_flow_progress(struct ppe_device *ppe, struct ppe_owned_flow *flow,
+ 				   struct ppe_owned_flow_ref *ref)
+ {
+@@ -231,9 +306,32 @@
+ 	struct ppe_flow_reply result;
+ 	int ret;
+ 
+-	if (flow->stage == PPE_OWNED_FLOW_QUARANTINED)
++	if (flow->stage == PPE_OWNED_FLOW_QUARANTINED ||
++	    engine->state == PPE_FLOW_QUARANTINED)
+ 		return -EIO;
++	/* On resumption of a direct transition (or a not-yet-issued
++	 * delete), verify that the exact original row remains inactive.
++	 * An already-issued delete is observed, never re-read as present.
++	 */
++	if (ppe_owned_flow_aux_stage(flow->stage) ||
++	    (flow->stage == PPE_OWNED_FLOW_DELETE && !flow->ticket.serial)) {
++		u32 observed[PPE_FLOW_ROW_WORDS] = {};
++
++		if (engine->state != PPE_FLOW_IDLE)
++			return -EBUSY;
++		ret = ppe_owned_flow_read(ppe, &flow->row, flow->index, observed);
++		if (ret)
++			return ret;
++		if (!ppe_owned_flow_row_equal(&flow->row, observed))
++			goto uncertain;
++	}
+ 	for (;;) {
++		if (ppe_owned_flow_aux_stage(flow->stage)) {
++			ret = ppe_owned_flow_aux_progress(ppe, flow);
++			if (ret || flow->stage == PPE_OWNED_FLOW_INACTIVE)
++				return ret;
++			continue;
++		}
+ 		if (flow->stage == PPE_OWNED_FLOW_REJECT_CHECK) {
+ 			if (engine->state != PPE_FLOW_IDLE)
+ 				return -EBUSY;
+@@ -281,13 +379,12 @@
+ 		case PPE_OWNED_FLOW_VERIFY:
+ 			if (!ppe_owned_flow_row_equal(&flow->row, result.row))
+ 				goto uncertain;
+-			flow->stage = PPE_OWNED_FLOW_INACTIVE;
+-			engine->flow_pending = NULL;
+-			return 0;
++			flow->stage = PPE_OWNED_FLOW_AUX_CAPTURE;
++			break;
+ 		case PPE_OWNED_FLOW_RETIRE_CHECK:
+ 			if (!ppe_owned_flow_row_equal(&flow->row, result.row))
+ 				goto uncertain;
+-			flow->stage = PPE_OWNED_FLOW_DELETE;
++			flow->stage = PPE_OWNED_FLOW_AUX_RETIRE_VERIFY;
+ 			break;
+ 		case PPE_OWNED_FLOW_DELETE:
+ 			ppe_owned_flow_free(ppe, flow, ref);
+@@ -366,6 +463,7 @@
+ 
+ static int ppe_owned_flow_install_locked(struct ppe_device *ppe,
+ 					 const struct ppe_flow_fields *fields,
++					 const struct ppe_flow_metadata *metadata,
+ 					 const struct ppe_host_ref *host,
+ 					 const struct ppe_indexed_ref *source_l3,
+ 					 const struct ppe_indexed_ref *nexthop,
+@@ -402,6 +500,7 @@
+ 		}
+ 	}
+ 
++	flow->metadata = *metadata;
+ 	flow->serial = engine->next_flow_serial++;
+ 	flow->stage = PPE_OWNED_FLOW_INSERT;
+ 	flow->next = engine->flows;
+@@ -420,6 +519,7 @@
+ }
+ 
+ int ppe_owned_flow_install(struct ppe_device *ppe, const struct ppe_flow_fields *fields,
++			   const struct ppe_flow_metadata *metadata,
+ 			   const struct ppe_host_ref *host,
+ 			   const struct ppe_indexed_ref *source_l3,
+ 			   const struct ppe_indexed_ref *nexthop,
+@@ -428,13 +528,18 @@
+ 	struct ppe_flow_request checked;
+ 	int ret;
+ 
+-	if (!ppe || !fields || !host || !ref || ref->owner || ref->generation || ref->serial ||
++	if (!ppe || !fields || !metadata || !host || !ref ||
++	    ref->owner || ref->generation || ref->serial ||
+ 	    fields->host_index || fields->source_l3 ||
+ 	    fields->source_l3_valid != !!source_l3 ||
+ 	    ppe_owned_flow_needs_next(fields) != !!nexthop)
+ 		return -EINVAL;
+ 	if (ppe->type != IPQ5332_PPE)
+ 		return -EOPNOTSUPP;
++	if (metadata->type != PPE_FLOW_QOS_TREE && metadata->type != PPE_FLOW_QOS_COOKIE)
++		return -EINVAL;
++	if (metadata->identifier > (metadata->type == PPE_FLOW_QOS_TREE ? 0xffffff : 0xffff))
++		return -ERANGE;
+ 	/* Validate the full shape and all non-projected fields before MMIO. */
+ 	if ((fields->forwarding == PPE_FLOW_ROUTE && fields->action.route.next_hop) ||
+ 	    (fields->forwarding == PPE_FLOW_BRIDGE && fields->action.bridge.next_hop) ||
+@@ -446,7 +551,7 @@
+ 		return ret;
+ 
+ 	mutex_lock(&ppe->flow_engine.lock);
+-	ret = ppe_owned_flow_install_locked(ppe, fields, host, source_l3, nexthop, ref);
++	ret = ppe_owned_flow_install_locked(ppe, fields, metadata, host, source_l3, nexthop, ref);
+ 	mutex_unlock(&ppe->flow_engine.lock);
+ 	return ret;
+ }
+@@ -499,6 +604,11 @@
+ 			flow->stage = PPE_OWNED_FLOW_QUARANTINED;
+ 			ret = -EPROTO;
+ 		}
++		if (!ret) {
++			ret = ppe_masked_verify(ppe, &flow->auxiliary);
++			if (ret == -EPROTO)
++				flow->stage = PPE_OWNED_FLOW_QUARANTINED;
++		}
+ 		if (!ret)
+ 			*index = flow->index;
+ 	}
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_masked_journal.c b/drivers/net/ethernet/qualcomm/ppe/ppe_masked_journal.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_masked_journal.c
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Common direct-register transaction journal for original PPE owners. */
++#include <linux/errno.h>
++#include <linux/regmap.h>
++
++#include "ppe.h"
++#include "ppe_flow_engine_private.h"
++
++int ppe_masked_capture(struct ppe_device *ppe, struct ppe_masked_journal *journal)
++{
++	unsigned int i;
++	int ret;
++
++	lockdep_assert_held(&ppe->flow_engine.lock);
++	if (!journal->count || journal->count > PPE_MASKED_WORDS_MAX)
++		return -EINVAL;
++	for (i = 0; i < journal->count; i++) {
++		struct ppe_masked_word *word = &journal->words[i];
++
++		ret = regmap_read(ppe->regmap, word->reg, &word->before);
++		if (ret)
++			return ret;
++		word->target = (word->before & ~word->mask) | (word->target & word->mask);
++	}
++	return 0;
++}
++
++int ppe_masked_verify(struct ppe_device *ppe, const struct ppe_masked_journal *journal)
++{
++	unsigned int i;
++	u32 observed;
++	int ret;
++
++	lockdep_assert_held(&ppe->flow_engine.lock);
++	for (i = 0; i < journal->count; i++) {
++		const struct ppe_masked_word *word = &journal->words[i];
++
++		ret = regmap_read(ppe->regmap, word->reg, &observed);
++		if (ret)
++			return ret;
++		if ((observed ^ word->target) & word->mask)
++			return -EPROTO;
++	}
++	return 0;
++}
++
++/*
++ * Original or intended owned bits are the only admissible intermediate
++ * values. Validate the entire journal before any write, preserve
++ * unrelated fields, and observe the final effect. A failed write is
++ * never interpreted as proof that no bits changed.
++ */
++int ppe_masked_transition(struct ppe_device *ppe, const struct ppe_masked_journal *journal,
++			  bool restore)
++{
++	u32 observed[PPE_MASKED_WORDS_MAX];
++	unsigned int i;
++	bool complete = true;
++	int ret;
++
++	lockdep_assert_held(&ppe->flow_engine.lock);
++	for (i = 0; i < journal->count; i++) {
++		const struct ppe_masked_word *word = &journal->words[i];
++
++		ret = regmap_read(ppe->regmap, word->reg, &observed[i]);
++		if (ret)
++			return ret;
++		if (((observed[i] ^ word->before) & word->mask) &&
++		    ((observed[i] ^ word->target) & word->mask))
++			return -EPROTO;
++	}
++	for (i = 0; i < journal->count; i++) {
++		unsigned int index = restore && journal->reverse_restore ?
++				     journal->count - 1 - i : i;
++		const struct ppe_masked_word *word = &journal->words[index];
++		u32 desired = restore ? word->before : word->target;
++
++		if (!((observed[index] ^ desired) & word->mask))
++			continue;
++		ret = regmap_update_bits(ppe->regmap, word->reg, word->mask, desired);
++		if (ret)
++			return ret;
++	}
++	for (i = 0; i < journal->count; i++) {
++		const struct ppe_masked_word *word = &journal->words[i];
++		u32 desired = restore ? word->before : word->target;
++
++		ret = regmap_read(ppe->regmap, word->reg, &observed[i]);
++		if (ret)
++			return ret;
++		if (((observed[i] ^ word->before) & word->mask) &&
++		    ((observed[i] ^ word->target) & word->mask))
++			return -EPROTO;
++		if ((observed[i] ^ desired) & word->mask)
++			complete = false;
++	}
++	return complete ? 0 : -EAGAIN;
++}
