@@ -876,6 +876,23 @@ static void retained_recovery(struct qcom_ppe_ds_lease *lease,
 		assert(qcom_ppe_ds_recover(lease, 2, &indices) == -EBUSY);
 		retained_cleanup(lease);
 	}
+	/* External VP configuration remains part of the retained provider
+	 * inventory, not merely an allocated software token. */
+	exchange_setup(lease, counts);
+	assert(!qcom_ppe_ds_vp_reserve(lease, 7, 1, &vp));
+	assert(!qcom_ppe_ds_vp_prepare(lease, &vp));
+	observed_stop(lease);
+	u32 *queue = ppe_reg(PPE_UCAST_QUEUE_MAP_TBL_ADDR +
+		PPE_UCAST_QUEUE_MAP_TBL_INC * vp.port);
+	u32 saved_queue = *queue;
+	*queue ^= 0x10;
+	before = writes; indices = untouched;
+	assert(qcom_ppe_ds_recover(lease, 1, &indices) == -EIO);
+	assert(writes == before && !memcmp(&indices, &untouched, sizeof(indices)));
+	assert(live == 4 && maps_live == 4);
+	*queue = saved_queue;
+	assert(!qcom_ppe_ds_vp_release(lease, &vp));
+	retained_cleanup(lease);
 	/* Every ambiguous host cursor write must latch failure, regardless
 	 * of whether the write reached the original device. */
 	for (unsigned i = 0; i < 4; i++) {

@@ -145,7 +145,7 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
  		goto out;
  	ret = edma_ds_read(lease, EDMA_REG_TXCMPL_PROD_IDX(c), &prod);
  	if (ret)
-@@ -1416,52 +1453,232 @@
+@@ -1416,52 +1453,263 @@
  	lease->prepared = false;
  }
  
@@ -278,6 +278,34 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
 +	       lease->reg_dirty == lease->reg_count;
 +}
 +
++static u32 edma_ds_vp_queue_reg(const struct qcom_ppe_ds_vp *vp, u32 src);
++static bool edma_ds_vp_valid(const struct qcom_ppe_ds_vp *vp);
++
++static int edma_ds_verify_vps(struct qcom_ppe_ds_lease *lease)
++{
++	u32 expected = (lease->resources.queue_start << 4) | edma_ds_profile(lease);
++	u32 i, j, value;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(lease->vps); i++) {
++		const struct edma_ds_vp_slot *slot = &lease->vps[i];
++
++		if (!slot->ready && !slot->dirty)
++			continue;
++		if (!edma_ds_vp_valid(&slot->token) || !slot->ready ||
++		    slot->dirty != ARRAY_SIZE(slot->old))
++			return -EIO;
++		for (j = 0; j < ARRAY_SIZE(slot->old); j++) {
++			ret = regmap_read(lease->context->ppe_dev->regmap,
++					  edma_ds_vp_queue_reg(&slot->token, j),
++					  &value);
++			if (ret || (value & EDMA_DS_QUEUE_FIELDS) != expected)
++				return ret ?: -EIO;
++		}
++	}
++	return 0;
++}
++
 +/* Verify original registration, host cursor ownership and unchanged peer
 + * observations. All provider locks are held. Neither this readback nor
 + * the local stop acknowledgment is a bilateral fence.
@@ -315,6 +343,9 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
 +		if (ret || (value & change->mask) != want)
 +			return ret ?: -EIO;
 +	}
++	ret = edma_ds_verify_vps(lease);
++	if (ret)
++		return ret;
 +	for (i = 0; i < DS_CURSOR_COUNT; i++) {
 +		ret = edma_ds_read(lease, cursors[i].peer, &value);
 +		if (ret || (value & U16_MAX) != cursors[i].value)
@@ -412,7 +443,7 @@ diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_ds.c b/drivers/net/ethernet/
  }
  
  /*
-@@ -1733,6 +1950,7 @@
+@@ -1733,6 +1981,7 @@
  		lease->running = false;
  		lease->stopping = false;
  		lease->retirement_cursors = false;
