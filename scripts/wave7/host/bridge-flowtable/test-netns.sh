@@ -2,6 +2,27 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Run only in a dedicated guest or isolated user/mount/network namespace.
 set -Eeuo pipefail
+# One authoritative matrix for guest execution and host-side admission.
+for_each_case() {
+    local callback=$1 family proto topology action
+    for family in 4 6; do
+        for proto in tcp udp; do
+            for topology in plain pvid upper tagged tag-pop-pvid tag-pop-other; do
+                "$callback" "$family" "$proto" "$topology" none
+            done
+        done
+    done
+    for action in isolation stp fdb age rules locked detach mtu promisc; do
+        "$callback" 4 udp plain "$action"
+    done
+    "$callback" 4 udp pvid vlan-change
+    "$callback" 4 udp pvid pvid-move
+}
+list_case() { printf '%s-%s-%s-%s\n' "$@"; }
+if [[ $# == 1 && $1 == --list-cases ]]; then
+    for_each_case list_case
+    exit
+fi
 [[ $# -ge 2 && $# -le 4 ]] || { echo 'usage: test-netns.sh baseline|accelerated ECHO_PEER [CASE [--split-cpus]]' >&2; exit 2; }
 mode=$1
 peer=$(realpath -e "$2")
@@ -22,12 +43,12 @@ scratch=$(mktemp -d)
 a="w7-$BASHPID-a"
 b="w7-$BASHPID-b"
 sw="w7-$BASHPID-sw"
-server_pid= client_pid=
+server_pid='' client_pid=''
 cleanup_case() {
     for pid in "$client_pid" "$server_pid"; do
         if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :; fi
     done
-    client_pid= server_pid=
+    client_pid='' server_pid=''
     for ns in "$a" "$b" "$sw"; do ip netns del "$ns" 2>/dev/null || :; done
 }
 cleanup() {
@@ -151,7 +172,11 @@ table inet endpoint {
 }
 EOF
     done
-    local ft='' admit=''
+    local ft='' admit='' mirror=''
+    if [[ $action == promisc ]]; then
+        mirror='counter local_rx {}
+    chain input { type filter hook input priority 0; policy accept; meta l4proto udp counter name local_rx; }'
+    fi
     if [[ $mode == accelerated ]]; then
         ft="flowtable f { hook ingress priority 0; devices = { $pa, $pb }; counter; }"
         admit="meta l4proto $proto ct state established flow add @f"
@@ -161,6 +186,7 @@ table bridge wave {
     counter slow_ab {}
     counter slow_ba {}
     $ft
+    $mirror
     chain forward {
         type filter hook forward priority 0; policy accept;
         iifname "$pa" meta l4proto $proto counter name slow_ab
@@ -175,7 +201,7 @@ EOF
     server_pid=$!
     wait_file "$gate/ready" "$server_pid" || fail "$name server not ready"
     local role=client
-    case "$action" in isolation|stp|fdb|rules|locked|detach|vlan-change) role=client-block;; esac
+    case "$action" in isolation|stp|fdb|rules|locked|detach|vlan-change|mtu) role=client-block;; esac
     ip netns exec "$a" "${client_prefix[@]}" "$peer" "$role" "$proto" "$dest" "$gate" > "$gate/client.log" 2>&1 &
     client_pid=$!
     wait_file "$gate/phase" "$client_pid" || fail "$name first phase"
@@ -211,6 +237,8 @@ EOF
                 fail "$name tagged traffic unexpectedly admitted"
         fi
     fi
+    local local_rx=0
+    if [[ $action == promisc ]]; then local_rx=$(counter "$sw" bridge wave local_rx); fi
     case "$action" in
         none) ;;
         isolation)
@@ -224,6 +252,17 @@ EOF
             bridge_ns fdb del 02:00:00:00:00:01 dev "$pa" master ;;
         detach) ip -n "$sw" link set "$pb" nomaster ;;
         vlan-change) bridge_ns vlan del dev "$pb" vid 17 ;;
+        pvid-move)
+            # Both ports still have a valid bidirectional path, but its
+            # VLAN identity is not the one admitted by the old flow.
+            for dev in "$pa" "$pb"; do bridge_ns vlan add dev "$dev" vid 23 pvid untagged; done
+            bridge_ns fdb replace 02:00:00:00:00:01 dev "$pa" master static vlan 23
+            bridge_ns fdb replace 02:00:00:00:00:02 dev "$pb" master static vlan 23 ;;
+        mtu)
+            # A 512-byte UDP payload can no longer traverse this port.
+            ip -n "$sw" link set "$pb" mtu 400
+            ip -n "$sw" -o link show "$pb" | awk '/ mtu 400 /{ok=1} END{exit !ok}' || fail "$name MTU unchanged" ;;
+        promisc) ip -n "$sw" link set br0 promisc on ;;
         fdb)
             ip -n "$sw" link add p3 type veth peer name sink
             ip -n "$sw" link set p3 master br0
@@ -255,6 +294,17 @@ EOF
         wait "$server_pid" || fail "$name server failed"
         server_pid=
         awk '/^PEER_COMPLETE$/{ok=1} END{exit !ok}' "$gate/client.log" || fail "$name missing peer witness"
+        case "$action" in
+            age|pvid-move)
+                # Delivery alone would also pass with an obsolete shortcut.
+                # The first packet must return to the ordinary bridge.
+                (( $(counter "$sw" bridge wave slow_ab) > slow_ab )) || fail "$name stale shortcut survived path change" ;;
+            promisc)
+                # The bridge's local input path must receive each request
+                # and reply, while forwarding still delivers both ways.
+                (( $(counter "$sw" bridge wave local_rx) - local_rx >= 128 )) || fail "$name missing local promiscuous delivery"
+                (( $(counter "$sw" bridge wave slow_ab) - slow_ab >= 64 && $(counter "$sw" bridge wave slow_ba) - slow_ba >= 64 )) || fail "$name promiscuous traffic bypassed bridge" ;;
+        esac
     fi
     echo "PASS $mode $name"
     cleanup_case
@@ -262,15 +312,6 @@ EOF
 }
 
 passed=0
-for family in 4 6; do
-    for proto in tcp udp; do
-        for topology in plain pvid upper tagged tag-pop-pvid tag-pop-other; do
-            run_case "$family" "$proto" "$topology" none
-        done
-    done
-done
-# Live policy changes after the flow is demonstrably accelerated.
-for action in isolation stp fdb age rules locked detach; do run_case 4 udp plain "$action"; done
-run_case 4 udp pvid vlan-change
+for_each_case run_case
 (( passed > 0 )) || fail "unknown case $selected"
 echo "BRIDGE_FLOWTABLE_TEST_PASS mode=$mode cases=$passed"
