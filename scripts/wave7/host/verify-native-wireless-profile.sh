@@ -12,6 +12,21 @@ cd "$(git rev-parse --show-toplevel)"
 scratch=$(realpath "$1")
 work=$(mktemp -d "$scratch/native-wireless-profile.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
+# The actual hostapd Makefile gates AC/AX/BE on hidden selections made
+# by driver packages. Retain them even when the C stack is entirely absent.
+check_native_userspace() {
+    local config=$1 feature pkg
+    for feature in 11AC 11AX 11BE; do
+        grep -Fxq "CONFIG_DRIVER_${feature}_SUPPORT=y" "$config"
+    done
+    for pkg in iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
+        ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr \
+        kmod-qrtr-smd kmod-qrtr-mhi kmod-mhi-bus; do
+        grep -Fxq "CONFIG_PACKAGE_$pkg=y" "$config"
+    done
+    grep -Fxq 'CONFIG_WIFI_SCRIPTS_UCODE=y' "$config"
+}
+
 base=scripts/wave7/acer-wave7.config
 fragment=scripts/wave7/native-wireless-qualification.config
 conf=scripts/config/conf
@@ -23,17 +38,7 @@ grep -Fxq 'CONFIG_RUST_TOOLCHAIN_PREBUILT=y' "$work/native.config"
 grep -Fxq 'CONFIG_KERNEL_RUST=y' "$work/native.config"
 grep -Fxq 'CONFIG_BUILD_BINDGEN=y' "$work/native.config"
 grep -Fxq 'CONFIG_PACKAGE_kmod-wireless-redox-qualification=m' "$work/native.config"
-# The actual hostapd Makefile gates AC/AX/BE on hidden selections made
-# by driver packages. Retain them even when the C stack is entirely absent.
-for feature in 11AC 11AX 11BE; do
-    grep -Fxq "CONFIG_DRIVER_${feature}_SUPPORT=y" "$work/native.config"
-done
-for pkg in iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
-    ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr \
-    kmod-qrtr-smd kmod-qrtr-mhi kmod-mhi-bus; do
-    grep -Fxq "CONFIG_PACKAGE_$pkg=y" "$work/native.config"
-done
-grep -Fxq 'CONFIG_WIFI_SCRIPTS_UCODE=y' "$work/native.config"
+check_native_userspace "$work/native.config"
 require_no_match -Eq '^CONFIG_PACKAGE_kmod-qcom-qmi-helpers=[ym]' "$work/native.config"
 
 require_no_match -Eq '^CONFIG_PACKAGE_kmod-(ath12k|ath|mac80211|cfg80211)=[ym]' "$work/native.config"
@@ -98,15 +103,7 @@ for profile in stock native conflict; do
 done
 require_no_match -Eq '^CONFIG_TARGET_(MULTI_PROFILE|qualcommbe_ipq53xx_DEVICE_acer_wave7)=y' "$work/production.config"
 require_no_match -Eq '^CONFIG_PACKAGE_kmod-(ath12k|ath|mac80211|cfg80211|qcom-qmi-helpers|wireless-redox-qualification)=[ym]' "$work/production.config"
-for feature in 11AC 11AX 11BE; do
-    grep -Fxq "CONFIG_DRIVER_${feature}_SUPPORT=y" "$work/production.config"
-done
-for pkg in iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
-    ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr \
-    kmod-qrtr-smd kmod-qrtr-mhi kmod-mhi-bus; do
-    grep -Fxq "CONFIG_PACKAGE_$pkg=y" "$work/production.config"
-done
-grep -Fxq 'CONFIG_WIFI_SCRIPTS_UCODE=y' "$work/production.config"
+check_native_userspace "$work/production.config"
 for profile in stock native conflict; do
     require_no_match -Eq '^CONFIG_PACKAGE_kmod-wireless-redox-ath12k=[ym]' "$work/$profile.config"
 done
