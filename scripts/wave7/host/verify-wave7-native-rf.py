@@ -70,8 +70,8 @@ def verify_recovery_irqs(nodes, props):
 
 
 def main():
-    if len(sys.argv) != 4 or sys.argv[1] not in ('5g', '6g'):
-        sys.exit('usage: verify-wave7-native-rf.py 5g|6g NAND_DTB RAM_DTB')
+    if len(sys.argv) < 3 or sys.argv[1] not in ('5g', '6g'):
+        sys.exit('usage: verify-wave7-native-rf.py 5g|6g DTB...')
     band = sys.argv[1]
     helper = runpy.run_path(str(Path(__file__).with_name(
         'wmi-transport-lifetime') / 'band-profile.py'))
@@ -79,7 +79,7 @@ def main():
         data = Path(path).read_bytes()
         helper['verify_rf_dtb'](data, band + '80')
         verify_recovery_irqs(*helper['properties'](data))
-    print(f'Wave7 native RF {band}: both exact DTBs select matching RF path and independent recovery IRQs')
+    print(f'Wave7 native RF {band}: {len(sys.argv)-2} exact DTBs select matching RF path and independent recovery IRQs')
 
 
 if __name__ == '__main__':

@@ -1,0 +1,20 @@
+Subject: [PATCH] nl80211: Allow hostapd on AP-only wiphys
+
+The nl80211 capability check currently requires a station authentication
+or connect command even when hostapd is running on an AP-capable wiphy.
+Hostapd uses the AP commands for that role. Keep the existing station
+command requirement for supplicant instances and for wiphys that do not
+advertise the AP interface type.
+
+--- a/src/drivers/driver_nl80211_capa.c
++++ b/src/drivers/driver_nl80211_capa.c
+@@ -1649,7 +1649,8 @@ static int wpa_driver_nl80211_get_info(st
+ 
+ 	if (info->auth_supported)
+ 		drv->capa.flags |= WPA_DRIVER_FLAGS_SME;
+-	else if (!info->connect_supported) {
++	else if (!info->connect_supported &&
++		 !(drv->hostapd && (drv->capa.flags & WPA_DRIVER_FLAGS_AP))) {
+ 		wpa_printf(MSG_INFO, "nl80211: Driver does not support "
+ 			   "authentication/association or connect commands");
+ 		info->error = 1;
