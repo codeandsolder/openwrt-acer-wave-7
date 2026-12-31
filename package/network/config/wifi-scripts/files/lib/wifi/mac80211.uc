@@ -1,10 +1,15 @@
 #!/usr/bin/env ucode
-import { readfile } from "fs";
+import { access, readfile } from "fs";
 import * as uci from 'uci';
 import { board_wlan } from 'wifi.utils';
 
 const bands_order = [ "60G", "6G", "5G", "2G" ];
 const htmode_order = [ "EHT", "HE", "VHT", "HT" ];
+
+// Generate disabled radios until the operator explicitly configures the
+// retained diagnostic AP. Board defaults may contain provisioned WPA keys.
+const coldboot_ap = access("/sys/firmware/devicetree/base/chosen/wireless-redox,coldboot-diagnostic") &&
+	access("/etc/wave7/native-radio-firmware-ap.sha256");
 
 let wlan = board_wlan();
 if (!wlan)
@@ -107,9 +112,11 @@ for (let phy_name, phy in wlan) {
 			encryption = 'none';
 		}
 		if (wlan.defaults) {
-			defaults = wlan.defaults.ssids?.[band_name]?.ssid ? wlan.defaults.ssids?.[band_name] : wlan.defaults.ssids?.all;
 			country = wlan.defaults.country;
-			num_global_macaddr = wlan.defaults.ssids?.[band_name]?.mac_count;
+			if (!coldboot_ap) {
+				defaults = wlan.defaults.ssids?.[band_name]?.ssid ? wlan.defaults.ssids?.[band_name] : wlan.defaults.ssids?.all;
+				num_global_macaddr = wlan.defaults.ssids?.[band_name]?.mac_count;
+			}
 		}
 
 		if (provision_country)

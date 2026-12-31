@@ -330,6 +330,18 @@ Do not use `wifi up` (it runs down, reload, then up); write the explicit
 RAM-only UCI configuration before one `wifi reload`. Do not issue a
 second reload, down, reconf or retry after exposure.
 
+When both the diagnostic DT property and the AP package firmware manifest
+are present, Wi-Fi discovery generates disabled default BSS sections.
+Provisioned SSIDs and keys, including U-Boot wireless defaults, do not
+enable a BSS on this profile. An existing explicit UCI configuration is
+preserved. The offline replay uses the signed ARM64 ucode and UCI
+executables with synthetic board defaults and checks both profile markers
+independently.
+
+```sh
+scripts/wave7/host/tests/coldboot-ap-wifi-defaults.sh "$VERIFIED_RAM_ROOT" "$OUT"
+```
+
 The ordinary wifi-scripts owner now recognizes the existing diagnostic
 DT property. Empty or disabled device configuration does not consume an
 attempt. Before running the first actual wireless setup handler it
@@ -356,6 +368,36 @@ reset and full stock/NAND restoration. The subsequent live encrypted
 proof still requires an actual AP owner, approved RF channel, SAE/PMF
 peer association and measured traffic; a netifd up notification is
 not acceptance.
+
+### Observe LAN and routing during the admitted AP trial
+
+Keep one wired management port connected to `br-lan`. On a fresh Wave7
+root, `lan`, `lan1`, `lan2`, and `game` are all LAN ports, and the
+default management address is `192.168.76.1/24`. Use the explicit BSS
+configuration with `option network 'lan'`. Set any independent uplink
+configuration before AP exposure. For an ordinary DHCP uplink, assign one
+dedicated Ethernet port to the `wan` interface and remove that port from
+the `br-lan` port list. The default firewall already forwards LAN to WAN
+with IPv4 masquerading.
+
+From the wired management session, set `AP_IFACE` to the interface name
+used in the admitted BSS configuration. After the single `wifi reload`, check LAN and
+bridge membership, the forwarding state, and the active AP.
+
+```sh
+ubus call network.interface.lan status | jsonfilter -e '@.up' -e '@.l3_device'
+readlink "/sys/class/net/$AP_IFACE/master"
+cat "/sys/class/net/br-lan/brif/$AP_IFACE/state"
+ubus call "hostapd.$AP_IFACE" get_status | jsonfilter -e '@.status' -e '@.freq'
+```
+
+Expect LAN up on `br-lan`, the AP interface's master to resolve to
+`br-lan`, bridge port state `3` (forwarding), and hostapd `ENABLED` with
+the admitted frequency. For datapath evidence, have one qualified station
+join, obtain a lease on the LAN subnet and exchange traffic with an
+independent wired LAN peer. If a distinct WAN is configured, also record
+its active gateway and exchange traffic with a controlled off-subnet
+endpoint. Capture those observations separately from bridge state.
 
 Offline verification runs the packaged ucode modules on the actual
 retained ARM64 ucode, libubox timer and ubus implementations, under
