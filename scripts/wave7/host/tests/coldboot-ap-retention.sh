@@ -3,17 +3,7 @@
 # Exercise the exact packaged ucode owners with the retained target runtime.
 # Never starts a radio, connects to a host bus, or writes the admitted root.
 set -euo pipefail
-umask 077
-here=$(cd -- "$(dirname -- "$0")" && pwd)
-repo=$(git -C "$here" rev-parse --show-toplevel)
-[[ $# == 2 ]] || { echo "usage: $0 VERIFIED_RAM_ROOT NEW_RECEIPT" >&2; exit 2; }
-root=$(realpath -e "$1")
-[[ -d $root && $root != / ]] || exit 2
-mkdir -- "$2"
-out=$(realpath -e "$2")
-printf 'incomplete\n' >"$out/status"
-tmp=$(mktemp -d "$out/fixture.XXXXXXXX")
-trap 'rm -rf -- "$tmp"' EXIT
+source "$(dirname -- "$0")/coldboot-ap-fixture.sh"
 source_path=package/network/config/wifi-scripts/files/lib/netifd
 source_dir="$repo/$source_path"
 baseline=0742d38ae2bb2d795ed2d9e7d0e1ffe818f5a277
@@ -40,7 +30,7 @@ sha256sum "${owner_files[@]/#/$source_dir/}" \
     "$root/usr/bin/ucode" "$root/sbin/ubusd" "$root/bin/ubus" \
     "$root/lib/ld-musl-aarch64.so.1" "$root/usr/lib/ucode"/*.so \
     "$here/coldboot-ap-retention.uc" "$here/coldboot-ap-manager.uc" \
-    "$here/coldboot-ap-bus.uc" "$here/coldboot-ap-retention.sh" >"$out/inputs.sha256"
+    "$here/coldboot-ap-bus.uc" "$here/coldboot-ap-retention.sh" "$here/coldboot-ap-fixture.sh" >"$out/inputs.sha256"
 
 sandbox=(bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --new-session
     --ro-bind / / --tmpfs /tmp --tmpfs /run --dir /run/ubus --tmpfs /sys
