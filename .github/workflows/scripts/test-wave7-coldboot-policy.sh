@@ -145,6 +145,11 @@ CONFIG_IKCONFIG_PROC=y
 CONFIG_PANIC_TIMEOUT=0
 CONFIG_FRAME_WARN=2048
 CONFIG_WERROR=y
+CONFIG_REMOTEPROC=y
+CONFIG_REMOTEPROC_SYSFS_LOCK=y
+CONFIG_QCOM_Q6V5_MPD=y
+CONFIG_QCOM_Q6V5_MPD_RETAINED=y
+# CONFIG_REMOTEPROC_CDEV is not set
 CONFIG
 guard="$repo/scripts/wave7/verify-native-coldboot-image.sh"
 mkdir -p "$root/etc/sysctl.d" "$root/etc/rc.d"
@@ -156,9 +161,13 @@ reject "$guard" "$work/profile" "$work/kernel" "$root"
 ln -s ../init.d/wave7-firstboot-failsafe "$root/etc/rc.d/S99wave7-firstboot-failsafe"
 "$guard" "$work/profile" "$work/kernel" "$root"
 reject "$repo/scripts/wave7/verify-native-radio-image.sh" "$root"
-for bad in MODULE_UNLOAD WATCHDOG QCOM_WDT MAGIC_SYSRQ KEXEC KEXEC_FILE KEXEC_CORE CRASH_DUMP OF_DYNAMIC OF_OVERLAY DEBUG_FS; do
+for bad in MODULE_UNLOAD WATCHDOG QCOM_WDT MAGIC_SYSRQ KEXEC KEXEC_FILE KEXEC_CORE CRASH_DUMP OF_DYNAMIC OF_OVERLAY DEBUG_FS REMOTEPROC_CDEV; do
     cp "$work/kernel" "$work/bad-kernel"
     printf 'CONFIG_%s=y\n' "$bad" >> "$work/bad-kernel"
+    reject "$guard" "$work/profile" "$work/bad-kernel" "$root"
+done
+for needed in CONFIG_QCOM_Q6V5_MPD_RETAINED CONFIG_QCOM_Q6V5_MPD CONFIG_REMOTEPROC_CDEV CONFIG_REMOTEPROC_SYSFS_LOCK; do
+    sed "/^$needed=/d; /^# $needed is not set$/d" "$work/kernel" > "$work/bad-kernel"
     reject "$guard" "$work/profile" "$work/bad-kernel" "$root"
 done
 for bad in TARGET_ROOTFS_SQUASHFS TARGET_ROOTFS_TARGZ TARGET_ROOTFS_INITRAMFS_SEPARATE \

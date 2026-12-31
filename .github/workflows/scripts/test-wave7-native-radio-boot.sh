@@ -103,10 +103,50 @@ make_proc 17 "$root"
     [ "$(cat "$diagnostic/panic")" = 3 ]
     [ "$(cat "$diagnostic/mountinfo")" = "$rw_mount" ]
     address='7: br-lan inet 192.0.2.1/24 scope global br-lan'
-    # Never prepare an image with an exposed radio or an active watchdog.
-    printf 'running\n' > "$sys/class/remoteproc/remoteproc11/state"
+
+    # Refuse the exact original provider until all three processors are sealed.
+    driver="$sys/bus/platform/drivers/qcom-q6-mpd"
     deny
-    printf 'offline\n' > "$sys/class/remoteproc/remoteproc11/state"
+    mkdir -p "$driver"
+    for id in 3 11 17; do
+        proc="$sys/class/remoteproc/remoteproc$id"
+        printf 'disabled\n' > "$proc/recovery"
+        printf 'enabled\n' > "$proc/coredump"
+        printf 'fixture.mdt\n' > "$proc/firmware"
+        chmod 0444 "$proc/recovery" "$proc/coredump" "$proc/firmware" "$proc/state"
+    done
+    proc="$sys/class/remoteproc/remoteproc3"
+    for control in bind unbind; do
+        touch "$driver/$control"
+        deny
+        rm "$driver/$control"
+    done
+    touch "$proc/dev"
+    deny
+    rm "$proc/dev"
+    for attr in recovery coredump firmware state; do
+        chmod 0644 "$proc/$attr"
+        deny
+        chmod 0444 "$proc/$attr"
+    done
+    chmod 0644 "$proc/recovery"
+    printf 'enabled\n' > "$proc/recovery"
+    chmod 0444 "$proc/recovery"
+    deny
+    chmod 0644 "$proc/recovery"
+    printf 'disabled\n' > "$proc/recovery"
+    chmod 0444 "$proc/recovery"
+    [ "$(cat "$diagnostic/panic")" = 3 ]
+    [ "$(cat "$diagnostic/mountinfo")" = "$rw_mount" ]
+
+    # Never prepare an image with an exposed radio or an active watchdog.
+    chmod 0644 "$proc/state"
+    printf 'running\n' > "$proc/state"
+    chmod 0444 "$proc/state"
+    deny
+    chmod 0644 "$proc/state"
+    printf 'offline\n' > "$proc/state"
+    chmod 0444 "$proc/state"
     touch "$diagnostic/hard-pid"
     deny
     rm "$diagnostic/hard-pid"
@@ -127,6 +167,9 @@ make_proc 17 "$root"
     printf '3\n' > "$diagnostic/panic"
     deny
     [ "$(cat "$diagnostic/panic")" = 3 ]
+    for id in 3 11 17; do
+        chmod 0644 "$sys/class/remoteproc/remoteproc$id/state"
+    done
 )
 mkdir -p "$dt/unrelated"
 printf 'unrelated,processor\000' > "$dt/unrelated/compatible"
