@@ -200,6 +200,7 @@ jobs:
             target/linux/qualcommbe/ipq53xx/base-files/lib/functions/wave7-native-radio.sh
             target/linux/qualcommbe/ipq53xx/base-files/lib/preinit/05_wave7_firstboot_watchdog
             target/linux/qualcommbe/ipq53xx/base-files/lib/preinit/81_wave7_native_payload
+            package/kernel/wireless-redox/files/wave7-native-ap.sh
             package/base-files/files/etc/rc.common
             package/base-files/files/lib/functions.sh
             package/base-files/files/lib/functions/service.sh

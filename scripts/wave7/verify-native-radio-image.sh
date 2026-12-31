@@ -3,8 +3,13 @@
 # Validate the actual image root before generating either Wave7 FIT.
 set -eu
 
-[ "$#" -eq 1 ] || { echo "usage: $0 IMAGE_ROOT" >&2; exit 2; }
+[ "$#" -ge 1 ] && [ "$#" -le 2 ] || { echo "usage: $0 IMAGE_ROOT [coldboot]" >&2; exit 2; }
 root=$1
+case "${2:-production}" in
+	production) expected=wireless_ath12k_native ;;
+	coldboot) expected=wireless_ath12k_coldboot_native ;;
+	*) exit 2 ;;
+esac
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 base="$here/../../target/linux/qualcommbe/ipq53xx/base-files"
 # shellcheck source=/dev/null
@@ -26,7 +31,7 @@ done
 
 policy=$(wave7_native_radio_policy "$root/etc/wave7/native-radio-policy") ||
 	fail "missing or invalid immutable radio policy"
-[ "$policy" = "wireless_ath12k_native separate" ] || fail "unexpected radio policy: $policy"
+[ "$policy" = "$expected separate" ] || fail "unexpected radio policy: $policy"
 wave7_native_radio_no_autoload "$root/etc" ||
 	fail "conflicting wireless autoload"
 # Both manifests are package content, independent of the selected RF path.
@@ -40,12 +45,12 @@ done
 # OpenWrt installs the one uncompressed module into the release directory.
 # Inspect the whole module tree, including nested or compressed competitors,
 # and normalize the names the way kmodloader does.
-set -- "$root/lib/modules/"*/wireless_ath12k_native.ko
+set -- "$root/lib/modules/"*/"$expected.ko"
 [ "$#" -eq 1 ] && [ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] ||
 	fail "expected exactly one physical native module"
 release_dir=${1%/*}
 release=${release_dir##*/}
-wave7_native_radio_payload_guard "$root/etc/wave7/native-radio-policy" "$root/etc" "$release" wireless_ath12k_native ||
+wave7_native_radio_payload_guard "$root/etc/wave7/native-radio-policy" "$root/etc" "$release" "$expected" ||
 	fail "unusable native module closure or regulatory pair"
 find "$root/lib/modules" -name '*.ko*' -exec sh -c '
 	expected=$1

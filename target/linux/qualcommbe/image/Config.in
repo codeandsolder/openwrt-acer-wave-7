@@ -1,0 +1,32 @@
+choice
+	prompt "Wave 7 native external radio RF path"
+	depends on TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native || TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot || TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot_ap
+	default WAVE7_NATIVE_RF_5GHZ
+	help
+	  Select the physical QCN6432 RF switch path, board identity and
+	  matching private calibration data. This is not a channel-width
+	  setting; configure channel width in userspace.
+
+config WAVE7_NATIVE_RF_5GHZ
+	bool "5 GHz (board ID 0x53)"
+
+config WAVE7_NATIVE_RF_6GHZ
+	bool "6 GHz (board ID 0x91)"
+
+endchoice
+
+config WAVE7_COLD_BOOT_LIVE_UMAC_TEST
+	bool "Wave 7 one-shot retained UMAC recovery test"
+	depends on TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot
+	help
+	  Include the supervised off-air UMAC recovery test in the RAM-only
+	  diagnostic module. Enable only for a coordinated recovery trial.
+
+config WAVE7_COLD_BOOT_AP_RF_SHA256
+	string "Wave 7 integrated 2.4 GHz AP RF file SHA-256"
+	depends on TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot_ap
+	help
+	  Set the lowercase SHA-256 digest of a separately qualified
+	  76-byte IPQ5332 RF file for one 2.4 GHz 20 MHz channel. The
+	  external RF path remains available for discovery only.
+	  A missing or invalid digest prevents an AP package or image.

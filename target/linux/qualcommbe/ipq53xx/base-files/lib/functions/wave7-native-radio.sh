@@ -49,6 +49,110 @@ wave7_native_radio_policy() {
 	printf '%s %s\n' "$module" "$layout"
 }
 
+
+# A diagnostic marker or any coldboot command-line argument expresses
+# diagnostic intent. A mismatched pair must never become stock or
+# ordinary autonomous startup. Validate the *effective* kernel args
+# because the bootloader may prepend its own root= setting.
+wave7_native_coldboot_intent() {
+	local marker="$1" cmdline="$2" policy
+	policy=$(wave7_native_radio_policy "$marker") || policy=''
+	[ "${policy% *}" != wireless_ath12k_coldboot_native ] || return 0
+	printf '%s\n' "$cmdline" | awk '{
+		for (i=1; i<=NF; i++) if ($i ~ /^wave7\.coldboot(=|$)/) found=1
+	} END {exit !found}'
+}
+
+wave7_native_coldboot_valid() {
+	local marker="$1" cmdline="$2"
+	[ "$(wave7_native_radio_policy "$marker")" = 'wireless_ath12k_coldboot_native separate' ] || return 1
+	printf '%s\n' 'wireless_ath12k_coldboot_native separate' | cmp -s - "$marker" || return 1
+	printf '%s\n' "$cmdline" | awk '{
+		for (i=1; i<=NF; i++) {
+			if ($i ~ /^root=/) root=$i
+			if ($i ~ /^rdinit=/) init=$i
+			if ($i ~ /^panic=/) panic=$i
+			if ($i ~ /^ubi\.no_autoattach=/) ubi=$i
+			if ($i ~ /^wave7\.coldboot(=|$)/) {cold=$i; count++}
+			if ($i ~ /^(wave7\.autoprobe|wave7\.defer_wifi|reboot)(=|$)/) bad=1
+		}
+	} END {exit (bad || count != 1 || cold != "wave7.coldboot=1" ||
+		root != "root=/dev/ram0" || init != "rdinit=/init" ||
+		panic != "panic=0" || ubi != "ubi.no_autoattach=1")}'
+}
+
+
+# Reserve the only permitted startup attempt in this running RAM image.
+# The caller has already checked the external physical reset witness.
+# Kernel watchdog absence is necessary, not a physical disarm witness.
+wave7_native_coldboot_sysfs_readonly() {
+	# Check both mount and superblock access, all visible sysfs aliases,
+	# and the actual /sys root. A read-only bind of a writable superblock
+	# cannot protect the other platform/remoteproc control paths.
+	awk '
+		function readonly(options) {return ("," options ",") ~ /,ro,/}
+		{
+			for (i=7; i<=NF && $i!="-"; i++) {}
+			if (i+3!=NF) {bad=1; next}
+			type=$(i+1)
+			if (type=="debugfs" || type=="tracefs") bad=1
+			if (type=="sysfs") {
+				if ($4=="/" && $5=="/sys") root++
+				if (!readonly($6) || !readonly($(i+3))) bad=1
+			} else if ($5=="/sys") bad=1
+		}
+		END {exit (bad || root!=1)}
+	' "$1"
+}
+
+wave7_native_coldboot_unexposed() {
+	local marker="$1" cmdline="$2" sys="$3" ready="$4" hard_pid="$5" attempt="$6" watchdog
+	wave7_native_coldboot_valid "$marker" "$cmdline" || return 1
+	[ -f "$ready" ] && [ ! -L "$ready" ] || return 1
+	[ ! -e "$hard_pid" ] && [ ! -L "$hard_pid" ] || return 1
+	[ ! -e "$attempt" ] && [ ! -L "$attempt" ] || return 1
+	for watchdog in "$sys/class/watchdog/"watchdog*; do
+		[ ! -e "$watchdog" ] && [ ! -L "$watchdog" ] || return 1
+	done
+}
+
+# Network configuration runs asynchronously after the network init script.
+# Require the actual wired devices and configured management address, not
+# physical carrier (the image must also boot with the cable disconnected).
+wave7_native_coldboot_wired_ready() {
+	local sys="$1" addresses
+	[ -d "$sys/class/net/lan" ] && [ -d "$sys/class/net/br-lan" ] || return 1
+	addresses=$(ip -4 -o addr show dev br-lan scope global) || return 1
+	[ -n "$addresses" ]
+}
+
+# Late boot policy: perform the one-way sysfs seal only after the wired
+# providers are ready and before any possible diagnostic radio exposure.
+# Keep the independent admission check read-only and do not reserve an
+# attempt or load a module here.
+wave7_native_coldboot_seal() {
+	local marker="$1" cmdline="$2" sys="$3" panic_file="$4"
+	local ready="$5" hard_pid="$6" mountinfo="$7" attempt="$8"
+	wave7_native_coldboot_unexposed "$marker" "$cmdline" "$sys" "$ready" "$hard_pid" "$attempt" || return 1
+	wave7_native_coldboot_wired_ready "$sys" || return 1
+	wave7_native_radio_check "$sys" wireless_ath12k_coldboot_native offline separate || return 1
+	printf '0\n' > "$panic_file" || return 1
+	[ "$(cat "$panic_file")" = 0 ] || return 1
+	if ! wave7_native_coldboot_sysfs_readonly "$mountinfo"; then
+		mount -o remount,ro,nosuid,nodev,noexec "$sys" || return 1
+	fi
+	wave7_native_coldboot_sysfs_readonly "$mountinfo"
+}
+
+wave7_native_coldboot_admit() {
+	local marker="$1" cmdline="$2" sys="$3" panic_file="$4"
+	local ready="$5" hard_pid="$6" mountinfo="$7" attempt="$8"
+	wave7_native_coldboot_unexposed "$marker" "$cmdline" "$sys" "$ready" "$hard_pid" "$attempt" || return 1
+	[ "$(cat "$panic_file")" = 0 ] || return 1
+	wave7_native_coldboot_sysfs_readonly "$mountinfo" || return 1
+	mkdir "$attempt"
+}
+
 wave7_native_radio_no_autoload() {
 	local etc="$1" dir file
 	for dir in "$etc/modules.d" "$etc/modules-boot.d"; do
@@ -280,12 +384,31 @@ wave7_native_radio_verify_firmware() (
 		{ echo "live firmware checksum mismatch"; return 1; }
 )
 
+wave7_native_radio_ap_firmware_manifest() {
+	local manifest="$1" pin
+	[ -f "$manifest" ] && [ ! -L "$manifest" ] || return 1
+	pin=$(awk '
+		NF==2 && length($1)==64 && $1 !~ /[^0-9a-f]/ && $2=="IPQ5332/hw1.0/wave7-rf-v1.bin" {
+			printf "%s  %s\n", $1, $2; found++
+		}
+		END { if (NR!=1 || found!=1) exit 1 }' "$manifest") || return 1
+	printf '%s\n' "$pin" | cmp -s - "$manifest" || return 1
+	printf '%s\n' "$pin"
+}
+
 wave7_native_radio_firmware_guard() {
-	local marker="$1" sys="$2" firmware="$3" release="$4" band manifest pins
+	local marker="$1" sys="$2" firmware="$3" release="$4" band manifest pins ap_manifest ap_pin
 	band=$(wave7_native_radio_rf_band "$sys") || { echo "unknown native RF path"; return 1; }
 	manifest="${marker%/*}/native-radio-firmware-$band.sha256"
 	[ -f "$manifest" ] && [ ! -L "$manifest" ] || { echo "missing immutable RF manifest"; return 1; }
 	pins=$(cat "$manifest") || return 1
+	ap_manifest="${marker%/*}/native-radio-firmware-ap.sha256"
+	if [ -e "$ap_manifest" ] || [ -L "$ap_manifest" ]; then
+		[ "$(wave7_native_radio_policy "$marker")" = 'wireless_ath12k_coldboot_native separate' ] || return 1
+		ap_pin=$(wave7_native_radio_ap_firmware_manifest "$ap_manifest") || return 1
+		pins="$pins
+$ap_pin"
+	fi
 	wave7_native_radio_verify_firmware "$sys" "$firmware" "$release" "$pins" || return 1
 	printf 'Verified live %s firmware and calibration\n' "$band"
 }
@@ -393,13 +516,34 @@ wave7_native_radio_start() {
 	local release
 	release=$(uname -r) || return 1
 	wave7_native_radio_preflight "$marker" "$sys" "$etc" "$release" || return 1
+	if [ "$module" = wireless_ath12k_coldboot_native ]; then
+		# The external cold-reset witness and operator supervision are
+		# prerequisites to invoking this explicitly. Do not retry an
+		# exposed/uncertain attempt, even under a different log path.
+		wave7_native_coldboot_admit "$marker" "$(cat /proc/cmdline)" "$sys" \
+			/proc/sys/kernel/panic /tmp/wave7-native-preflight-ready \
+			/tmp/wave7-firstboot-hard-panic.pid /proc/self/mountinfo /tmp/wave7-coldboot-attempt || return 1
+	fi
 	touch "$receipt" || return 1
 	printf 'ABOUT_TO_MODPROBE %s\n' "$module"
 	modprobe "$module" > "$output" 2>&1 || { echo "native modprobe failed"; return 1; }
 	attempt=0
 	while [ "$attempt" -lt 45 ]; do
 		attempt=$((attempt + 1))
-		last=$(wave7_native_radio_check "$sys" "$module" running "$layout" 2>&1) && return 0
+		if last=$(wave7_native_radio_check "$sys" "$module" running "$layout" 2>&1); then
+			local ap_manifest="${marker%/*}/native-radio-firmware-ap.sha256" ap_helper
+			if [ "$module" = wireless_ath12k_coldboot_native ] && { [ -e "$ap_manifest" ] || [ -L "$ap_manifest" ]; }; then
+				ap_helper="${marker%/etc/wave7/native-radio-policy}/lib/functions/wave7-native-ap.sh"
+				[ -f "$ap_helper" ] && [ ! -L "$ap_helper" ] || return 1
+				# shellcheck source=/dev/null
+				. "$ap_helper"
+				wave7_native_ap_country "$sys" "${etc%/etc}/lib/firmware" "$ap_manifest" || {
+					echo 'Wave7 integrated AP regulatory selection failed'
+					return 1
+				}
+			fi
+			return 0
+		fi
 		sleep 1
 	done
 	printf 'native readiness timed out after %s checks: %s\n' "$attempt" "$last"

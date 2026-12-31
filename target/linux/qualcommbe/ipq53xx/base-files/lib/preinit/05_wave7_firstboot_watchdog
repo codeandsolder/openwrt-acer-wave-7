@@ -513,9 +513,27 @@ wave7_firstboot_wait_native_preflight() {
 
 wave7_firstboot_arm_watchdog() {
 	[ "$(board_name 2>/dev/null)" = "acer,wave7" ] || return 0
+	local cmdline
+	cmdline=$(cat /proc/cmdline) || return 1
 	# This hook is registered before mount_root on the actual image.
+	wave7_firstboot_arm_watchdog_for_policy /etc/wave7/native-radio-policy "$cmdline"
+}
+
+wave7_firstboot_arm_watchdog_for_policy() {
+	local marker="$1" cmdline="$2"
 	wave7_native_boot_selected=0
-	if wave7_native_radio_selected /etc/wave7/native-radio-policy; then
+	wave7_coldboot_boot=none
+	if wave7_native_coldboot_intent "$marker" "$cmdline"; then
+		wave7_native_boot_selected=1
+		wave7_coldboot_boot=invalid
+		if wave7_native_coldboot_valid "$marker" "$cmdline"; then
+			wave7_coldboot_boot=valid
+		fi
+		# No asynchronous module insertion, panic/reboot timer or
+		# automated link recovery. Invalid pairing is rejected by 81.
+		return 0
+	fi
+	if wave7_native_radio_selected "$marker"; then
 		wave7_native_boot_selected=1
 	fi
 	# Initramfs root is writable here. On NAND SquashFS, postpone the
@@ -525,6 +543,10 @@ wave7_firstboot_arm_watchdog() {
 		wave7_firstboot_defer_wifi_autoload || true
 	fi
 	wave7_firstboot_arm_autoprobe
+	wave7_firstboot_arm_recovery
+}
+
+wave7_firstboot_arm_recovery() {
 	[ -s /tmp/wave7-firstboot-hard-panic.pid ] && \
 		kill -0 "$(cat /tmp/wave7-firstboot-hard-panic.pid)" 2>/dev/null && return 0
 

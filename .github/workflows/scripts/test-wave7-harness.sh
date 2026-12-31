@@ -27,6 +27,7 @@ uv run --offline --no-project python -B ../tests/test-wave7-recovery-irqs.py
 bash "$root/.github/workflows/scripts/test-wave7-apk-dependencies.sh"
 bash "$root/.github/workflows/scripts/test-wave7-rust-cache.sh"
 sh "$root/.github/workflows/scripts/test-wave7-native-radio-boot.sh"
+bash "$root/.github/workflows/scripts/test-wave7-coldboot-policy.sh"
 bash "$root/.github/workflows/scripts/test-wave7-native-preinit-order.sh"
 bash "$root/.github/workflows/scripts/test-wave7-firstboot-service.sh"
 bash "$root/.github/workflows/scripts/test-wave7-initramfs-failure.sh"

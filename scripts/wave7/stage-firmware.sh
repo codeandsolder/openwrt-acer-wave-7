@@ -6,6 +6,7 @@ vendor_manifest="$repo/scripts/wave7/firmware.sha256"
 six_manifest="$repo/scripts/wave7/firmware-6ghz.sha256"
 diagnostic_manifest="$repo/scripts/wave7/diagnostic-firmware.sha256"
 diagnostic_source="$repo/scripts/wave7/diagnostic-firmware"
+ap_rf_file=IPQ5332/hw1.0/wave7-rf-v1.bin
 
 fail() { echo "Wave 7 firmware: $*" >&2; exit 1; }
 
@@ -13,7 +14,7 @@ selected_band() {
     config=$1
     [ -r "$config" ] || fail "missing resolved configuration: $config"
     awk '
-        /^CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native=y$/ {native++}
+        /^CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native(_coldboot(_ap)?)?=y$/ {native++}
         /^CONFIG_WAVE7_NATIVE_RF_5GHZ=y$/ {five++}
         /^CONFIG_WAVE7_NATIVE_RF_6GHZ=y$/ {six++}
         END {
@@ -22,6 +23,20 @@ selected_band() {
             else if (native==1 && six==1 && five==0) print "6g"
             else exit 1
         }' "$config" || fail 'invalid RF selection'
+}
+
+selected_ap_rf_sha256() {
+    awk '
+        /^CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot_ap=y$/ {profile++}
+        /^CONFIG_WAVE7_COLD_BOOT_AP_RF_SHA256=/ {
+            pins++
+            value=substr($0,index($0,"=")+1)
+            if (value ~ /^"[0-9a-f]+"$/) digest=substr(value,2,length(value)-2)
+        }
+        END {
+            if (profile==1 && pins==1 && length(digest)==64) print digest
+            else exit 1
+        }' "$1" || fail 'AP profile requires one lowercase RF SHA-256 pin'
 }
 
 vendor_pins() {
@@ -63,6 +78,15 @@ case "$mode" in
         [ "$#" -eq 2 ] || exit 2
         selected_band "$2"
         ;;
+    selected-ap-rf-sha256)
+        [ "$#" -eq 2 ] || exit 2
+        selected_ap_rf_sha256 "$2"
+        ;;
+    ap-manifest)
+        [ "$#" -eq 2 ] || exit 2
+        digest=$(selected_ap_rf_sha256 "$2")
+        printf '%s  %s\n' "$digest" "$ap_rf_file"
+        ;;
     manifest)
         [ "$#" -eq 2 ] || exit 2
         vendor_pins "$2"
@@ -98,8 +122,17 @@ case "$mode" in
         pins=$(vendor_pins "$3"; cat "$diagnostic_manifest")
         verify_tree "$2/lib/firmware/ath12k" "$pins"
         ;;
+    verify-ap-root)
+        [ "$#" -eq 3 ] || exit 2
+        band=$(selected_band "$3")
+        digest=$(selected_ap_rf_sha256 "$3")
+        pins=$(vendor_pins "$band"; cat "$diagnostic_manifest"; printf '%s  %s\n' "$digest" "$ap_rf_file")
+        dir=$2/lib/firmware/ath12k
+        verify_tree "$dir" "$pins"
+        [ "$(stat -c %s -- "$dir/$ap_rf_file")" = 76 ] || fail 'incorrect Wave 7 AP RF file length'
+        ;;
     *)
-        echo "Usage: $0 stage [SOURCE_DIR [6G_DONOR_DIR]] | selected-band CONFIG | manifest 5g|6g | verify-root ROOTFS 5g|6g" >&2
+        echo "Usage: $0 stage [SOURCE_DIR [6G_DONOR_DIR]] | selected-band CONFIG | manifest 5g|6g | verify-root ROOTFS 5g|6g | selected-ap-rf-sha256 CONFIG | ap-manifest CONFIG | verify-ap-root ROOTFS CONFIG" >&2
         exit 2
         ;;
 esac

@@ -817,9 +817,11 @@ config BUSYBOX_DEFAULT_FEATURE_SPLIT_FANCY
 	default n
 config BUSYBOX_DEFAULT_STAT
 	bool
+	default y if PACKAGE_wireless-dfs-store
 	default n
 config BUSYBOX_DEFAULT_FEATURE_STAT_FORMAT
 	bool
+	default y if PACKAGE_wireless-dfs-store
 	default n
 config BUSYBOX_DEFAULT_FEATURE_STAT_FILESYSTEM
 	bool
