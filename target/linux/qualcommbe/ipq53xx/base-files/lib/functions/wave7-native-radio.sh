@@ -200,6 +200,16 @@ wave7_native_radio_of_processor() {
 	printf '%s\n' "$found"
 }
 
+wave7_native_coldboot_processor_sealed() {
+	local proc="$1" attr read_only_attr
+	[ ! -e "$proc/dev" ] && [ ! -L "$proc/dev" ] || return 1
+	[ "$(cat "$proc/recovery")" = disabled ] || return 1
+	for attr in recovery coredump firmware state; do
+		read_only_attr=$(find "$proc/$attr" -type f -perm 0444 -print) || return 1
+		[ "$read_only_attr" = "$proc/$attr" ] || return 1
+	done
+}
+
 wave7_native_radio_child() {
 	local sys="$1" dev="$2" compatible="$3" proc node found='' bytes
 	# DT phandles are big-endian cells. Compare bytes, not host integers.
@@ -273,7 +283,7 @@ wave7_native_radio_group_report() {
 # Group mode additionally requires exact two-member native radio reporting.
 wave7_native_radio_check() {
 	local sys="$1" module="$2" state="$3" layout="$4"
-	local ipq qcn pd1 pd2 root proc phy parent owner name report
+	local ipq qcn pd1 pd2 root proc phy parent owner name report provider
 	local ipq_phy=0 qcn_phy=0 count=0
 	case "$state" in offline|running) ;; *) return 1 ;; esac
 	case "$layout" in separate|group) ;; *) return 1 ;; esac
@@ -287,9 +297,20 @@ wave7_native_radio_check() {
 	root=${pd1%/*}
 	[ "$root" = "${pd2%/*}" ] || { echo "UserPDs do not share the original root"; return 1; }
 	wave7_native_radio_compatible "$root" qcom,ipq5332-q6-mpd || return 1
+	if [ "$module" = wireless_ath12k_coldboot_native ]; then
+		provider="$sys/bus/platform/drivers/qcom-q6-mpd"
+		[ -d "$provider" ] &&
+			[ ! -e "$provider/bind" ] && [ ! -L "$provider/bind" ] &&
+			[ ! -e "$provider/unbind" ] && [ ! -L "$provider/unbind" ] ||
+			{ echo "Q6 MPD platform provider permits manual binding or is missing"; return 1; }
+	fi
 	for name in "$root" "$pd1" "$pd2"; do
 		proc=$(wave7_native_radio_of_processor "$sys" "$name") || { echo "remoteproc missing or ambiguous: $name"; return 1; }
 		[ "$(cat "$proc/state")" = "$state" ] || { echo "$name is not $state"; return 1; }
+		if [ "$module" = wireless_ath12k_coldboot_native ]; then
+			wave7_native_coldboot_processor_sealed "$proc" ||
+				{ echo "remoteproc control policy is unsealed: $name"; return 1; }
+		fi
 	done
 	if [ "$state" = offline ]; then
 		[ ! -e "$sys/module/$module" ] || { echo "native module already loaded"; return 1; }

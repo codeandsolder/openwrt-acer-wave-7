@@ -18,9 +18,12 @@ Record the resolved configuration and the exact module identity for each
 trial. The one-shot test is disabled by default.
 
 The diagnostic requires a different kernel ABI: MODULE_UNLOAD,
-WATCHDOG/QCOM_WDT, MAGIC_SYSRQ, KEXEC/KEXEC_FILE, CRASH_DUMP, and
-OF_DYNAMIC/OF_OVERLAY, KEXEC_CORE and DEBUG_FS disabled; PANIC_TIMEOUT=0; IKCONFIG and
-IKCONFIG_PROC enabled. All actual kernel modules must be rebuilt and
+WATCHDOG/QCOM_WDT, MAGIC_SYSRQ, KEXEC/KEXEC_FILE, CRASH_DUMP,
+OF_DYNAMIC/OF_OVERLAY, KEXEC_CORE, DEBUG_FS, and REMOTEPROC_CDEV are disabled.
+PANIC_TIMEOUT is zero, and IKCONFIG and IKCONFIG_PROC are enabled. The built-in Q6 MPD
+driver publishes the Wi-Fi root and UserPDs with recovery disabled and
+lifecycle controls read-only. It omits its platform bind and unbind
+attributes. All actual kernel modules must be rebuilt and
 qualified for this exact configuration. Do not copy production modules
 with their incompatible vermagic. A kernel config without Linux watchdog
 support is not proof that the hardware watchdog was disarmed.
@@ -46,7 +49,8 @@ superblocks are read-only, with no debugfs or tracefs. The diagnostic
 package overrides OpenWrt's default panic timeout with a late sysctl
 configuration. The enabled S99 firstboot service waits for the wired LAN
 and configured management bridge, verifies the unexposed radio state,
-reasserts panic=0 and remounts sysfs read-only. It does not reserve an
+checks the three original remoteproc control surfaces, reasserts panic=0
+and remounts sysfs read-only. It does not reserve an
 attempt or start the module. An unsuccessful seal leaves the independent
 admission check closed. Stock and ordinary production keep their existing
 recovery policy. Admission atomically reserves
