@@ -179,9 +179,9 @@ define Build/Compile/Native
 	grep -Fxq 'CONFIG_FRAME_WARN=2048' "$(LINUX_DIR)/.config"
 	grep -Fxq 'CONFIG_WERROR=y' "$(LINUX_DIR)/.config"
 	$(if $(NATIVE_WAVE7_AP),test -z "$(NATIVE_LIVE_UMAC_TEST)",true)
-	set -e; \
+	+set -e; \
 	$(if $(NATIVE_WAVE7_AP),wave7_rf=$$$$("$(WAVE7_FIRMWARE_PINS)/stage-firmware.sh" selected-ap-rf-sha256 "$(TOPDIR)/.config");) \
-	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/kernel/production/ath12k" $(NATIVE_COLD_BOOT_FLAGS) \
+	$(KERNEL_MAKE) $(PKG_JOBS) M="$(PKG_BUILD_DIR)/kernel/production/ath12k" $(NATIVE_COLD_BOOT_FLAGS) \
 		$(if $(NATIVE_WAVE7_AP),WIRELESS_REDOX_WAVE7_AP=1 WIRELESS_REDOX_WAVE7_RF_SHA256="$$$$wave7_rf") modules; \
 	$(WAVE7_FIRMWARE_PINS)/host/check-native-wireless-kbuild.sh "$(PKG_BUILD_DIR)/kernel/production/ath12k" \
 		"$(NATIVE_MODULE)" $(if $(NATIVE_COLD_BOOT),1,0) $(if $(NATIVE_LIVE_UMAC_TEST),1,0) \
@@ -192,7 +192,7 @@ define Build/Compile/Native
 endef
 
 define Build/Compile/Diagnostic
-	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/kernel/probe" \
+	+$(KERNEL_MAKE) $(PKG_JOBS) M="$(PKG_BUILD_DIR)/kernel/probe" \
 		WIRELESS_REDOX_PRODUCTION_TEST=1 modules
 endef
 
