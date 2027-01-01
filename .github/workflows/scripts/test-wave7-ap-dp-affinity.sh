@@ -52,6 +52,15 @@ pidof() {
     [ "$1" = irqbalance ] && [ "$irqbalance" = active ]
 }
 
+# Exercise the installed writer before replacing it with the GIC model.
+fixture
+for target in 1 2 0-3; do
+    wave7_native_ap_dp_write "$fixture_tx" "$target"
+    printf '%s\n' "$target" | cmp - "$fixture_tx/smp_affinity_list"
+done
+if wave7_native_ap_dp_write "$fixture_tx" 3; then exit 1; fi
+printf '0-3\n' | cmp - "$fixture_tx/smp_affinity_list"
+
 wave7_native_ap_dp_write() {
     printf '%s %s\n' "${1##*/}" "$2" >> "$work/writes"
     case "$mode:${1##*/}:$2" in
