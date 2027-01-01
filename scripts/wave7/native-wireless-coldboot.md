@@ -39,10 +39,11 @@ probe and hard recovery timer are not armed; a mismatched diagnostic
 marker/boot mode is held before procd. The independent stock/production
 image policy continues to reject this module and marker.
 
-Only the supervised #404 harness may start the diagnostic, after an
-independent complete cold-power-loss and rollback admission. It uses
-the existing wave7_native_radio_start function and actual physical
-preflight. The diagnostic additionally checks the effective boot mode,
+Starting the diagnostic requires the supervised #404 admission,
+including independent evidence of complete cold power loss and a verified
+stock return path. The lab harness and the optional integrated AP operator
+command use the same `wave7_native_radio_start` function and physical
+preflight. The diagnostic checks the effective boot mode,
 the ready receipt, live panic timeout and absence of Linux watchdog
 devices/hard recovery timer; verifies all visible sysfs mounts and
 superblocks are read-only, with no debugfs or tracefs. The diagnostic
@@ -396,6 +397,66 @@ reset and full stock/NAND restoration. The subsequent live encrypted
 proof still requires an actual AP owner, approved RF channel, SAE/PMF
 peer association and measured traffic; a netifd up notification is
 not acceptance.
+
+### Start the packaged integrated AP over wired management
+
+Use a verified integrated AP RAM FIT with its original signed modules and
+pinned, board-specific RF profile. Before a start, complete the same external
+cold-reset and rollback admission as above. Independently confirm that both
+radio power domains and DDR lost power, with sufficient discharge and no
+backfeed, and that your stock recovery path is available. A new boot ID
+identifies the running image session. It supplies no physical reset evidence.
+
+This command is installed only with the integrated AP package and is never
+called at boot. Run it as root from an authenticated wired management
+session. Finish any wired LAN or uplink configuration first. The command
+expects an empty wireless configuration, no service-supplied Wi-Fi settings,
+and no previous radio or AP attempt. It refuses to overwrite a configured
+wireless package.
+
+```sh
+wave7-native-ap status
+```
+
+Look for `state=awaiting-operator-confirmed-cold-cycle` and record `boot_id`.
+This status means the local boot and configuration checks allow a request.
+It does not certify the physical operation. After independently confirming
+the cold cycle for this boot, from the wired administration host run:
+
+```sh
+ssh -T root@192.168.76.1 'wave7-native-ap start --cold-cycle-confirmed BOOT_ID' < "$AP_INPUT"
+```
+
+Replace `BOOT_ID` with the observed value. `AP_INPUT` is a private stdin
+source on the administration host. Supply a JSON object with two string keys
+`ssid` and `key`. The SSID must contain 1–32 printable ASCII bytes and the SAE
+passphrase 8–63 printable ASCII bytes, excluding `|`, which hostapd uses as a
+password-file delimiter. Keep the passphrase out of shell arguments, command
+history and backups. The command accepts no country, channel, power, radio or
+encryption overrides. It takes the 2.4 GHz channel and HT20 or HE20 mode from
+the image's pinned RF record. The AP requires WPA3 SAE, CCMP and PMF and uses
+the existing `lan` bridge through netifd.
+
+The AP command parses and verifies private UCI before attempting the module.
+After the actual integrated PHY and self-managed country/channel are ready,
+it publishes one configuration in the RAM root and requests one normal
+`wifi reload`. The passphrase lives in a root-only SAE file in RAM, with
+only the file path in UCI. Power loss clears the runtime configuration.
+Invalid input leaves both hardware and netifd attempts available. If either
+attempt is reserved or a launch result is uncertain, keep the boot held.
+Use `status` for the integrated PHY, admitted live frequency, BSS state and
+LAN bridge forwarding. Client association and traffic need separate checks.
+The command has no stop, restart, power or recovery operation. An OS reboot,
+poweroff request, or radio shutdown does not establish a safe cold reset.
+
+The offline fixture uses the signed ARM64 ucode, UCI and jsonfilter with
+synthetic kernel and service observations. It tests denial before the
+one-shot, private configuration, a successful single reload, and the
+retained failure branch.
+
+```sh
+scripts/wave7/host/tests/coldboot-ap-operator.sh "$VERIFIED_RAM_ROOT" "$OUT"
+```
 
 ### Observe LAN and routing during the admitted AP trial
 

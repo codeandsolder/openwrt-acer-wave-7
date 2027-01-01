@@ -260,7 +260,7 @@ test_ap_startup() (
     printf '%s\n' 'wireless_ath12k_coldboot_native separate' > "$marker"
     cp "$helper" "$root/lib/functions/"
     write_rf() {
-        local header=${1:-"W7RF\001\000\001\000$country\000\000"}
+        local header=${1:-"W7RF\001\001\001\000$country\000\000"}
         { printf '%b' "$header"; dd if=/dev/zero bs=64 count=1 status=none; } > "$rf"
         pin=$(sha256sum "$rf")
         printf '%s  %s\n' "${pin%% *}" "$relative_rf" > "$manifest"
@@ -342,7 +342,8 @@ test_ap_startup() (
     start > "$work/ap-affinity-skipped"
     grep -q '^Wave7 AP IRQ affinity skipped:' "$work/ap-affinity-skipped"
     rm "$root/etc/wave7/native-ap-dp-affinity"
-    for cases in 'W7RF\002\000\001\000PL\000\000' 'W7RF\002\003\001\000PL\000\000' \
+    for cases in 'W7RF\001\000\001\000PL\000\000' 'W7RF\001\001\001\001PL\000\000' \
+        'W7RF\002\000\001\000PL\000\000' 'W7RF\002\003\001\000PL\000\000' \
         'W7RF\002\001\002\000PL\000\000' 'W7RF\002\001\001\000DE\000\000' \
         'W7RF\002\001\001\001PL\000\000' 'W7RF\002\001\001\000PL\000\001' \
         'W7RF\003\001\001\000PL\000\000'; do

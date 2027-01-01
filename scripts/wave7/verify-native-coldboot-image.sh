@@ -65,6 +65,9 @@ esac
 actual_rf_sha256=$(modinfo -F wave7_rf_sha256 "$1") || fail 'cannot read module RF metadata'
 ap_manifest="$root/etc/wave7/native-radio-firmware-ap.sha256"
 ap_helper="$root/lib/functions/wave7-native-ap.sh"
+ap_command="$root/sbin/wave7-native-ap"
+ap_renderer="$root/lib/wave7/wave7-native-ap-config.uc"
+ap_source="$here/../../package/kernel/wireless-redox/files"
 if [ "$mode" = wave7-ap ]; then
     if rg -Fxq 'CONFIG_WAVE7_COLD_BOOT_LIVE_UMAC_TEST=y' "$config"; then
         fail 'integrated AP and live UMAC modes are mutually exclusive'
@@ -77,14 +80,17 @@ if [ "$mode" = wave7-ap ]; then
     [ -f "$ap_manifest" ] && [ ! -L "$ap_manifest" ] || fail 'missing exact AP RF file pin'
     "$here/stage-firmware.sh" ap-manifest "$config" | cmp -s - "$ap_manifest" ||
         fail 'AP RF file pin differs from its profile'
-    [ -f "$ap_helper" ] && [ ! -L "$ap_helper" ] || fail 'missing AP regulatory selection helper'
-    cmp -s "$ap_helper" "$here/../../package/kernel/wireless-redox/files/wave7-native-ap.sh" ||
-        fail 'AP regulatory selection helper differs from its package source'
+    for path in "$ap_helper" "$ap_command" "$ap_renderer"; do
+        if ! { [ -f "$path" ] && [ ! -L "$path" ] && cmp -s "$path" "$ap_source/${path##*/}"; }; then
+            fail "AP helper differs from its package source: ${path##*/}"
+        fi
+    done
+    [ -x "$ap_command" ] || fail 'AP operator command is not executable'
     echo 'Wave7 RAM-only integrated AP diagnostic image policy verified'
 else
     [ -z "$actual_rf_sha256" ] || fail 'integrated AP module in ordinary cold boot'
     rf_file="$root/lib/firmware/ath12k/IPQ5332/hw1.0/wave7-rf-v1.bin"
-    for path in "$rf_file" "$ap_manifest" "$ap_helper"; do
+    for path in "$rf_file" "$ap_manifest" "$ap_helper" "$ap_command" "$ap_renderer"; do
         [ ! -e "$path" ] && [ ! -L "$path" ] || fail 'integrated AP payload in ordinary cold boot'
     done
     echo 'Wave7 RAM-only diagnostic image policy verified'
