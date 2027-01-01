@@ -334,6 +334,14 @@ test_ap_startup() (
         printf '%s\n' preflight admit 'modprobe wireless_ath12k_coldboot_native' ready \
             'reg set PL' 'reg get' 'phy phy0 info' | cmp -s - "$trace"
     done
+    # Opt in, but leave the fixture's CPU topology unavailable. The real
+    # optional hook must skip the writes and preserve successful startup.
+    mkdir -p "$sys/devices/system/cpu"
+    printf '0-2\n' > "$sys/devices/system/cpu/possible"
+    printf '1\n' > "$root/etc/wave7/native-ap-dp-affinity"
+    start > "$work/ap-affinity-skipped"
+    grep -q '^Wave7 AP IRQ affinity skipped:' "$work/ap-affinity-skipped"
+    rm "$root/etc/wave7/native-ap-dp-affinity"
     for cases in 'W7RF\002\000\001\000PL\000\000' 'W7RF\002\003\001\000PL\000\000' \
         'W7RF\002\001\002\000PL\000\000' 'W7RF\002\001\001\000DE\000\000' \
         'W7RF\002\001\001\001PL\000\000' 'W7RF\002\001\001\000PL\000\001' \
