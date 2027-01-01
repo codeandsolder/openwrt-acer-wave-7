@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
+# shellcheck source=scripts/wave7/host/tests/coldboot-ap-fixture.sh
 source "$(dirname -- "$0")/coldboot-ap-fixture.sh"
 candidate="$repo/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc"
 packaged="$root/lib/wifi/mac80211.uc"
