@@ -26,7 +26,8 @@ PKG_FILE_DEPENDS:=$(TOPDIR)/package/kernel/wireless-redox/source.mk $(NATIVE_GEN
   $(WAVE7_FIRMWARE_PINS)/firmware-6ghz.sha256 $(WAVE7_FIRMWARE_PINS)/diagnostic-firmware.sha256 \
   $(WAVE7_FIRMWARE_PINS)/stage-firmware.sh \
   $(WAVE7_FIRMWARE_PINS)/host/check-native-regdb-kernel.sh $(WAVE7_FIRMWARE_PINS)/host/check-native-coldboot-kernel.sh \
-  $(WAVE7_FIRMWARE_PINS)/host/check-native-wireless-kbuild.sh $(CURDIR)/files/wave7-native-ap.sh
+  $(WAVE7_FIRMWARE_PINS)/host/check-native-wireless-kbuild.sh $(CURDIR)/files/wave7-native-ap.sh \
+  $(CURDIR)/files/wave7-native-ap $(CURDIR)/files/wave7-native-ap-config.uc
 PKG_CONFIG_DEPENDS:=CONFIG_PACKAGE_kmod-wireless-redox-ath12k CONFIG_PACKAGE_kmod-wireless-redox-ath12k-coldboot \
   CONFIG_PACKAGE_kmod-wireless-redox-ath12k-coldboot-ap CONFIG_PACKAGE_kmod-wireless-redox-qualification \
   CONFIG_WAVE7_COLD_BOOT_LIVE_UMAC_TEST CONFIG_WAVE7_COLD_BOOT_AP_RF_SHA256
@@ -108,7 +109,8 @@ endef
 define KernelPackage/wireless-redox-ath12k-coldboot-ap
   $(call KernelPackage/wireless-redox-ath12k/Common)
   TITLE:=Native Rust Wave7 integrated AP cold-boot diagnostic (RAM only)
-  DEPENDS+=@TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot_ap
+  DEPENDS+=@TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot_ap +wifi-scripts +jsonfilter +ucode-mod-fs
+  VERSION:=$(subst -rc,_rc,$(LINUX_VERSION)).$(PKG_VERSION)-r2
   CONFLICTS+=kmod-wireless-redox-ath12k-coldboot
   FILES:=$(PKG_BUILD_DIR)/kernel/production/ath12k/wireless_ath12k_coldboot_native.ko
 endef
@@ -141,8 +143,10 @@ endef
 
 define KernelPackage/wireless-redox-ath12k-coldboot-ap/install
 	$(call NativeRadioPolicy/InstallColdBoot,$(1))
-	$(INSTALL_DIR) $(1)/lib/functions
+	$(INSTALL_DIR) $(1)/lib/functions $(1)/lib/wave7 $(1)/sbin
 	$(INSTALL_DATA) ./files/wave7-native-ap.sh $(1)/lib/functions/
+	$(INSTALL_DATA) ./files/wave7-native-ap-config.uc $(1)/lib/wave7/
+	$(INSTALL_BIN) ./files/wave7-native-ap $(1)/sbin/
 	"$(WAVE7_FIRMWARE_PINS)/stage-firmware.sh" ap-manifest "$(TOPDIR)/.config" > "$(1)/etc/wave7/native-radio-firmware-ap.sha256"
 endef
 

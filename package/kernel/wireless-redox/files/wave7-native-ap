@@ -1,0 +1,247 @@
+#!/bin/sh
+# shellcheck shell=dash
+# SPDX-License-Identifier: GPL-2.0-only
+
+set +x
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+
+policy=/etc/wave7/native-radio-policy
+manifest=/etc/wave7/native-radio-firmware-ap.sha256
+chosen=/sys/firmware/devicetree/base/chosen/wireless-redox,coldboot-diagnostic
+firmware=/lib/firmware
+work=/tmp/wave7-native-ap-operator
+physical_attempt=/tmp/wave7-coldboot-attempt
+wireless_attempt=/tmp/wave7-coldboot-ap-attempt
+ready=/tmp/wave7-native-preflight-ready
+hard_pid=/tmp/wave7-firstboot-hard-panic.pid
+mountinfo=/proc/self/mountinfo
+panic_file=/proc/sys/kernel/panic
+interface=wave7-diag-ap0
+wireless=/etc/config/wireless
+pending=/etc/config/.wave7-native-ap.new
+sae=/var/run/hostapd-wave7-diag-ap0.sae
+
+die() { printf 'Wave7 AP: %s\n' "$*" >&2; exit 1; }
+absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+json_value() { jsonfilter -e "$1" 2>/dev/null; }
+
+# Check the actual mounts for paths that can contain operator input. The
+# /dev/ram0 boot argument alone cannot exclude a later persistent mount.
+ram_paths() {
+	local runtime
+	[ "$(readlink -f /etc/config)" = /etc/config ] &&
+		[ "$(readlink -f /tmp)" = /tmp ] || return 1
+	runtime=$(readlink -f /var/run) || return 1
+	awk -v runtime="$runtime" '
+		function rw(options) {return ("," options ",") ~ /,rw,/}
+		function inram(path,   i, found) {
+			for (i=1; i<=NR; i++)
+				if (mount[i]=="/" || path==mount[i] || index(path, mount[i] "/")==1)
+					if (length(mount[i])>=length(mount[found])) found=i
+			return memory[found]
+		}
+		{
+			for (i=7; i<=NF && $i!="-"; i++) {}
+			mount[NR]=$5
+			memory[NR]=($(i+1) ~ /^(rootfs|ramfs|tmpfs)$/ && rw($6) && rw($(i+3)))
+		}
+		END {exit !(inram("/") && inram("/tmp") && inram("/etc/config/wireless") &&
+			inram("/etc/config/.wave7-native-ap.new") &&
+			inram(runtime "/hostapd-wave7-diag-ap0.sae"))}
+	' "$mountinfo"
+}
+
+# netifd combines UCI with service data. Keep replies private because
+# an unrelated or previously staged configuration might contain keys.
+empty_json() {
+	[ "$(printf '%s' "$1" | tr -d ' \t\r\n')" = '{}' ]
+}
+
+ap_idle() {
+	local phase="$1" current kind
+	absent "$wireless_attempt" && absent "$pending" && absent "$sae" &&
+		absent /var/run/uci/wireless && absent "/sys/class/net/$interface" || return 1
+	if ! absent "$wireless"; then
+		[ -f "$wireless" ] && [ ! -L "$wireless" ] || return 1
+		current=$(uci -q show wireless 2>/dev/null) && [ -z "$current" ] || return 1
+	fi
+	current=$(uci -q changes 2>/dev/null) || return 1
+	printf '%s\n' "$current" | awk '/^[-]?(network|wireless)[.]/{bad=1} END{exit bad}' || return 1
+	for kind in wifi-device wifi-iface; do
+		current=$(ubus -t 2 call service get_data "{\"type\":\"$kind\"}" 2>/dev/null) &&
+			empty_json "$current" || return 1
+	done
+	[ "$(ubus -t 2 list hostapd 2>/dev/null)" = hostapd ] || return 1
+	current=$(ubus -t 2 call network.wireless status '{}' 2>/dev/null) &&
+		empty_json "$current" || return 1
+	# This family becomes available only once the native module starts.
+	[ "$phase" = running ] || return 0
+	current=$(timeout 3 iw dev 2>/dev/null) || return 1
+	printf '%s\n' "$current" | awk 'NF && $0 !~ /^phy#[0-9]+$/ {bad=1} END{exit bad}'
+}
+
+wired_ready() {
+	wave7_native_coldboot_wired_ready /sys &&
+		[ "$(uci -q get network.lan.device 2>/dev/null)" = br-lan ]
+}
+
+eligible() {
+	wave7_native_coldboot_unexposed "$policy" "$cmdline" /sys "$ready" "$hard_pid" "$physical_attempt" &&
+		[ "$(cat "$panic_file")" = 0 ] && wave7_native_coldboot_sysfs_readonly "$mountinfo" &&
+		wave7_native_radio_check /sys wireless_ath12k_coldboot_native offline separate >/dev/null 2>&1
+}
+
+print_status() {
+	local phy live net host index
+	printf 'boot_id=%s\nrf_profile=%s channel=%s frequency_mhz=%s mode=%s\n' "$boot_id" "$country" "$channel" "$frequency" "$mode"
+	if absent "$physical_attempt"; then
+		if ! absent "$work"; then
+			printf 'state=start-in-progress\n'
+		elif ! eligible; then
+			printf 'state=waiting-for-sealed-coldboot\n'
+		elif ! wired_ready; then
+			printf 'state=wired-lan-not-ready\n'
+		elif ! ap_idle offline; then
+			printf 'state=wireless-config-or-service-not-idle\n'
+		else
+			printf 'state=awaiting-operator-confirmed-cold-cycle\n'
+		fi
+		return 0
+	fi
+	phy=$(wave7_native_ap_phy /sys 2>/dev/null) || phy=''
+	[ -z "$phy" ] || printf 'phy=%s\nwiphy_index=%s\n' "${phy% *}" "${phy##* }"
+	live=$(wave7_native_ap_observe /sys "$country" "$channel" "$frequency" 2>/dev/null) || {
+		printf 'state=attempt-retained-radio-unconfirmed\n'
+		return 1
+	}
+	index=${live##* }
+	printf 'live_channel=%s\nlive_frequency_mhz=%s\n' "$channel" "$frequency"
+	net=$(ubus -t 2 call network.wireless status '{"device":"diag_radio"}' 2>/dev/null) || net=''
+	host=$(ubus -t 2 call "hostapd.$interface" get_status 2>/dev/null) || host=''
+	if [ "$(printf '%s' "$net" | json_value '@.diag_radio.up')" != true ] ||
+		[ "$(printf '%s' "$net" | json_value '@.diag_radio.coldboot_attempted')" != true ] ||
+		[ "$(printf '%s' "$host" | json_value '@.status')" != ENABLED ] ||
+		[ "$(printf '%s' "$host" | json_value '@.freq')" != "$frequency" ] ||
+		! timeout 3 iw dev "$interface" info 2>/dev/null | awk -v wiphy="$index" '
+			$1=="wiphy" && $2==wiphy {phy++}
+			$1=="type" && $2=="AP" {ap++}
+			END{exit !(phy==1 && ap==1)}'; then
+		printf 'state=radio-admitted-ap-unconfirmed\n'
+		return 1
+	fi
+	printf 'state=ap-enabled\n'
+	if [ "$(readlink -f "/sys/class/net/$interface/master")" = "$(readlink -f /sys/class/net/br-lan)" ] &&
+		[ "$(cat "/sys/class/net/br-lan/brif/$interface/state" 2>/dev/null)" = 3 ]; then
+		printf 'lan_bridge=forwarding\n'
+	else
+		printf 'lan_bridge=unconfirmed\n'
+		return 1
+	fi
+}
+
+cleanup() {
+	[ "$pending_created" = 0 ] || rm -f "$pending"
+	if [ "$publication" = 0 ]; then
+		[ "$sae_created" = 0 ] || rm -f "$sae"
+	fi
+	rm -rf "$work/stage"
+	rm -f "$work/modprobe.log" "$work/module-attempted"
+	absent "$physical_attempt" && rmdir "$work" 2>/dev/null || :
+}
+
+start_ap() {
+	local witnessed="$1" live phy checks network cfg="$work/stage"
+	[ "$witnessed" = "$boot_id" ] || die 'boot ID changed or is incorrect'
+	[ ! -t 0 ] || die 'supply private credential JSON on standard input'
+	eligible || die 'this boot is unsealed or its physical attempt is already retained'
+	wired_ready || die 'wired br-lan management is unavailable'
+	ap_idle offline || die 'wireless configuration, override or attempt already exists'
+	[ -f /etc/config/network ] && [ ! -L /etc/config/network ] ||
+		die 'wired network configuration unavailable'
+	network=$(sha256sum /etc/config/network) || die 'cannot read wired network configuration'
+	mkdir -m 700 "$work" || die 'another operator request exists'
+	publication=0 pending_created=0 sae_created=0
+	trap cleanup EXIT
+	trap 'exit 1' HUP INT TERM
+	timeout 15 ucode /lib/wave7/wave7-native-ap-config.uc "$cfg" "$country" "$channel" "$mode" >/dev/null 2>&1 ||
+		die 'invalid private JSON or configuration could not be staged'
+	# Recheck control state before the only physical module attempt.
+	if ! { ram_paths && eligible && wired_ready && ap_idle offline; }; then
+		die 'cold-boot or configuration state changed during preparation'
+	fi
+	wave7_native_radio_start "$policy" /sys /etc "$work/modprobe.log" "$work/module-attempted" >/dev/null 2>&1 ||
+		die 'packaged radio admission failed or is retained; inspect status'
+	live=$(wave7_native_ap_observe /sys "$country" "$channel" "$frequency" 2>/dev/null) ||
+		die 'integrated radio is retained without confirmed country and channel'
+	phy=${live% *}
+
+	# Bind the confirmed live name to the already parsed, private UCI. No
+	# global delta is written and no secret becomes a command argument.
+	if ! {
+		uci -q -c "$cfg" -C "$cfg/override" -t "$cfg/delta" set "wireless.diag_radio.phy=$phy" &&
+			uci -q -c "$cfg" -C "$cfg/override" -t "$cfg/delta" set wireless.diag_radio.disabled=0 &&
+			uci -q -c "$cfg" -C "$cfg/override" -t "$cfg/delta" commit wireless
+	}; then
+		die 'unable to bind private UCI to the admitted radio'
+	fi
+	if ! { ram_paths && wired_ready && ap_idle running; }; then
+		die 'another wireless or network change appeared; retain the physical attempt'
+	fi
+
+	# The pinned wifi-scripts renderer rewrites its canonical SAE file in
+	# place. Pre-create that exact path with mode 0600 under RAM /var/run.
+	(set -C; : > "$sae") || die 'cannot create private runtime SAE file'
+	sae_created=1
+	cat "$cfg/sae" > "$sae" || die 'cannot write private runtime SAE file'
+	(set -C; : > "$pending") || die 'cannot create RAM wireless config staging file'
+	pending_created=1
+	cat "$cfg/wireless" > "$pending" || die 'cannot stage RAM wireless config'
+	[ "$(wave7_native_ap_observe /sys "$country" "$channel" "$frequency" 2>/dev/null)" = "$live" ] ||
+		die 'radio selection changed before publication'
+	[ "$(sha256sum /etc/config/network)" = "$network" ] ||
+		die 'wired network configuration changed before publication'
+	# From the instant configuration can be visible, keep its credentials
+	# available. A failed reload might still have exposed an AP.
+	publication=1
+	mv -f "$pending" "$wireless" || die 'could not publish RAM wireless config'
+	rm -f "$cfg/sae" || die 'unable to remove private staging; keep this boot held'
+	wifi reload >/dev/null 2>&1 || die 'network reload failed; AP attempt is held'
+	checks=20
+	while [ "$checks" -gt 0 ]; do
+		if print_status >/dev/null 2>&1; then
+			print_status
+			return
+		fi
+		checks=$((checks - 1))
+		sleep 1
+	done
+	print_status || die 'AP or LAN bridging unconfirmed; keep this boot held'
+}
+
+case "$#:$1" in
+	1:status) ;;
+	3:start) [ "$2" = --cold-cycle-confirmed ] || die 'expected --cold-cycle-confirmed BOOT_ID' ;;
+	*) die 'usage: wave7-native-ap status | start --cold-cycle-confirmed BOOT_ID < ap.json' ;;
+esac
+[ "$(id -u)" = 0 ] || die 'root privileges required'
+[ -f "$chosen" ] && [ ! -L "$chosen" ] || die 'integrated retained AP RAM profile required'
+# shellcheck source=/dev/null
+. /lib/functions/wave7-native-radio.sh
+# shellcheck source=/dev/null
+. /lib/functions/wave7-native-ap.sh
+cmdline=$(cat /proc/cmdline) || die 'cannot read boot profile'
+if ! { wave7_native_coldboot_valid "$policy" "$cmdline" && ram_paths; }; then
+	die 'retained RAM boot required'
+fi
+selection=$(wave7_native_ap_rf_selection "$firmware" "$manifest" 2>/dev/null) ||
+	die 'missing or invalid pinned integrated AP profile'
+read -r country channel frequency mode <<EOT
+$selection
+EOT
+boot_id=$(cat /proc/sys/kernel/random/boot_id) || die 'cannot read boot ID'
+case "$boot_id" in ''|*[!0-9a-f-]*) die 'invalid boot ID' ;; esac
+case "$1" in
+	status) print_status ;;
+	start) start_ap "$3" ;;
+esac

@@ -1,21 +1,26 @@
 # shellcheck shell=dash
 # SPDX-License-Identifier: GPL-2.0-only
-# Called only by the supervised cold-boot module start, after native readiness.
-wave7_native_ap_country() {
-	local sys="$1" firmware="$2" manifest="$3" rf pin digest header country channel frequency
-	local integrated phy name index candidate owner reg info remaining=12
+
+# Read the exact integrated RF record selected by the AP package. This is
+# configuration input for userspace. The module verifies its own RF grant.
+wave7_native_ap_rf_selection() {
+	local firmware="$1" manifest="$2" rf pin digest header country channel mode expected
 	pin=$(wave7_native_radio_ap_firmware_manifest "$manifest") || return 1
 	rf="$firmware/ath12k/${pin#*  }"
 	[ -f "$rf" ] && [ ! -L "$rf" ] && [ "$(wc -c < "$rf")" -eq 76 ] || return 1
 	digest=$(sha256sum "$rf") || return 1
 	[ "${digest%% *}" = "${pin%% *}" ] || return 1
 	header=$(hexdump -v -n 12 -e '1/1 "%02x"' "$rf") || return 1
+	mode=$(hexdump -s 5 -n 1 -e '1/1 "%u"' "$rf") || return 1
+	case "$mode" in 1) mode=HT20 ;; 2) mode=HE20 ;; *) return 1 ;; esac
 	case "$header" in
-		5737524601*)
+		573752460101*|573752460102*)
 			country=$(dd if="$rf" bs=1 skip=8 count=2 2>/dev/null) || return 1
 			case "$country" in [A-Z][A-Z]) ;; *) return 1 ;; esac
 			channel=$(hexdump -s 6 -n 1 -e '1/1 "%u"' "$rf") || return 1
 			case "$channel" in [1-9]|1[0-3]) ;; *) return 1 ;; esac
+			expected=$(printf '%s' "$country" | hexdump -v -e '1/1 "%02x"') || return 1
+			case "$header" in 57375246010[12]??00"${expected}"0000) ;; *) return 1 ;; esac
 			;;
 		5737524602010100504c0000|5737524602020100504c0000)
 			# Stock-comparison record: HT20 or HE20, channel 1, PL.
@@ -24,8 +29,11 @@ wave7_native_ap_country() {
 			;;
 		*) return 1 ;;
 	esac
-	frequency=$((2407 + 5 * channel))
+	printf '%s %s %s %s\n' "$country" "$channel" "$((2407 + 5 * channel))" "$mode"
+}
 
+wave7_native_ap_phy() {
+	local sys="$1" integrated phy name index candidate owner
 	integrated=$(wave7_native_radio_platform "$sys" qcom,ipq5332-wifi) || return 1
 	phy=
 	for candidate in "$sys/class/ieee80211/"*; do
@@ -41,20 +49,42 @@ wave7_native_ap_country() {
 	case "$name" in ''|*[!a-zA-Z0-9_.-]*|[!a-zA-Z0-9]*) return 1 ;; esac
 	index=$(cat "$phy/index") || return 1
 	case "$index" in ''|*[!0-9]*) return 1 ;; esac
+	printf '%s %s\n' "$name" "$index"
+}
 
+# Query the real self-managed domain and channel without requesting a change.
+wave7_native_ap_observe() {
+	local sys="$1" country="$2" channel="$3" frequency="$4" phy name index reg info
+	phy=$(wave7_native_ap_phy "$sys") || return 2
+	name=${phy% *}
+	index=${phy##* }
+	reg=$(timeout 3 iw reg get) || return 2
+	info=$(timeout 3 iw phy "$name" info) || return 2
+	printf '%s\n' "$reg" | wave7_native_ap_country_report "$index" "$country" &&
+		printf '%s\n' "$info" | wave7_native_ap_channel_report "$name" "$index" "$channel" "$frequency" || return 1
+	[ "$(wave7_native_ap_phy "$sys")" = "$phy" ] || return 2
+	printf '%s\n' "$phy"
+}
+
+# Called only by the supervised cold-boot module start, after native readiness.
+wave7_native_ap_country() {
+	local sys="$1" firmware="$2" manifest="$3" rf country channel frequency _rf_mode phy observed remaining=12
+	rf=$(wave7_native_ap_rf_selection "$firmware" "$manifest") || return 1
+	read -r country channel frequency _rf_mode <<EOF
+$rf
+EOF
+	phy=$(wave7_native_ap_phy "$sys") || return 1
 	# The global request reaches the native control family. Await the
 	# independently acknowledged country on the integrated self-managed phy.
 	timeout 3 iw reg set "$country" || return 1
 	while [ "$remaining" -gt 0 ]; do
-		reg=$(timeout 3 iw reg get) || return 1
-		info=$(timeout 3 iw phy "$name" info) || return 1
-		if printf '%s\n' "$reg" | wave7_native_ap_country_report "$index" "$country" &&
-			printf '%s\n' "$info" | wave7_native_ap_channel_report "$name" "$index" "$channel" "$frequency"; then
-			[ "$(readlink -f "$phy/device")" = "$integrated" ] &&
-				[ "$(cat "$phy/index")" = "$index" ] && [ "$(cat "$phy/name")" = "$name" ] || return 1
+		if observed=$(wave7_native_ap_observe "$sys" "$country" "$channel" "$frequency"); then
+			[ "$observed" = "$phy" ] || return 1
 			printf 'Wave7 integrated AP regulatory selection ready: %s %s MHz (20 MHz)\n' "$country" "$frequency"
 			wave7_native_ap_dp_affinity "$sys" /proc "${manifest%/*}/native-ap-dp-affinity" || :
 			return 0
+		elif [ "$?" -ne 1 ]; then
+			return 1
 		fi
 		remaining=$((remaining - 1))
 		sleep 1
