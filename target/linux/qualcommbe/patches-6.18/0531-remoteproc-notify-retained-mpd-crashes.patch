@@ -1,0 +1,85 @@
+Subject: remoteproc: notify retained MPD consumers of reported crashes
+
+Retained kernels disable recovery for Qualcomm MPD providers. Radio
+consumers still need to close their traffic admission as soon as the
+original processor reports a crash. Publish an IRQ-safe notifier for
+the retained configuration and pass the original processor and crash
+type before queuing the existing crash work.
+
+The notification observes a crash report. It grants no reset or DMA
+quiescence authority and leaves crash handling and recovery policy
+unchanged.
+
+diff --git a/drivers/remoteproc/remoteproc_core.c b/drivers/remoteproc/remoteproc_core.c
+--- a/drivers/remoteproc/remoteproc_core.c
++++ b/drivers/remoteproc/remoteproc_core.c
+@@ -23,6 +23,7 @@
+ #include <linux/panic_notifier.h>
+ #include <linux/slab.h>
+ #include <linux/mutex.h>
++#include <linux/notifier.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/firmware.h>
+ #include <linux/string.h>
+@@ -2732,6 +2733,22 @@
+ }
+ EXPORT_SYMBOL(rproc_get_by_child);
+ 
++#ifdef CONFIG_QCOM_Q6V5_MPD_RETAINED
++static ATOMIC_NOTIFIER_HEAD(rproc_retained_crash_chain);
++
++int rproc_register_retained_crash_notifier(struct notifier_block *nb)
++{
++	return atomic_notifier_chain_register(&rproc_retained_crash_chain, nb);
++}
++EXPORT_SYMBOL_GPL(rproc_register_retained_crash_notifier);
++
++int rproc_unregister_retained_crash_notifier(struct notifier_block *nb)
++{
++	return atomic_notifier_chain_unregister(&rproc_retained_crash_chain, nb);
++}
++EXPORT_SYMBOL_GPL(rproc_unregister_retained_crash_notifier);
++#endif
++
+ /**
+  * rproc_report_crash() - rproc crash reporter function
+  * @rproc: remote processor
+@@ -2757,6 +2774,11 @@
+ 		spin_unlock_irqrestore(&rproc->crash_handler_lock, flags);
+ 		return;
+ 	}
++
++#ifdef CONFIG_QCOM_Q6V5_MPD_RETAINED
++	atomic_notifier_call_chain(&rproc_retained_crash_chain,
++				   (unsigned long)type, rproc);
++#endif
+ 
+ 	/* Prevent suspend while the remoteproc is being recovered */
+ 	pm_stay_awake(rproc->dev.parent);
+diff --git a/include/linux/remoteproc.h b/include/linux/remoteproc.h
+--- a/include/linux/remoteproc.h
++++ b/include/linux/remoteproc.h
+@@ -435,6 +435,23 @@
+ int rproc_detach(struct rproc *rproc);
+ int rproc_set_firmware(struct rproc *rproc, const char *fw_name);
+ void rproc_report_crash(struct rproc *rproc, enum rproc_crash_type type);
++
++#ifdef CONFIG_QCOM_Q6V5_MPD_RETAINED
++#define RPROC_RETAINED_CRASH_NOTIFIER 1
++
++struct notifier_block;
++
++/*
++ * Callbacks run with IRQs disabled, before crash work is queued, even
++ * with recovery disabled. The action is an enum rproc_crash_type and
++ * the data is the reporting struct rproc *. Match the original object.
++ * Callbacks must not sleep or re-enter the reporter and should return
++ * NOTIFY_DONE. Unregister from sleepable context to join in-flight callbacks.
++ */
++int rproc_register_retained_crash_notifier(struct notifier_block *nb);
++int rproc_unregister_retained_crash_notifier(struct notifier_block *nb);
++#endif
++
+ void *rproc_da_to_va(struct rproc *rproc, u64 da, size_t len, bool *is_iomem);
+ 
+ /* from remoteproc_coredump.c */
