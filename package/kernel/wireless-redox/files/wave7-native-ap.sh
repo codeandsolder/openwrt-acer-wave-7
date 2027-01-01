@@ -198,7 +198,10 @@ wave7_native_ap_dp_default() {
 }
 
 wave7_native_ap_dp_write() {
-	printf '%s\n' "$2" > "$1/smp_affinity_list"
+	# Keep the entire mask in a single procfs write. On the target, ash's
+	# printf can report failure even after a one-digit mask took effect.
+	case "$2" in 1|2|0-3) ;; *) return 1 ;; esac
+	echo "$2" > "$1/smp_affinity_list"
 }
 
 wave7_native_ap_dp_restore() {
