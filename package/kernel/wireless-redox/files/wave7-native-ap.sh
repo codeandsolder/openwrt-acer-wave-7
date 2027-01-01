@@ -33,6 +33,15 @@ wave7_native_ap_find_phy() {
 	printf '%s\n' "$phy"
 }
 
+# Set the caller's local country and channel from a version 1 record.
+wave7_native_ap_v1_fields() {
+	local rf="$1"
+	country=$(dd if="$rf" bs=1 skip=8 count=2 2>/dev/null) || return 1
+	case "$country" in [A-Z][A-Z]) ;; *) return 1 ;; esac
+	channel=$(hexdump -s 6 -n 1 -e '1/1 "%u"' "$rf") || return 1
+	case "$channel" in [1-9]|1[0-3]) ;; *) return 1 ;; esac
+}
+
 # Keep the operator interface used by wave7-native-ap: the selection includes
 # its owning radio so AP setup can remain pinned to the same RF record.
 wave7_native_ap_rf_selection() {
@@ -50,10 +59,7 @@ wave7_native_ap_rf_selection() {
 		case "$mode" in 1) mode=HT20 ;; 2) mode=HE20 ;; *) return 1 ;; esac
 		case "$header" in
 			573752460101*|573752460102*)
-				country=$(dd if="$rf" bs=1 skip=8 count=2 2>/dev/null) || return 1
-				case "$country" in [A-Z][A-Z]) ;; *) return 1 ;; esac
-				channel=$(hexdump -s 6 -n 1 -e '1/1 "%u"' "$rf") || return 1
-				case "$channel" in [1-9]|1[0-3]) ;; *) return 1 ;; esac
+				wave7_native_ap_v1_fields "$rf" || return 1
 				expected=$(printf '%s' "$country" | hexdump -v -e '1/1 "%02x"') || return 1
 				case "$header" in 57375246010[12]??00"${expected}"0000) ;; *) return 1 ;; esac
 				;;
@@ -72,12 +78,14 @@ wave7_native_ap_rf_selection() {
 	printf '%s %s %s %s %s\n' "$country" "$channel" "$frequency" "$mode" "$layout"
 }
 
-wave7_native_ap_phy() {
-	local sys="$1" layout=${2:-integrated} owner phy name index peer_platform peer_phy peer_name peer_index
+# Populate the caller's local platform and PHY identities so cold boot can
+# recheck the same devices after regulatory acknowledgement.
+wave7_native_ap_resolve_phys() {
+	local sys="$1" layout="$2"
 	case "$layout" in
-		integrated) owner=$(wave7_native_radio_platform "$sys" qcom,ipq5332-wifi) || return 1 ;;
+		integrated) platform=$(wave7_native_radio_platform "$sys" qcom,ipq5332-wifi) || return 1 ;;
 		companion)
-			owner=$(wave7_native_radio_platform "$sys" qcom,qcn6432-wifi) || return 1
+			platform=$(wave7_native_radio_platform "$sys" qcom,qcn6432-wifi) || return 1
 			peer_platform=$(wave7_native_radio_platform "$sys" qcom,ipq5332-wifi) || return 1
 			peer_phy=$(wave7_native_ap_find_phy "$sys" "$peer_platform") || return 1
 			peer_name=${peer_phy##*/}
@@ -88,13 +96,18 @@ wave7_native_ap_phy() {
 			;;
 		*) return 1 ;;
 	esac
-	phy=$(wave7_native_ap_find_phy "$sys" "$owner") || return 1
+	phy=$(wave7_native_ap_find_phy "$sys" "$platform") || return 1
 	name=$(cat "$phy/name") || return 1
 	[ "$name" = "${phy##*/}" ] || return 1
 	case "$name" in ''|*[!a-zA-Z0-9_.-]*|[!a-zA-Z0-9]*) return 1 ;; esac
 	index=$(cat "$phy/index") || return 1
 	case "$index" in ''|*[!0-9]*) return 1 ;; esac
 	[ "$layout" != companion ] || [ "$index" != "$peer_index" ] || return 1
+}
+
+wave7_native_ap_phy() {
+	local platform phy name index peer_platform peer_phy peer_name peer_index
+	wave7_native_ap_resolve_phys "$1" "${2:-integrated}" || return 1
 	printf '%s %s\n' "$name" "$index"
 }
 
@@ -132,18 +145,15 @@ wave7_native_ap_country() {
 	[ "${digest%% *}" = "${pin%% *}" ] || return 1
 	band=$(wave7_native_radio_rf_band "$sys") || return 1
 	layout=$(wave7_native_ap_record_layout "$rf" "$band") || return 1
+	wave7_native_ap_resolve_phys "$sys" "$layout" || return 1
 	case "$layout" in
 		integrated)
-			platform=$(wave7_native_radio_platform "$sys" qcom,ipq5332-wifi) || return 1
 			header=$(hexdump -v -n 12 -e '1/1 "%02x"' "$rf") || return 1
 			case "$header" in
 				5737524601*)
 					rf_mode=$(hexdump -s 5 -n 1 -e '1/1 "%u"' "$rf") || return 1
 					case "$rf_mode" in 1|2) ;; *) return 1 ;; esac
-					country=$(dd if="$rf" bs=1 skip=8 count=2 2>/dev/null) || return 1
-					case "$country" in [A-Z][A-Z]) ;; *) return 1 ;; esac
-					channel=$(hexdump -s 6 -n 1 -e '1/1 "%u"' "$rf") || return 1
-					case "$channel" in [1-9]|1[0-3]) ;; *) return 1 ;; esac
+					wave7_native_ap_v1_fields "$rf" || return 1
 					;;
 				5737524602010100504c0000|5737524602020100504c0000)
 					# Stock-comparison record: HT20 or HE20, channel 1, PL.
@@ -155,29 +165,12 @@ wave7_native_ap_country() {
 			frequency=$((2407 + 5 * channel))
 			;;
 		companion)
-			platform=$(wave7_native_radio_platform "$sys" qcom,qcn6432-wifi) || return 1
-			peer_platform=$(wave7_native_radio_platform "$sys" qcom,ipq5332-wifi) || return 1
-			peer_phy=$(wave7_native_ap_find_phy "$sys" "$peer_platform") || return 1
-			peer_name=${peer_phy##*/}
-			peer_index=$(cat "$peer_phy/index") || return 1
-			[ "$(cat "$peer_phy/name")" = "$peer_name" ] || return 1
-			case "$peer_name" in ''|*[!a-zA-Z0-9_.-]*|[!a-zA-Z0-9]*) return 1 ;; esac
-			case "$peer_index" in ''|*[!0-9]*) return 1 ;; esac
 			country=PL
 			channel=36
 			frequency=5180
 			;;
 		*) return 1 ;;
 	esac
-	phy=$(wave7_native_ap_find_phy "$sys" "$platform") || return 1
-	name=$(cat "$phy/name") || return 1
-	[ "$name" = "${phy##*/}" ] || return 1
-	case "$name" in ''|*[!a-zA-Z0-9_.-]*|[!a-zA-Z0-9]*) return 1 ;; esac
-	index=$(cat "$phy/index") || return 1
-	case "$index" in ''|*[!0-9]*) return 1 ;; esac
-	if [ "$layout" = companion ]; then
-		[ "$index" != "$peer_index" ] || return 1
-	fi
 
 	# Await the independently acknowledged country on the selected self-managed phy.
 	timeout 3 iw reg set "$country" || return 1
