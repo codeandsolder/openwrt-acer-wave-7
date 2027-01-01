@@ -129,7 +129,10 @@ case "$mode" in
         pins=$(vendor_pins "$band"; cat "$diagnostic_manifest"; printf '%s  %s\n' "$digest" "$ap_rf_file")
         dir=$2/lib/firmware/ath12k
         verify_tree "$dir" "$pins"
-        [ "$(stat -c %s -- "$dir/$ap_rf_file")" = 76 ] || fail 'incorrect Wave 7 AP RF file length'
+        # shellcheck source=/dev/null
+        . "$repo/package/kernel/wireless-redox/files/wave7-native-ap.sh"
+        wave7_native_ap_record_layout "$dir/$ap_rf_file" "$band" >/dev/null ||
+            fail "invalid Wave 7 AP record for selected $band path"
         ;;
     *)
         echo "Usage: $0 stage [SOURCE_DIR [6G_DONOR_DIR]] | selected-band CONFIG | manifest 5g|6g | verify-root ROOTFS 5g|6g | selected-ap-rf-sha256 CONFIG | ap-manifest CONFIG | verify-ap-root ROOTFS CONFIG" >&2

@@ -23,10 +23,11 @@ config WAVE7_COLD_BOOT_LIVE_UMAC_TEST
 	  diagnostic module. Enable only for a coordinated recovery trial.
 
 config WAVE7_COLD_BOOT_AP_RF_SHA256
-	string "Wave 7 integrated 2.4 GHz AP RF file SHA-256"
+	string "Wave 7 single-radio AP RF file SHA-256"
 	depends on TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot_ap
 	help
 	  Set the lowercase SHA-256 digest of a separately qualified
-	  76-byte IPQ5332 RF file for one 2.4 GHz 20 MHz channel. The
-	  external RF path remains available for discovery only.
+	  Wave 7 RF record. A 76-byte record selects a 2.4 GHz IPQ5332
+	  AP. An 84-byte version 3 record selects an indoor Polish
+	  QCN6432 HE20 AP on channel 36 and requires the 5 GHz RF path.
 	  A missing or invalid digest prevents an AP package or image.

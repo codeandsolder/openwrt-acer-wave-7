@@ -417,8 +417,8 @@ wave7_native_radio_ap_firmware_manifest() {
 	printf '%s\n' "$pin"
 }
 
-wave7_native_radio_firmware_guard() {
-	local marker="$1" sys="$2" firmware="$3" release="$4" band manifest pins ap_manifest ap_pin
+wave7_native_radio_firmware_guard() (
+	local marker="$1" sys="$2" firmware="$3" release="$4" band manifest pins ap_manifest ap_pin='' ap_helper
 	band=$(wave7_native_radio_rf_band "$sys") || { echo "unknown native RF path"; return 1; }
 	manifest="${marker%/*}/native-radio-firmware-$band.sha256"
 	[ -f "$manifest" ] && [ ! -L "$manifest" ] || { echo "missing immutable RF manifest"; return 1; }
@@ -431,8 +431,16 @@ wave7_native_radio_firmware_guard() {
 $ap_pin"
 	fi
 	wave7_native_radio_verify_firmware "$sys" "$firmware" "$release" "$pins" || return 1
+	if [ -n "$ap_pin" ]; then
+		ap_helper="${marker%/etc/wave7/native-radio-policy}/lib/functions/wave7-native-ap.sh"
+		[ -f "$ap_helper" ] && [ ! -L "$ap_helper" ] || return 1
+		# shellcheck source=/dev/null
+		. "$ap_helper"
+		wave7_native_ap_record_layout "$firmware/ath12k/${ap_pin#*  }" "$band" >/dev/null ||
+			{ echo "invalid AP RF record for live $band path"; return 1; }
+	fi
 	printf 'Verified live %s firmware and calibration\n' "$band"
-}
+)
 
 # The module loader resolves names in the live /lib/modules/<release>
 # tree. Compare the whole current-release closure to the immutable NAND
@@ -559,7 +567,7 @@ wave7_native_radio_start() {
 				# shellcheck source=/dev/null
 				. "$ap_helper"
 				wave7_native_ap_country "$sys" "${etc%/etc}/lib/firmware" "$ap_manifest" || {
-					echo 'Wave7 integrated AP regulatory selection failed'
+					echo 'Wave7 AP regulatory selection failed'
 					return 1
 				}
 			fi
