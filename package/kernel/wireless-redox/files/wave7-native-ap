@@ -164,7 +164,7 @@ start_ap() {
 	publication=0 pending_created=0 sae_created=0
 	trap cleanup EXIT
 	trap 'exit 1' HUP INT TERM
-	timeout 15 ucode /lib/wave7/wave7-native-ap-config.uc "$cfg" "$country" "$channel" "$mode" >/dev/null 2>&1 ||
+	timeout 15 ucode /lib/wave7/wave7-native-ap-config.uc "$cfg" "$country" "$channel" "$mode" "$layout" >/dev/null 2>&1 ||
 		die 'invalid private JSON or configuration could not be staged'
 	# Recheck control state before the only physical module attempt.
 	if ! { ram_paths && eligible && wired_ready && ap_idle offline; }; then
