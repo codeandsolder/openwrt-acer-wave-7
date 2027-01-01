@@ -108,7 +108,7 @@ endef
 
 define KernelPackage/wireless-redox-ath12k-coldboot-ap
   $(call KernelPackage/wireless-redox-ath12k/Common)
-  TITLE:=Native Rust Wave7 integrated AP cold-boot diagnostic (RAM only)
+  TITLE:=Native Rust Wave7 single-radio AP cold-boot diagnostic (RAM only)
   DEPENDS+=@TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot_ap +wifi-scripts +jsonfilter +ucode-mod-fs
   VERSION:=$(subst -rc,_rc,$(LINUX_VERSION)).$(PKG_VERSION)-r2
   CONFLICTS+=kmod-wireless-redox-ath12k-coldboot
@@ -116,8 +116,8 @@ define KernelPackage/wireless-redox-ath12k-coldboot-ap
 endef
 
 define KernelPackage/wireless-redox-ath12k-coldboot-ap/description
-  Supervised cold-boot diagnostic for one integrated IPQ5332 AP on one
-  qualified 2.4 GHz 20 MHz channel. QCN6432 remains discovery-only.
+  Supervised cold-boot diagnostic for one 20 MHz AP on the physical
+  radio selected by its qualified Wave7 RF record.
 endef
 
 define NativeRadioPolicy/Install

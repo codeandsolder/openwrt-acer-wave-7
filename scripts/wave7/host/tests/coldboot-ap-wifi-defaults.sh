@@ -31,7 +31,11 @@ cat >"$tmp/board.json" <<'BOARD'
 }
 BOARD
 jq 'del(.wlan.defaults)' "$tmp/board.json" >"$tmp/unprovisioned.json"
+# Synthetic discovery of both original platform owners with one narrow 5 GHz AP.
+jq '.wlan.phy1 = {path:"platform/wifi", info:{bands:{"5G":{he:true,
+    max_width:20, default_channel:36}},radios:[]}}' "$tmp/board.json" >"$tmp/companion.json"
 printf '02:00:00:00:00:01\n' >"$tmp/macaddress"
+printf '02:00:00:00:00:02\n' >"$tmp/companion-macaddress"
 touch "$tmp/marker"
 cat >"$tmp/run" <<'RUN'
 #!/usr/bin/env bash
@@ -62,7 +66,7 @@ case "$state" in
         [[ $(uci get wireless.default_radio0.key) == fixture-only-passphrase ]]
         [[ $(uci get wireless.default_radio0.encryption) == sae-mixed ]]
         ;;
-    held|unprovisioned)
+    held|unprovisioned|companion)
         [[ $(uci get wireless.default_radio0.disabled) == 1 ]]
         [[ $(uci get wireless.default_radio0.ssid) == OpenWrt ]]
         [[ -z $(uci get wireless.default_radio0.key) ]]
@@ -82,6 +86,26 @@ if [[ $state == held ]]; then
     [[ ! -s /tmp/wifi.batch ]]
     uci batch </tmp/wifi.batch
     cmp /tmp/explicit /etc/config/wireless
+fi
+if [[ $state == companion ]]; then
+    [[ $(uci get wireless.radio1.path) == platform/wifi ]]
+    [[ $(uci get wireless.radio1.band) == 5g ]]
+    [[ $(uci get wireless.radio1.channel) == 36 ]]
+    [[ $(uci get wireless.radio1.htmode) == HE20 ]]
+    [[ $(uci get wireless.radio1.country) == PL ]]
+    [[ $(uci get wireless.default_radio1.network) == lan ]]
+    [[ $(uci get wireless.default_radio1.mode) == ap ]]
+    [[ $(uci get wireless.default_radio1.disabled) == 1 ]]
+    [[ -z $(uci get wireless.default_radio1.key) ]]
+    uci set wireless.default_radio1.disabled=0
+    uci set wireless.default_radio1.encryption=sae
+    uci set wireless.default_radio1.key=fixture-only-companion-key
+    uci commit wireless
+    cp /etc/config/wireless /tmp/explicit-companion
+    generate >/tmp/wifi.batch
+    [[ ! -s /tmp/wifi.batch ]]
+    cmp /tmp/explicit-companion /etc/config/wireless
+    [[ $(uci get wireless.default_radio0.disabled) == 1 ]]
 fi
 printf 'PASS %s\n' "$state"
 RUN
@@ -113,6 +137,8 @@ if printf '%s  %s\n' "$pre_guard" "$packaged" | sha256sum --status -c; then
 fi
 replay ap-without-provisioning "$candidate" unprovisioned unprovisioned "${dt[@]}" "${ap[@]}"
 replay ap-with-provisioning-and-explicit-uci "$candidate" held board "${dt[@]}" "${ap[@]}"
+replay companion-defaults-and-explicit-uci "$candidate" companion companion "${dt[@]}" "${ap[@]}" \
+    --ro-bind "$tmp/companion-macaddress" /sys/class/ieee80211/phy1/macaddress
 sha256sum -c --status "$out/inputs.sha256"
 (cd "$out"; sha256sum inputs.sha256 ./*.log) >"$out/evidence.sha256"
 printf 'coldboot-ap-defaults-verified\n' >"$out/status"

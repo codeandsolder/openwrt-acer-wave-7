@@ -109,9 +109,9 @@ print_status() {
 		fi
 		return 0
 	fi
-	phy=$(wave7_native_ap_phy /sys 2>/dev/null) || phy=''
+	phy=$(wave7_native_ap_phy /sys "$layout" 2>/dev/null) || phy=''
 	[ -z "$phy" ] || printf 'phy=%s\nwiphy_index=%s\n' "${phy% *}" "${phy##* }"
-	live=$(wave7_native_ap_observe /sys "$country" "$channel" "$frequency" 2>/dev/null) || {
+	live=$(wave7_native_ap_observe /sys "$country" "$channel" "$frequency" "$layout" 2>/dev/null) || {
 		printf 'state=attempt-retained-radio-unconfirmed\n'
 		return 1
 	}
@@ -172,8 +172,8 @@ start_ap() {
 	fi
 	wave7_native_radio_start "$policy" /sys /etc "$work/modprobe.log" "$work/module-attempted" >/dev/null 2>&1 ||
 		die 'packaged radio admission failed or is retained; inspect status'
-	live=$(wave7_native_ap_observe /sys "$country" "$channel" "$frequency" 2>/dev/null) ||
-		die 'integrated radio is retained without confirmed country and channel'
+	live=$(wave7_native_ap_observe /sys "$country" "$channel" "$frequency" "$layout" 2>/dev/null) ||
+		die 'selected radio is retained without confirmed country and channel'
 	phy=${live% *}
 
 	# Bind the confirmed live name to the already parsed, private UCI. No
@@ -197,7 +197,7 @@ start_ap() {
 	(set -C; : > "$pending") || die 'cannot create RAM wireless config staging file'
 	pending_created=1
 	cat "$cfg/wireless" > "$pending" || die 'cannot stage RAM wireless config'
-	[ "$(wave7_native_ap_observe /sys "$country" "$channel" "$frequency" 2>/dev/null)" = "$live" ] ||
+	[ "$(wave7_native_ap_observe /sys "$country" "$channel" "$frequency" "$layout" 2>/dev/null)" = "$live" ] ||
 		die 'radio selection changed before publication'
 	[ "$(sha256sum /etc/config/network)" = "$network" ] ||
 		die 'wired network configuration changed before publication'
@@ -225,7 +225,7 @@ case "$#:$1" in
 	*) die 'usage: wave7-native-ap status | start --cold-cycle-confirmed BOOT_ID < ap.json' ;;
 esac
 [ "$(id -u)" = 0 ] || die 'root privileges required'
-[ -f "$chosen" ] && [ ! -L "$chosen" ] || die 'integrated retained AP RAM profile required'
+[ -f "$chosen" ] && [ ! -L "$chosen" ] || die 'retained AP RAM profile required'
 # shellcheck source=/dev/null
 . /lib/functions/wave7-native-radio.sh
 # shellcheck source=/dev/null
@@ -235,8 +235,8 @@ if ! { wave7_native_coldboot_valid "$policy" "$cmdline" && ram_paths; }; then
 	die 'retained RAM boot required'
 fi
 selection=$(wave7_native_ap_rf_selection "$firmware" "$manifest" 2>/dev/null) ||
-	die 'missing or invalid pinned integrated AP profile'
-read -r country channel frequency mode <<EOT
+	die 'missing or invalid pinned AP profile'
+read -r country channel frequency mode layout <<EOT
 $selection
 EOT
 boot_id=$(cat /proc/sys/kernel/random/boot_id) || die 'cannot read boot ID'

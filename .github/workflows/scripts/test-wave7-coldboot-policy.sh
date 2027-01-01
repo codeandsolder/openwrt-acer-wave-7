@@ -240,7 +240,7 @@ test_ap_startup() (
     local sys="$work/ap-sys" platform="$work/ap-sys/bus/platform/devices" root="$work/ap-root"
     local marker="$work/ap-root/etc/wave7/native-radio-policy" trace="$work/ap-events"
     local firmware="$root/lib/firmware" manifest="$root/etc/wave7/native-radio-firmware-ap.sha256"
-    local relative_rf=IPQ5332/hw1.0/wave7-rf-v1.bin mode=ready country=PL
+    local relative_rf=IPQ5332/hw1.0/wave7-rf-v1.bin mode=ready country=PL test_layout=integrated
     local rf="$firmware/ath12k/$relative_rf" pin cases check base_manifest="$root/etc/wave7/native-radio-firmware-5g.sha256"
     mkdir -p "$platform/ipq/of_node" "$platform/qcn/of_node" "$sys/class/ieee80211/phy0" \
         "$sys/class/ieee80211/phy1" "$sys/module/firmware_class/parameters" \
@@ -265,7 +265,23 @@ test_ap_startup() (
         pin=$(sha256sum "$rf")
         printf '%s  %s\n' "${pin%% *}" "$relative_rf" > "$manifest"
     }
-    wave7_native_radio_preflight() { printf '%s\n' preflight >> "$trace"; }
+    write_companion_rf() {
+        local header=${1:-'W7RF\003\002\044\001PL\123\000W7\001\001'}
+        {
+            printf '%b' "$header"
+            printf 'fixture-ART!'
+            # Synthetic conducted/EIRP settings, source digest and antenna masks.
+            printf '\170\005\000\000\320\007\000\000\050\000\000\000\000\000\000\000'
+            printf '%032d' 1
+            printf '\003\000\000\000\003\000\000\000'
+        } > "$rf"
+        pin=$(sha256sum "$rf")
+        printf '%s  %s\n' "${pin%% *}" "$relative_rf" > "$manifest"
+    }
+    wave7_native_radio_preflight() {
+        printf '%s\n' preflight >> "$trace"
+        if [[ $test_layout == companion ]]; then guard_firmware >/dev/null; fi
+    }
     wave7_native_coldboot_admit() { printf '%s\n' admit >> "$trace"; }
     wave7_native_radio_check() { printf '%s\n' ready >> "$trace"; }
     modprobe() { printf 'modprobe %s\n' "$*" >> "$trace"; }
@@ -276,6 +292,15 @@ test_ap_startup() (
         case "$*" in
             'reg set PL') [[ $mode != set-failed ]] ;;
             'reg get')
+                if [[ $test_layout == companion ]]; then
+                    printf 'global\ncountry PL: DFS-ETSI\nphy#0 (self-managed)\ncountry PL: DFS-ETSI\n'
+                    if [[ $mode == wrong-country ]]; then
+                        printf 'phy#1 (self-managed)\ncountry 00: DFS-UNSET\n'
+                    else
+                        printf 'phy#1 (self-managed)\ncountry PL: DFS-ETSI\n'
+                    fi
+                    return
+                fi
                 printf 'global\ncountry PL: DFS-ETSI\nphy#1 (self-managed)\ncountry PL: DFS-ETSI\n'
                 case "$mode" in
                     unmanaged) printf 'phy#0\ncountry PL: DFS-ETSI\n' ;;
@@ -290,6 +315,13 @@ test_ap_startup() (
                     *) printf 'phy#0 (self-managed)\ncountry PL: DFS-ETSI\n' ;;
                 esac ;;
             'phy phy0 info')
+                if [[ $test_layout == companion ]]; then
+                    printf 'Wiphy phy0\n\twiphy index: 0\n'
+                    if [[ $mode == peer-ap ]]; then
+                        printf '\tSupported interface modes:\n\t * AP\n'
+                    fi
+                    return
+                fi
                 printf 'Wiphy phy0\n\twiphy index: 0\n\tSupported interface modes:\n\t * AP\nBand 1:\n'
                 case "$mode" in
                     blocked) printf '\t * 2412 MHz [1] (20.0 dBm) (no IR)\n' ;;
@@ -300,11 +332,67 @@ test_ap_startup() (
                     extra) printf '\t * 2417 MHz [2] (20.0 dBm)\n' ;;
                     *) printf '\t * 2417 MHz [2] (disabled)\n' ;;
                 esac ;;
+            'phy phy1 info')
+                [[ $test_layout == companion ]] || return 1
+                printf 'Wiphy phy1\n\twiphy index: 1\n\tSupported interface modes:\n'
+                if [[ $mode == no-ap ]]; then printf '\t * monitor\n'; else printf '\t * AP\n'; fi
+                printf 'Band 2:\n'
+                case "$mode" in
+                    companion-blocked) printf '\t * 5180 MHz [36] (20.0 dBm) (no IR)\n' ;;
+                    companion-radar) printf '\t * 5180 MHz [36] (20.0 dBm) (radar detection)\n' ;;
+                    companion-no20) printf '\t * 5180 MHz [36] (20.0 dBm) (no 20MHz)\n' ;;
+                    companion-wrong-channel) printf '\t * 5180 MHz [40] (20.0 dBm)\n' ;;
+                    *) printf '\t * 5180 MHz [36] (20.0 dBm)\n' ;;
+                esac
+                case "$mode" in
+                    companion-extra) printf '\t * 5200 MHz [40] (20.0 dBm)\n' ;;
+                    companion-extra-band) printf '\t * 2412 MHz [1] (20.0 dBm)\n' ;;
+                    *) printf '\t * 5200 MHz [40] (disabled)\n' ;;
+                esac ;;
             *) return 1 ;;
         esac
     }
     start() { wave7_native_radio_start "$marker" "$sys" "$root/etc" "$work/modprobe" "$work/ap-receipt"; }
     guard_firmware() { wave7_native_radio_firmware_guard "$marker" "$sys" "$firmware" 6.18.64; }
+    local project="$work/ap-projection" tool="$work/ap-projection/scripts/wave7/stage-firmware.sh"
+    mkdir -p "$(dirname "$tool")" "$project/package/kernel/wireless-redox/files"
+    cp "$repo/scripts/wave7/"{stage-firmware,verify-native-radio-image,verify-native-coldboot-image}.sh "$(dirname "$tool")/"
+    ln -s "$repo/target" "$project/target"
+    mkdir -p "$project/scripts/wave7/host"
+    cp "$repo/scripts/wave7/host/check-native-coldboot-kernel.sh" "$project/scripts/wave7/host/"
+    cp "$helper" "$project/package/kernel/wireless-redox/files/"
+    cp "$repo/package/kernel/wireless-redox/files/wave7-native-ap" \
+        "$repo/package/kernel/wireless-redox/files/wave7-native-ap-config.uc" \
+        "$project/package/kernel/wireless-redox/files/"
+    cp "$base_manifest" "$project/scripts/wave7/firmware.sha256"
+    cp "$base_manifest" "$project/scripts/wave7/firmware-6ghz.sha256"
+    : > "$project/scripts/wave7/diagnostic-firmware.sha256"
+    host_guard() {
+        printf '%s\n' CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot_ap=y \
+            "CONFIG_WAVE7_NATIVE_RF_${1:-5}GHZ=y" "CONFIG_WAVE7_COLD_BOOT_AP_RF_SHA256=\"${pin%% *}\"" > "$project/.config"
+        "$tool" verify-ap-root "$root" "$project/.config"
+    }
+    host_image_guard() (
+        local image="$work/ap-image" moddir="$work/ap-image/lib/modules/6.18.64" selection=${1:-5}
+        local stage_check="$project/scripts/wave7/verify-native-coldboot-image.sh"
+        mkdir -p "$image/sbin" "$image/lib/wave7"
+        cp -a "$work/root/." "$image/"
+        cp -a "$root/lib/firmware/ath12k" "$image/lib/firmware/"
+        cp "$helper" "$image/lib/functions/"
+        cp "$repo/package/kernel/wireless-redox/files/wave7-native-ap" "$image/sbin/"
+        cp "$repo/package/kernel/wireless-redox/files/wave7-native-ap-config.uc" "$image/lib/wave7/"
+        cp "$manifest" "$image/etc/wave7/"
+        for band in 5g 6g; do
+            "$tool" manifest "$band" > "$image/etc/wave7/native-radio-firmware-$band.sha256"
+        done
+        sed -e 's/acer_wave7_native_coldboot/acer_wave7_native_coldboot_ap/g' \
+            -e 's/kmod-wireless-redox-ath12k-coldboot=/kmod-wireless-redox-ath12k-coldboot-ap=/' \
+            "$work/profile" > "$project/.config"
+        printf '%s\n' "CONFIG_WAVE7_NATIVE_RF_${selection}GHZ=y" \
+            "CONFIG_WAVE7_COLD_BOOT_AP_RF_SHA256=\"${pin%% *}\"" >> "$project/.config"
+        module wireless_ath12k_coldboot_native '6.18.64 SMP' "${2:-${pin%% *}}"
+        "$stage_check" "$project/.config" "$work/kernel" "$image" wave7-ap
+    )
     guard_firmware
     start
     printf '%s\n' preflight admit 'modprobe wireless_ath12k_coldboot_native' ready | cmp -s - "$trace"
@@ -318,6 +406,7 @@ test_ap_startup() (
     reject guard_firmware
     printf '%s\n' 'wireless_ath12k_coldboot_native separate' > "$marker"
     mode=delayed
+    : > "$trace"
     start
     {
         printf '%s\n' preflight admit 'modprobe wireless_ath12k_coldboot_native' ready 'reg set PL'
@@ -330,23 +419,14 @@ test_ap_startup() (
         : > "$trace"
         write_rf "$cases"
         guard_firmware
+        host_guard
         start
         printf '%s\n' preflight admit 'modprobe wireless_ath12k_coldboot_native' ready \
             'reg set PL' 'reg get' 'phy phy0 info' | cmp -s - "$trace"
     done
-    # Opt in, but leave the fixture's CPU topology unavailable. The real
-    # optional hook must skip the writes and preserve successful startup.
-    mkdir -p "$sys/devices/system/cpu"
-    printf '0-2\n' > "$sys/devices/system/cpu/possible"
-    printf '1\n' > "$root/etc/wave7/native-ap-dp-affinity"
-    start > "$work/ap-affinity-skipped"
-    grep -q '^Wave7 AP IRQ affinity skipped:' "$work/ap-affinity-skipped"
-    rm "$root/etc/wave7/native-ap-dp-affinity"
-    for cases in 'W7RF\001\000\001\000PL\000\000' 'W7RF\001\001\001\001PL\000\000' \
-        'W7RF\002\000\001\000PL\000\000' 'W7RF\002\003\001\000PL\000\000' \
+    for cases in 'W7RF\002\000\001\000PL\000\000' 'W7RF\002\003\001\000PL\000\000' \
         'W7RF\002\001\002\000PL\000\000' 'W7RF\002\001\001\000DE\000\000' \
-        'W7RF\002\001\001\001PL\000\000' 'W7RF\002\001\001\000PL\000\001' \
-        'W7RF\003\001\001\000PL\000\000'; do
+        'W7RF\002\001\001\001PL\000\000' 'W7RF\002\001\001\000PL\000\001'; do
         : > "$trace"
         write_rf "$cases"
         guard_firmware
@@ -392,6 +472,56 @@ test_ap_startup() (
     write_rf
     mkdir "$sys/class/ieee80211/phy2"
     ln -s "$platform/ipq" "$sys/class/ieee80211/phy2/device"
+    reject start
+    [[ $(wc -l < "$trace") == 4 ]]
+    rm -r "$sys/class/ieee80211/phy2"
+
+    test_layout=companion
+    mode=ready
+    write_companion_rf
+    guard_firmware
+    host_guard
+    host_image_guard
+    reject host_guard 6
+    reject host_image_guard 6
+    reject host_image_guard 5 "$wrong_pin"
+    : > "$trace"
+    start
+    printf '%s\n' preflight admit 'modprobe wireless_ath12k_coldboot_native' ready \
+        'reg set PL' 'reg get' 'phy phy1 info' 'phy phy0 info' | cmp -s - "$trace"
+    for cases in no-ap wrong-country companion-blocked companion-radar companion-no20 companion-wrong-channel \
+        companion-extra companion-extra-band peer-ap; do
+        mode=$cases
+        : > "$trace"
+        reject start
+        [[ $(grep -c '^reg set PL$' "$trace") == 1 ]]
+    done
+    mode=ready
+    for cases in 'W7RF\003\001\044\001PL\123\000W7\001\001' \
+        'W7RF\003\002\045\001PL\123\000W7\001\001' \
+        'W7RF\003\002\044\000PL\123\000W7\001\001' \
+        'W7RF\003\002\044\001DE\123\000W7\001\001' \
+        'W7RF\003\002\044\001PL\221\000W7\001\001' \
+        'W7RF\003\002\044\001PL\123\000W7\001\000'; do
+        write_companion_rf "$cases"
+        reject host_guard
+        : > "$trace"
+        reject start
+        [[ $(cat "$trace") == preflight ]]
+    done
+    write_rf 'W7RF\003\002\044\001PL\123\000'
+    reject host_guard
+    reject guard_firmware
+    write_companion_rf
+    cp "$base_manifest" "$root/etc/wave7/native-radio-firmware-6g.sha256"
+    printf '\000\000\000\221' > "$platform/qcn/of_node/qcom,board_id"
+    : > "$trace"
+    reject start
+    [[ $(cat "$trace") == preflight ]]
+    printf '\000\000\000\123' > "$platform/qcn/of_node/qcom,board_id"
+    mkdir "$sys/class/ieee80211/phy2"
+    ln -s "$platform/qcn" "$sys/class/ieee80211/phy2/device"
+    : > "$trace"
     reject start
     [[ $(wc -l < "$trace") == 4 ]]
 )

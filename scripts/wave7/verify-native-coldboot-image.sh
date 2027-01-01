@@ -70,7 +70,7 @@ ap_renderer="$root/lib/wave7/wave7-native-ap-config.uc"
 ap_source="$here/../../package/kernel/wireless-redox/files"
 if [ "$mode" = wave7-ap ]; then
     if rg -Fxq 'CONFIG_WAVE7_COLD_BOOT_LIVE_UMAC_TEST=y' "$config"; then
-        fail 'integrated AP and live UMAC modes are mutually exclusive'
+        fail 'AP and live UMAC modes are mutually exclusive'
     else
         test "$?" -eq 1
     fi
@@ -86,12 +86,12 @@ if [ "$mode" = wave7-ap ]; then
         fi
     done
     [ -x "$ap_command" ] || fail 'AP operator command is not executable'
-    echo 'Wave7 RAM-only integrated AP diagnostic image policy verified'
+    echo 'Wave7 RAM-only AP diagnostic image policy verified'
 else
-    [ -z "$actual_rf_sha256" ] || fail 'integrated AP module in ordinary cold boot'
+    [ -z "$actual_rf_sha256" ] || fail 'AP module in ordinary cold boot'
     rf_file="$root/lib/firmware/ath12k/IPQ5332/hw1.0/wave7-rf-v1.bin"
     for path in "$rf_file" "$ap_manifest" "$ap_helper" "$ap_command" "$ap_renderer"; do
-        [ ! -e "$path" ] && [ ! -L "$path" ] || fail 'integrated AP payload in ordinary cold boot'
+        [ ! -e "$path" ] && [ ! -L "$path" ] || fail 'AP payload in ordinary cold boot'
     done
     echo 'Wave7 RAM-only diagnostic image policy verified'
 fi

@@ -100,7 +100,7 @@ TARGET_DEVICES += acer_wave7_native_coldboot
 
 define Device/acer_wave7_native_coldboot_ap
 	$(call Device/acer_wave7_native_coldboot-common)
-	DEVICE_VARIANT := Native Rust cold-boot integrated AP diagnostic (RAM only)
+	DEVICE_VARIANT := Native Rust cold-boot single-radio AP diagnostic (RAM only)
 	DEVICE_PACKAGES += kmod-wireless-redox-ath12k-coldboot-ap
 	KERNEL_INITRAMFS := verify-wave7-coldboot-radio wave7-ap | kernel-bin | lzma | \
 		verify-wave7-coldboot-dtb $(WAVE7_NATIVE_DTS)-coldboot-initramfs | fit lzma $$(KDIR)/image-$(WAVE7_NATIVE_DTS)-coldboot-initramfs.dtb with-initrd | pad-to 64k
