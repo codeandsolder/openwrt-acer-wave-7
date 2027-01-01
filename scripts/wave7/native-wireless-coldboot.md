@@ -263,6 +263,34 @@ interface or AP request. A startup failure consumes the reserved cold-boot
 attempt. The subsequent read-only physical AP preflight checks the live
 artifact and channel before any separate UCI configuration.
 
+### Optional integrated AP IRQ placement
+
+To try the integrated radio with the dedicated TX ring 0 IRQ on CPU1 and
+the dedicated RX ring 0 IRQ on CPU2, set this in the current RAM boot
+before the supervised module start.
+
+```sh
+printf '1\n' > /etc/wave7/native-ap-dp-affinity
+```
+
+The option is off if the file is absent. It requires a wireless-redox
+driver exposing the exclusive `wireless-redox-dp-ipq5332-tx0` and
+`wireless-redox-dp-ipq5332-rx0` actions. The helper resolves the IRQs by
+these names. The option only runs after the original integrated 2.4 GHz
+wiphy passes the normal cold AP readiness checks. It requires four
+online CPUs and the default affinity policy. Existing IRQ affinity or
+hints, CPU isolation, custom boot IRQ policy and a configured or active
+irqbalance cause it to skip. The two configured and effective affinities
+are verified after the writes. If a write or verification fails, the
+helper attempts to restore its changes and reports whether it confirmed
+the rollback. It leaves conflicting affinity changes to the administrator.
+
+The result is logged with the supervised startup. A skipped or failed
+placement leaves AP readiness unchanged. Do not edit affinity concurrently
+with that one-shot start. The placement takes effect for the current
+kernel only. No package enables it by default. Check the real traffic
+and CPU behavior for the selected image before using it.
+
 ## Qualifying a candidate for physical AP testing
 
 Pin the full wireless-redox commit, package version, published source

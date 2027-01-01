@@ -1,4 +1,4 @@
-# shellcheck shell=sh
+# shellcheck shell=dash
 # SPDX-License-Identifier: GPL-2.0-only
 # Called only by the supervised cold-boot module start, after native readiness.
 wave7_native_ap_country() {
@@ -53,6 +53,7 @@ wave7_native_ap_country() {
 			[ "$(readlink -f "$phy/device")" = "$integrated" ] &&
 				[ "$(cat "$phy/index")" = "$index" ] && [ "$(cat "$phy/name")" = "$name" ] || return 1
 			printf 'Wave7 integrated AP regulatory selection ready: %s %s MHz (20 MHz)\n' "$country" "$frequency"
+			wave7_native_ap_dp_affinity "$sys" /proc "${manifest%/*}/native-ap-dp-affinity" || :
 			return 0
 		fi
 		remaining=$((remaining - 1))
@@ -87,3 +88,155 @@ wave7_native_ap_channel_report() {
 		}
 		END { exit (bad || phy!=1 || index_count!=1 || modes_count!=1 || ap!=1 || match_count!=1 || eligible!=1) }'
 }
+
+# The target uses GICv2 direct edge SPIs. Its smp_affinity_list is writable
+# through procfs even after the existing coldboot sysfs seal.
+wave7_native_ap_dp_topology() {
+	local sys="$1" proc="$2" etc="$3" cpus isolated cgroup
+	cpus="$sys/devices/system/cpu"
+	[ "$(cat "$cpus/possible")" = 0-3 ] && [ "$(cat "$cpus/present")" = 0-3 ] &&
+		[ "$(cat "$cpus/online")" = 0-3 ] || return 1
+	isolated=$(cat "$cpus/isolated") && [ -z "$isolated" ] || return 1
+	if [ -e "$cpus/nohz_full" ]; then
+		isolated=$(cat "$cpus/nohz_full") && [ -z "$isolated" ] || return 1
+	fi
+	awk '{
+		for (i=1; i<=NF; i++)
+			if ($i ~ /^(irqaffinity|noirqaffinity|isolcpus|nohz_full|rcu_nocbs)(=|$)/) bad=1
+	} END {exit (NR!=1 || bad)}' "$proc/cmdline" || return 1
+	# Check the root cgroup v2 isolation mask. Leave legacy or custom
+	# cpuset mount layouts to the administrator.
+	cgroup=$(awk '{
+		for (i=7; i<=NF && $i!="-"; i++) {}
+		if (i+3!=NF) bad=1
+		if ($(i+1)=="cgroup2") {
+			if ($4!="/" || $5!="/sys/fs/cgroup" || ++roots!=1) bad=1
+		}
+		if ($(i+1)=="cgroup" && ("," $(i+3) ",") ~ /,cpuset,/) bad=1
+	} END {if (bad || !NR) exit 1; if (roots) print "v2"}' "$proc/self/mountinfo") || return 1
+	if [ "$cgroup" = v2 ]; then
+		isolated=$(cat "$sys/fs/cgroup/cpuset.cpus.isolated") && [ -z "$isolated" ] || return 1
+	fi
+	grep -Exq '0*[fF]' "$proc/irq/default_smp_affinity" || return 1
+	[ ! -e "$etc/init.d/irqbalance" ] && [ ! -e "$etc/config/irqbalance" ] || return 1
+	if pidof irqbalance >/dev/null 2>&1; then
+		return 1
+	else
+		[ "$?" -eq 1 ]
+	fi
+}
+
+wave7_native_ap_dp_irqs() {
+	local sys="$1" tx_role="$2" rx_role="$3" path actions irq tx='' rx=''
+	for path in "$sys/kernel/irq/"*; do
+		[ -r "$path/actions" ] || continue
+		IFS= read -r actions < "$path/actions" || continue
+		irq=${path##*/}
+		case "$irq" in ''|*[!0-9]*) continue ;; esac
+		case ",$actions," in
+			*",$tx_role,"*)
+				[ -z "$tx" ] && [ "$actions" = "$tx_role" ] || return 1
+				tx=$irq
+				;;
+			*",$rx_role,"*)
+				[ -z "$rx" ] && [ "$actions" = "$rx_role" ] || return 1
+				rx=$irq
+				;;
+		esac
+	done
+	[ -n "$tx" ] && [ -n "$rx" ] && [ "$tx" != "$rx" ] || return 1
+	printf '%s %s\n' "$tx" "$rx"
+}
+
+wave7_native_ap_dp_role() {
+	[ "$(cat "$1/kernel/irq/$2/actions")" = "$3" ] &&
+		[ "$(cat "$1/kernel/irq/$2/type")" = edge ]
+}
+
+wave7_native_ap_dp_state() {
+	local configured effective
+	IFS= read -r configured < "$1/smp_affinity_list" &&
+		IFS= read -r effective < "$1/effective_affinity_list" || return 1
+	printf '%s:%s\n' "$configured" "$effective"
+}
+
+wave7_native_ap_dp_default() {
+	wave7_native_ap_dp_role "$1" "$2" "$3" &&
+		grep -Exq '0+' "$4/affinity_hint" &&
+		[ "$(wave7_native_ap_dp_state "$4")" = 0-3:0 ] &&
+		[ -w "$4/smp_affinity_list" ]
+}
+
+wave7_native_ap_dp_write() {
+	printf '%s\n' "$2" > "$1/smp_affinity_list"
+}
+
+wave7_native_ap_dp_restore() {
+	local sys="$1" irq="$2" role="$3" path="$4" cpu="$5" state
+	wave7_native_ap_dp_role "$sys" "$irq" "$role" || return 1
+	state=$(wave7_native_ap_dp_state "$path") || return 1
+	case "$state" in
+		0-3:0) return 0 ;;
+		"$cpu":*|0-3:"$cpu") ;; # A complete or partial write from this attempt.
+		*) return 1 ;; # Another owner changed affinity; leave it alone.
+	esac
+	wave7_native_ap_dp_write "$path" 0-3 &&
+		[ "$(wave7_native_ap_dp_state "$path")" = 0-3:0 ]
+}
+
+wave7_native_ap_dp_affinity() (
+	local sys="$1" proc="$2" setting="$3" etc irqs tx rx tx_path rx_path
+	local tx_role=wireless-redox-dp-ipq5332-tx0 rx_role=wireless-redox-dp-ipq5332-rx0
+	local rx_attempted=0 rollback=ok
+	[ -f "$setting" ] && [ ! -L "$setting" ] || return 0
+	printf '1\n' | cmp -s - "$setting" || return 0
+	etc=${setting%/wave7/native-ap-dp-affinity}
+	if ! wave7_native_ap_dp_topology "$sys" "$proc" "$etc"; then
+		echo 'Wave7 AP IRQ affinity skipped: CPU topology or global IRQ policy differs'
+		return 0
+	fi
+	if ! irqs=$(wave7_native_ap_dp_irqs "$sys" "$tx_role" "$rx_role"); then
+		echo 'Wave7 AP IRQ affinity skipped: dedicated TX/RX actions did not resolve uniquely'
+		return 0
+	fi
+	tx=${irqs% *}
+	rx=${irqs#* }
+	tx_path="$proc/irq/$tx"
+	rx_path="$proc/irq/$rx"
+	if ! wave7_native_ap_dp_default "$sys" "$rx" "$rx_role" "$rx_path" ||
+		! wave7_native_ap_dp_default "$sys" "$tx" "$tx_role" "$tx_path"; then
+		echo 'Wave7 AP IRQ affinity skipped: IRQs lack writable, default affinity'
+		return 0
+	fi
+
+	# Keep the caller's traps intact. Undo any attempted write on a
+	# reported failure or an interrupt during this one-shot transaction.
+	# BusyBox ash can restore the caller's redirection before the EXIT trap.
+	exec 3>&1
+	trap '
+		trap "" HUP INT TERM
+		if [ "$rx_attempted" = 1 ]; then
+			wave7_native_ap_dp_restore "$sys" "$rx" "$rx_role" "$rx_path" 2 || rollback=unconfirmed
+		fi
+		wave7_native_ap_dp_restore "$sys" "$tx" "$tx_role" "$tx_path" 1 || rollback=unconfirmed
+		printf "Wave7 AP IRQ affinity failed: rollback %s\n" "$rollback" >&3
+	' EXIT
+	trap 'exit 1' HUP INT TERM
+	if wave7_native_ap_dp_write "$tx_path" 1 &&
+		[ "$(wave7_native_ap_dp_state "$tx_path")" = 1:1 ] &&
+		wave7_native_ap_dp_topology "$sys" "$proc" "$etc" &&
+		wave7_native_ap_dp_default "$sys" "$rx" "$rx_role" "$rx_path"; then
+		rx_attempted=1
+		if wave7_native_ap_dp_write "$rx_path" 2 &&
+			wave7_native_ap_dp_topology "$sys" "$proc" "$etc" &&
+			wave7_native_ap_dp_role "$sys" "$rx" "$rx_role" &&
+			wave7_native_ap_dp_role "$sys" "$tx" "$tx_role" &&
+			[ "$(wave7_native_ap_dp_state "$rx_path")" = 2:2 ] &&
+			[ "$(wave7_native_ap_dp_state "$tx_path")" = 1:1 ]; then
+			trap - EXIT HUP INT TERM
+			echo 'Wave7 AP IRQ affinity applied: tx0 CPU1, rx0 CPU2'
+			return 0
+		fi
+	fi
+	return 0
+)
