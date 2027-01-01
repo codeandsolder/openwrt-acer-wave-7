@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Prepare one private UCI package before the hardware attempt. The shell
-// binds the live, original integrated phy after it has passed admission.
+// binds the selected live phy after it has passed admission.
 import * as fs from 'fs';
 import * as uci from 'uci';
 
@@ -20,9 +20,12 @@ function printable(value, min, max) {
 	return true;
 }
 
-const [directory, country, channel, mode] = ARGV;
-require(length(ARGV) == 4 && match(country, /^[A-Z]{2}$/) &&
-	match(channel, /^([1-9]|1[0-3])$/) && (mode == 'HT20' || mode == 'HE20'));
+const [directory, country, channel, mode, layout] = ARGV;
+require(length(ARGV) == 5 && match(country, /^[A-Z]{2}$/));
+if (layout == 'integrated')
+	require(match(channel, /^([1-9]|1[0-3])$/) && (mode == 'HT20' || mode == 'HE20'));
+else
+	require(layout == 'companion' && country == 'PL' && channel == '36' && mode == 'HE20');
 
 let input;
 try {
@@ -47,7 +50,7 @@ require(cursor && cursor.load('wireless'));
 
 const sections = {
 	diag_radio: {
-		'.type': 'wifi-device', type: 'mac80211', band: '2g', channel,
+		'.type': 'wifi-device', type: 'mac80211', band: layout == 'companion' ? '5g' : '2g', channel,
 		htmode: mode, country, disabled: '1',
 	},
 	diag_bss: {
