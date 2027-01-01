@@ -7,7 +7,7 @@ include $(TOPDIR)/package/kernel/wireless-redox/source.mk
 
 PKG_NAME:=wireless-redox
 PKG_VERSION:=$(WIRELESS_REDOX_VERSION)
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_SOURCE_VERSION:=$(WIRELESS_REDOX_SOURCE_VERSION)
 PKG_SOURCE_URL:=$(WIRELESS_REDOX_SOURCE_URL)
 PKG_SOURCE:=$(WIRELESS_REDOX_SOURCE_FILE)
@@ -27,7 +27,8 @@ PKG_FILE_DEPENDS:=$(TOPDIR)/package/kernel/wireless-redox/source.mk $(NATIVE_GEN
   $(WAVE7_FIRMWARE_PINS)/stage-firmware.sh \
   $(WAVE7_FIRMWARE_PINS)/host/check-native-regdb-kernel.sh $(WAVE7_FIRMWARE_PINS)/host/check-native-coldboot-kernel.sh \
   $(WAVE7_FIRMWARE_PINS)/host/check-native-wireless-kbuild.sh $(CURDIR)/files/wave7-native-ap.sh \
-  $(CURDIR)/files/wave7-native-ap $(CURDIR)/files/wave7-native-ap-config.uc
+  $(CURDIR)/files/wave7-native-ap $(CURDIR)/files/wave7-native-ap-config.uc \
+  $(CURDIR)/files/native-ap-dp-affinity
 PKG_CONFIG_DEPENDS:=CONFIG_PACKAGE_kmod-wireless-redox-ath12k CONFIG_PACKAGE_kmod-wireless-redox-ath12k-coldboot \
   CONFIG_PACKAGE_kmod-wireless-redox-ath12k-coldboot-ap CONFIG_PACKAGE_kmod-wireless-redox-qualification \
   CONFIG_WAVE7_COLD_BOOT_LIVE_UMAC_TEST CONFIG_WAVE7_COLD_BOOT_AP_RF_SHA256
@@ -144,6 +145,7 @@ endef
 define KernelPackage/wireless-redox-ath12k-coldboot-ap/install
 	$(call NativeRadioPolicy/InstallColdBoot,$(1))
 	$(INSTALL_DIR) $(1)/lib/functions $(1)/lib/wave7 $(1)/sbin
+	$(INSTALL_DATA) ./files/native-ap-dp-affinity $(1)/etc/wave7/
 	$(INSTALL_DATA) ./files/wave7-native-ap.sh $(1)/lib/functions/
 	$(INSTALL_DATA) ./files/wave7-native-ap-config.uc $(1)/lib/wave7/
 	$(INSTALL_BIN) ./files/wave7-native-ap $(1)/sbin/

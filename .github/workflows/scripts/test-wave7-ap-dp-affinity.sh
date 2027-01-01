@@ -42,7 +42,7 @@ fixture() {
     make_irq 17 "$rx_role"
     make_irq 57 wireless-redox-dp-ipq5332-rx1
     printf '0000000f\n' > "$proc/irq/default_smp_affinity"
-    printf '1\n' > "$setting"
+    cp "$repo/package/kernel/wireless-redox/files/native-ap-dp-affinity" "$setting"
     : > "$work/writes"
     mode=regular
     irqbalance=inactive
@@ -90,10 +90,11 @@ old_affinity() {
     [ "$(wave7_native_ap_dp_state "$fixture_rx")" = 0-3:0 ]
 }
 
-for opt_in in absent truncated symlink extra; do
+for opt_in in absent disabled truncated symlink extra; do
     fixture
     case "$opt_in" in
         absent) rm "$setting" ;;
+        disabled) printf '0\n' > "$setting" ;;
         truncated) printf '1' > "$setting" ;;
         symlink) mv "$setting" "$work/setting"; ln -s "$work/setting" "$setting" ;;
         extra) printf '1\n0\n' > "$setting" ;;

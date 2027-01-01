@@ -264,17 +264,20 @@ interface or AP request. A startup failure consumes the reserved cold-boot
 attempt. The subsequent read-only physical AP preflight checks the live
 artifact and channel before any separate UCI configuration.
 
-### Optional integrated AP IRQ placement
+### Integrated AP IRQ placement
 
-To try the integrated radio with the dedicated TX ring 0 IRQ on CPU1 and
-the dedicated RX ring 0 IRQ on CPU2, set this in the current RAM boot
-before the supervised module start.
+The cold-boot AP package enables placement of the integrated radio's
+dedicated TX ring 0 IRQ on CPU1 and RX ring 0 IRQ on CPU2. This takes
+work off CPU0, where Ethernet TX completions run on the stock IRQ layout.
+To keep the kernel's initial placement, run the following in the current
+RAM boot before the supervised module start.
 
 ```sh
-printf '1\n' > /etc/wave7/native-ap-dp-affinity
+printf '0\n' > /etc/wave7/native-ap-dp-affinity
 ```
 
-The option is off if the file is absent. It requires a wireless-redox
+Only a regular file containing exactly `1` and a newline enables the option.
+Removing the file also disables placement. It requires a wireless-redox
 driver exposing the exclusive `wireless-redox-dp-ipq5332-tx0` and
 `wireless-redox-dp-ipq5332-rx0` actions. The helper resolves the IRQs by
 these names. The option only runs after the original integrated 2.4 GHz
@@ -289,8 +292,8 @@ the rollback. It leaves conflicting affinity changes to the administrator.
 The result is logged with the supervised startup. A skipped or failed
 placement leaves AP readiness unchanged. Do not edit affinity concurrently
 with that one-shot start. The placement takes effect for the current
-kernel only. No package enables it by default. Check the real traffic
-and CPU behavior for the selected image before using it.
+kernel only. The companion AP and the other image profiles keep their
+existing IRQ policies.
 
 ## Qualifying a candidate for physical AP testing
 
