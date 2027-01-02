@@ -515,6 +515,26 @@ sh -n "$base/lib/preinit/05_wave7_firstboot_watchdog"
 sh -n "$base/lib/preinit/81_wave7_native_payload"
 sh -n "$base/etc/init.d/wave7-firstboot-failsafe"
 # Image-assembly guard: structural fixtures, not a radio or ELF test.
+(
+    umask 022
+    root="$work/service"
+    guard="$repo/scripts/wave7/verify-service-root.sh"
+    mkdir -p "$root/bin" "$root/sbin" "$root/lib" "$root/usr/lib" "$root/etc"
+    touch "$root/etc/passwd" "$root/etc/group" "$root/bin/ubus" "$root/sbin/ubusd"
+    chmod 0755 "$root/bin/ubus" "$root/sbin/ubusd"
+    "$guard" "$root"
+    # A root-only binary directory prevents exec after the uid change.
+    chmod 0700 "$root/sbin"
+    reject "$guard" "$root"
+    chmod 0755 "$root/sbin"
+    # A daemon can open its socket and still reject procd's connection.
+    for path in passwd group; do
+        chmod 0600 "$root/etc/$path"
+        reject "$guard" "$root"
+        chmod 0644 "$root/etc/$path"
+    done
+    "$guard" "$root"
+)
 image="$work/image"
 guard_image="$repo/scripts/wave7/verify-native-radio-image.sh"
 mkdir -p "$image/etc/wave7" "$image/etc/modules.d" "$image/etc/modules-boot.d" "$image/lib/modules/6.18.64"
