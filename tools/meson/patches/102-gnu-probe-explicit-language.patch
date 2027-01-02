@@ -1,0 +1,28 @@
+Subject: [PATCH] compilers: use -x without -cpp for GNU C-family probes
+
+GCC rejects the Fortran -cpp option for C and C++. Meson then retries
+without -x, losing the language for stdin and breaking header lookup
+with managed compiler wrappers. The GNU language map contains only
+C-family languages. Keep the existing fallback for unmapped drivers.
+
+--- a/mesonbuild/compilers/detect.py
++++ b/mesonbuild/compilers/detect.py
+@@ -1475,14 +1475,12 @@
+         lang = gnu_lang_map[lang]
+ 
+-        # The compiler may not infer the target language based on the driver name
+-        # so first, try with '-cpp -x lang', then fallback without given it's less
+-        # portable. We try with '-cpp' as GCC needs it for Fortran at least, and
+-        # it seems to do no harm.
+-        output = _try_obtain_compiler_defines(['-cpp', '-x', lang] + baseline_test_args)
++        # Specify the language for stdin. GCC's Fortran -cpp option is
++        # invalid for the C-family languages in gnu_lang_map.
++        output = _try_obtain_compiler_defines(['-x', lang] + baseline_test_args)
+     except (EnvironmentException, KeyError):
+-        mlog.debug(f'pre-processor extraction using -cpp -x {lang} failed, falling back w/o lang')
++        mlog.debug(f'pre-processor extraction using -x {lang} failed, falling back w/o lang')
+         output = _try_obtain_compiler_defines(baseline_test_args)
+ 
+     # Parse several lines of the type:
+     # `#define ___SOME_DEF some_value`
+     # and extract `___SOME_DEF`
