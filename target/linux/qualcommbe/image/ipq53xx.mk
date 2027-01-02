@@ -28,6 +28,7 @@ define Build/verify-wave7-firmware
 endef
 
 define Build/verify-wave7-bootargs
+	$(TOPDIR)/scripts/wave7/verify-service-root.sh "$(TARGET_DIR)"
 	$(TOPDIR)/scripts/wave7/verify-boot-mode-dtb.sh $(word 1,$(1)) \
 		$(KDIR)/image-$(word 2,$(1))$(if $(filter ram,$(word 1,$(1))),-initramfs).dtb \
 		$(LINUX_DIR)/scripts/dtc/dtc
@@ -112,6 +113,7 @@ define Build/verify-wave7-coldboot-radio
 endef
 
 define Build/verify-wave7-coldboot-dtb
+	$(TOPDIR)/scripts/wave7/verify-service-root.sh "$(TARGET_DIR)"
 	$(TOPDIR)/scripts/wave7/verify-boot-mode-dtb.sh coldboot \
 		$(KDIR)/image-$(1).dtb $(LINUX_DIR)/scripts/dtc/dtc
 endef
