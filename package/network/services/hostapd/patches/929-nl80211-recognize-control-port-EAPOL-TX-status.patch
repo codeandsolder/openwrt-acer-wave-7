@@ -1,0 +1,34 @@
+Subject: [PATCH] nl80211: Recognize AP control port EAPOL TX status
+
+The capability probe clears WPA_DRIVER_FLAGS_EAPOL_TX_STATUS when
+NL80211_FEATURE_SK_TX_STATUS is absent. That flag describes socket
+delivery. An AP using the nl80211 control port instead receives
+NL80211_CMD_CONTROL_PORT_FRAME_TX_STATUS and skips SO_WIFI_STATUS.
+
+Advertise EAPOL feedback when choosing that path, including for
+drivers implementing only control port feedback. This lets the WPA
+authenticator use the initial short retransmission timer and extend
+it on a positive acknowledgement. Leave the packet socket path alone.
+
+--- a/src/drivers/driver_nl80211.c
++++ b/src/drivers/driver_nl80211.c
+@@ -2719,6 +2719,8 @@
+ 	if (drv->capa.flags2 & WPA_DRIVER_FLAGS2_CONTROL_PORT_TX_STATUS) {
+ 		drv->control_port_ap = 1;
++		if (drv->capa.flags & WPA_DRIVER_FLAGS_CONTROL_PORT)
++			drv->capa.flags |= WPA_DRIVER_FLAGS_EAPOL_TX_STATUS;
+ 		goto skip_wifi_status;
+ 	}
+ 
+ 	drv->eapol_tx_sock = socket(PF_PACKET, SOCK_DGRAM, 0);
+@@ -7258,8 +7260,8 @@ static int wpa_driver_nl80211_hapd_send_e
+ 	struct i802_bss *bss = priv;
+ 	struct wpa_driver_nl80211_data *drv = bss->drv;
+ 
+-	/* For now, disable EAPOL TX over control port in AP mode by default
+-	 * since it does not provide TX status notifications. */
++	/* Prefer the control port when it reports TX status, unless driver
++	 * parameters override the default selection. */
+ 	if (drv->control_port_ap &&
+ 	    (drv->capa.flags & WPA_DRIVER_FLAGS_CONTROL_PORT))
+ 		return nl80211_tx_control_port(bss, addr, ETH_P_EAPOL,
