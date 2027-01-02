@@ -5,6 +5,16 @@ set -euo pipefail
 root=$(git rev-parse --show-toplevel)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+cat > "$tmp/cmake" <<'SH'
+#!/bin/sh
+set -eu
+# Nested try_compile projects can initialize launchers from this environment.
+test -z "${CMAKE_C_COMPILER_LAUNCHER-}"
+test -z "${CMAKE_CXX_COMPILER_LAUNCHER-}"
+test -z "${CMAKE_ASM_COMPILER_LAUNCHER-}"
+printf '%s\n' "$@"
+SH
+chmod +x "$tmp/cmake"
 cat > "$tmp/Makefile" <<'MAKE'
 STAGING_DIR_HOST:=/fixture/host
 HOSTCC:=host-cc
@@ -24,6 +34,8 @@ include $(OVERRIDES)
 endif
 all:
 	@printf '%s\n' 'host_c=$(CMAKE_HOST_C_COMPILER)' 'host_cxx=$(CMAKE_HOST_CXX_COMPILER)' 'host_c_launcher=$(CMAKE_HOST_C_COMPILER_LAUNCHER)' 'host_cxx_launcher=$(CMAKE_HOST_CXX_COMPILER_LAUNCHER)' 'target_c_launcher=$(CMAKE_C_COMPILER_LAUNCHER)'
+configure:
+	$(call Host/Configure/Default)
 MAKE
 run(){ make -s -f "$tmp/Makefile" ROOT="$root" OVERRIDES="$tmp/overrides.mk" "$@"; }
 normal=$(run CONFIG_CCACHE=y)
@@ -48,6 +60,15 @@ for tool in xxhash ccache; do
             grep -Fxq "host_cxx=$(command -v sccache);/usr/bin/c++" <<< "$managed"
             grep -Fxq 'host_c_launcher=' <<< "$managed"
             grep -Fxq 'host_cxx_launcher=' <<< "$managed"
+            args=$(PATH="$tmp:$PATH" CMAKE_C_COMPILER_LAUNCHER=ambient \
+                CMAKE_CXX_COMPILER_LAUNCHER=ambient CMAKE_ASM_COMPILER_LAUNCHER=ambient \
+                run CONFIG_EXTERNAL_SCCACHE=y BOOTSTRAP="$mode" HOST_BUILD_DIR="$tmp" configure)
+            for lang in C CXX ASM; do
+                compiler=/usr/bin/cc
+                if [[ $lang == CXX ]]; then compiler=/usr/bin/c++; fi
+                grep -Fxq -- "-DCMAKE_${lang}_COMPILER=$(command -v sccache);$compiler" <<< "$args"
+                grep -Fxq -- "-DCMAKE_${lang}_COMPILER_LAUNCHER=" <<< "$args"
+            done
         done
     fi
 done
