@@ -57,6 +57,10 @@ ifneq ($(CONFIG_EXTERNAL_SCCACHE),)
   CMAKE_HOST_CXX_COMPILER:=$(CCACHE);$(EXTERNAL_SCCACHE_HOST_CXX)
   CMAKE_HOST_C_COMPILER_LAUNCHER:=
   CMAKE_HOST_CXX_COMPILER_LAUNCHER:=
+  # CMake try_compile can inherit make's exported target launchers even
+  # when the outer configure has empty -D launchers. Host compilers above
+  # already include sccache, so keep nested probes single-wrapped too.
+  CMAKE_HOST_LAUNCHER_ENV:=CMAKE_C_COMPILER_LAUNCHER= CMAKE_CXX_COMPILER_LAUNCHER= CMAKE_ASM_COMPILER_LAUNCHER=
 endif
 CMAKE_AR:=$(call cmake_tool,$(TARGET_AR))
 CMAKE_NM:=$(call cmake_tool,$(TARGET_NM))
@@ -169,7 +173,7 @@ define Host/Configure/Default
 		CFLAGS="$(HOST_CFLAGS)" \
 		CXXFLAGS="$(HOST_CFLAGS)" \
 		LDFLAGS="$(HOST_LDFLAGS)" \
-		cmake \
+		$(CMAKE_HOST_LAUNCHER_ENV) cmake \
 			--no-warn-unused-cli \
 			-DCMAKE_BUILD_TYPE=Release \
 			-DCMAKE_C_COMPILER_LAUNCHER="$(CMAKE_HOST_C_COMPILER_LAUNCHER)" \
