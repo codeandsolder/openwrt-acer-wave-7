@@ -43,8 +43,10 @@ check_config() {
     grep -Fxq CONFIG_EXTERNAL_SCCACHE=y .config
     grep -Fxq CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7=y .config
     grep -Fxq CONFIG_KERNEL_WERROR=y .config
-    ! grep -Fxq CONFIG_ALL=y .config
-    ! grep -Fxq CONFIG_ALL_KMODS=y .config
+    if grep -Eq '^CONFIG_ALL(_KMODS)?=y$' .config; then
+        echo 'Exhaustive package or module selection is unsupported' >&2
+        return 1
+    fi
 }
 check_config
 make defconfig
@@ -58,10 +60,10 @@ build package/linux/compile
 build package/kernel/mac80211/compile PATCH="patch --fuzz=0"
 if [[ "$mode" == board ]]; then build package/compile; fi
 if [[ -n "$scope" ]]; then
-    read -r -a packages <<< "$scope"
-    for package in "${packages[@]}"; do
-        build "package/$package/compile" DEVELOPER=1
-    done
+    # DEVELOPER=1 propagates to every dependency, forcing even x86-only
+    # libquadmath on the Acer target. Use the same profile rules as CI.
+    echo 'Scoped compile targets honor .config. Unselected variants may be skipped.'
+    compile_packages "$scope"
 fi
 check_config
 [[ -z $(git status --porcelain --untracked-files=normal) ]]
