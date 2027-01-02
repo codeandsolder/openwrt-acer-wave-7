@@ -58,8 +58,16 @@ export function handler_load(path, cb)
 		system(`./${script} "" "dump" >&${f.fileno()}`);
 		chdir(prev_dir);
 		f.seek();
-		while (!f.error()) {
-			let data = trim(f.read("line"));
+		// error() shares the last filesystem error across the VM. A
+		// failed lookup in another script must not suppress this dump.
+		while (true) {
+			let line = f.read("line");
+			if (line == null) {
+				f.error();
+				break;
+			}
+
+			let data = trim(line);
 			try {
 				data = json(data);
 			} catch (e) {
