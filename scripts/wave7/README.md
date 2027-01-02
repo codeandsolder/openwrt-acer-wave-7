@@ -32,8 +32,11 @@ bash scripts/wave7/host/validate-local.sh origin/main /path/to/new/evidence-dire
 Reuse the existing managed toolchain, build directory and object cache.
 The runner selects normal Acer board packages for shared build-system
 changes, kernel and backports for kernel changes, and exact changed
-package directories for scoped changes. It never sets CONFIG_ALL or
-CONFIG_ALL_KMODS. It initializes the tracked board profile if needed,
+package directories for scoped changes. Individual targets honor the
+selected board profile. A stock build can therefore skip unselected
+native modules. Check those separately using their native profile.
+The runner rejects CONFIG_ALL and CONFIG_ALL_KMODS. It initializes the
+tracked board profile if needed,
 otherwise preserves the dedicated worktree's configuration, requiring
 the Acer target, managed compiler and kernel WERROR. For a new compiler
 or configuration, use a fresh dedicated build tree.
